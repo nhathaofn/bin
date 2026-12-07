@@ -1,19 +1,10 @@
 # Copy this file to configs/paths.local.yaml (git-ignored) to customize per PC.
 
-# --- Example 1: Work PC with tight C:\ and large D:\ (RTX 3060 12 GB) ---
+# --- Primary laptop NHATHAO (RTX 3050 6 GB Laptop, 1 TB NVMe C:/D:) ---
 cache:
-  root: "D:\\ai_cache"
+  root: ".cache"
 
 guards:
   require_drive: "D"
-  min_free_gb: 20.0
-  min_recommended_pagefile_gb: 32.0
-
-# --- Example 2: Home PC with large single SSD on C:\ (RTX 3050 6 GB) ---
-# cache:
-#   root: "C:\\ai_cache"
-#
-# guards:
-#   require_drive: null
-#   min_free_gb: 15.0
-#   min_recommended_pagefile_gb: 24.0
+  min_free_gb: 15.0
+  min_recommended_pagefile_gb: 24.0

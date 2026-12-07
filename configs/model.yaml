@@ -1,0 +1,405 @@
+# bin — Model architecture presets, hardware profiles, precision, Wake-Sleep & staged training.
+# Single source of truth (no duplicated keys between runtime / hardware_profiles / reasoning).
+# Create configs/model.local.yaml (git-ignored) to override active settings on this PC.
+# NOTE: Parameter counts in comments are [ESTIMATED] until measured with sum(p.numel()).
+
+model_name: "bin"
+config_version: 1
+
+active:
+  preset: "bin-base"                # bin-nano | bin-tiny | bin-base | bin-small | bin-medium
+  variant: "M1"                     # B0 | B1 | B2 | M1
+  hardware_profile: "auto"          # auto | cpu-debug | rtx3050-6gb | gpu-12gb | gpu-24gb
+  sleep_schedule: "standard"        # quick | standard | deep
+  loss_stage: "stage_0_grounding"   # stage_0_grounding | stage_1_reasoning | stage_2_calibration | stage_3_interactive
+
+# Global execution & mixed-precision contract (separates master weights vs compute vs state).
+runtime:
+  device_index: 0
+  seed: 42
+  deterministic: false
+  allow_tf32: true                  # Ampere (sm_86) and newer
+  matmul_precision: "high"          # highest | high | medium (torch.set_float32_matmul_precision)
+  compile_model: false              # torch.compile toggle (keep false on Windows prototype)
+  param_dtype: "float32"            # Master weights in FP32 so small updates don't round away in BF16
+  compute_dtype: "auto"             # auto (bf16 on sm_80+, fp16 on older CUDA, fp32 on CPU) | bfloat16 | float16 | float32
+  state_dtype: "float32"            # Delta-Rule recurrent matrix update precision
+  state_snapshot_dtype: "bfloat16"  # Compact SQLite session snapshot (32 KB for bin-base)
+  non_blocking_transfer: true       # Paired with pin_memory=true for async H2D copy
+
+# Data-driven hardware profiles (auto_select_hardware_profile reads min_vram_gb from here).
+hardware_profiles:
+  cpu-debug:
+    description: "CPU-only unit tests and tiny smoke runs"
+    device: "cpu"
+    min_vram_gb: 0.0
+    target_vram_gb: 0.0
+    batch_size: 8
+    eval_batch_size: 16
+    grad_accum: 1
+    grad_checkpointing: false
+    num_workers: 0
+    pin_memory: false
+    max_surface_len: 96
+    r_max_train: 4
+    r_max_eval: 6
+    recommended_preset: "bin-nano"
+
+  rtx3050-6gb:
+    description: "Primary PC (NHATHAO) — RTX 3050 6 GB Laptop 75W (sm_86, 18.8 TFLOPS BF16 measured)"
+    device: "cuda"
+    min_vram_gb: 4.5
+    target_vram_gb: 5.0             # Leaves ~0.86 GiB headroom for Windows WDDM out of 6002 MiB free
+    batch_size: 64                  # Mock bin-base B=32 T=64 R=8 used 337 MiB; B=64 saturates Tensor Cores
+    eval_batch_size: 128
+    grad_accum: 1                   # effective batch = 64 (no accum overhead for normal sequences)
+    grad_checkpointing: false       # flip true when scaling to bin-small / bin-medium
+    num_workers: 0                  # Windows 16 GB RAM: avoid worker spawn duplicating PyTorch DLL commit
+    pin_memory: true
+    max_surface_len: 128            # EN/VI sentence token budget (separate from max_entity_slots=32)
+    r_max_train: 8
+    r_max_eval: 12
+    recommended_preset: "bin-base"
+
+  gpu-12gb:
+    description: "Future scale-up — 12 GB VRAM GPU (e.g. RTX 3060 / 4070)"
+    device: "cuda"
+    min_vram_gb: 9.0
+    target_vram_gb: 10.0
+    batch_size: 128
+    eval_batch_size: 256
+    grad_accum: 1
+    grad_checkpointing: false
+    num_workers: 2
+    pin_memory: true
+    max_surface_len: 256
+    r_max_train: 10
+    r_max_eval: 14
+    recommended_preset: "bin-small"
+
+  gpu-24gb:
+    description: "Future scale-up — 24 GB+ VRAM workstation/cloud GPU"
+    device: "cuda"
+    min_vram_gb: 18.0
+    target_vram_gb: 20.0
+    batch_size: 128
+    eval_batch_size: 256
+    grad_accum: 1
+    grad_checkpointing: false
+    num_workers: 4
+    pin_memory: true
+    max_surface_len: 512
+    r_max_train: 12
+    r_max_eval: 16
+    recommended_preset: "bin-medium"
+
+# Structural capacity bounds ONLY.
+# Closed-class vocab sizes (Intent, Role, PosTag, MorphTag, Relation, OntoType, ClauseOp, Lang)
+# are derived directly from M1 Python Enums so YAML and code never drift apart.
+structure:
+  max_entity_slots: 32              # SLOT_0 .. SLOT_31 per turn (working registers)
+  max_oov_bytes: 32                 # UTF-8 byte fallback encoder length
+  max_frame_depth: 4                # Max nested clause depth
+
+# Working memory (O(1) symmetric Gated Delta-Rule + local window), 2-tier retrieval & SQLite policies.
+memory:
+  local_window_turns: 8
+  delta_rule_eps: 1.0e-6
+  delta_alpha_init_bias: 2.2        # sigmoid(2.2) ~= 0.90 initial retention
+  delta_beta_scale: 2.0             # beta_t = 2*sigmoid(.) in (0, 2) -> unlocks negative eigenvalues (Grazzi ICLR 2025)
+  delta_beta_init_bias: -1.9459     # 2*sigmoid(-ln 7) = 0.25 initial write rate
+  surprise_momentum: 0.5            # Titans-inspired gradient-free Wake surprise EMA
+  retrieval:
+    use_vector_search: true         # Dense cosine over fp16/bf16 embed BLOBs (swap to ANN at >100K facts)
+    vector_weight: 0.4              # Hybrid score = vector_weight * cos + ppr_weight * ppr (sums to 1.0)
+    use_ppr: true                   # Tier-1 sparse Personalized PageRank on SQLite graph (HippoRAG 2)
+    ppr_weight: 0.6
+    ppr_damping: 0.6
+    ppr_iters: 15
+    embed_storage_dtype: "float16"  # 128 bytes/vector for concept_vec_dim=64 (1M vectors ~= 128 MB)
+    ann_switch_threshold: 100000    # Auto-recommend USearch/FAISS HNSW index above this fact count
+    initial_topk: 12                # K_0 facts before loop r=1
+    active_max_hops: 3              # Tier-2 mid-loop ActiveRetrievalHead max SQLite queries/turn
+    active_step_k: 4                # +K_step new facts per active hop
+    active_gate_threshold: 0.5
+    max_total_facts: 24             # Hard buffer cap K_max
+  der_pp:
+    logit_mse_weight: 0.5           # alpha_der: MSE against stored teacher_logits (Buzzega NeurIPS 2020)
+    label_ce_weight: 1.0            # beta_der: CE against ground-truth buffer labels
+  replay_mix:
+    new_and_corrections: 0.40
+    mini_world_current: 0.40
+    older_levels_review: 0.20
+  replay_priority_alpha: 0.6
+  correction_priority_boost: 3.0
+  regression_max_drop: 0.02         # Auto-rollback Sleep checkpoint if old-level accuracy drops > 2%
+  formula_induction_min_count: 3
+  formula_auto_verify_accuracy: 0.95
+  formula_auto_verify_samples: 20
+
+# Positional encoding separated by data geometry (avoid fake 1D order bias on unordered facts/slots).
+positional:
+  surface_encoder: "rope"           # EN/VI text is an ordered 1D sequence
+  surface_rope_base: 10000.0
+  reasoning_core: "none"            # BinGraph slots & SQLite top-K facts are unordered sets/graphs
+
+# Adaptive Recurrent Depth (System 1/2), Slot Attention, TBPTT & Verifier.
+# r_max_train / r_max_eval live solely on hardware_profiles to avoid duplication.
+reasoning:
+  dual_state_zy: true               # TRM dual-state: latent thought Z_r + draft answer graph Y_r
+  slot_attention_iters: 3           # Competitive softmax over M=32 slots (Locatello NeurIPS 2020)
+  tbptt_steps: 4                    # Backprop through last k iterations only (no_grad + detach earlier)
+  depth_sampling:
+    enabled: true                   # Huginn Log-Normal Poisson depth sampling during training
+    sigma: 0.5
+  input_injection: true
+  use_step_embeddings: true
+  norm_type: "rmsnorm"
+  norm_eps: 1.0e-6
+  qk_norm: true
+  halting:
+    mode: "convergence"             # convergence (default: state-delta + Q_head BCE) | ponder_kl (ablation)
+    state_delta_tol: 0.02           # Halt when ||Z_r - Z_{r-1}|| / (||Z_r|| + eps) < tol
+    stability_steps: 2              # Require criterion stability across N consecutive steps at eval
+    warmup_fixed_steps: 4           # Run fixed depth during early training warmup
+    ponder_lambda_prior: 0.25       # Only used when mode == "ponder_kl"
+    ponder_halt_threshold: 0.85     # Only used when mode == "ponder_kl"
+  verifier_thresholds:
+    p_known_min: 0.55               # Fallback before split conformal quantile q_hat is calibrated
+    p_consistent_min: 0.50
+    p_grounded_min: 0.60
+
+# Model scale presets (all d_model/d_ff multiples of 16; d_head in {32, 64, 128} for SDPA warps).
+# Analytical param counts cover full architecture (incl. Slot Attention, ActiveRetrieval, JEPA WM).
+# reasoning_dropout is 0.0 across all presets so random masks don't corrupt recurrent state h_r.
+presets:
+  bin-nano:
+    # [ANALYTICAL] ~1.69M params (~3.2 MB BF16) — fast CPU / CI tests & muP LR proxy (d_base=128)
+    d_model: 128
+    n_heads: 4
+    d_head: 32
+    d_ff: 352
+    encoder_layers: 1
+    reason_sublayers: 1
+    oov_byte_dim: 64
+    concept_vec_dim: 32
+    surface_dropout: 0.0
+    reasoning_dropout: 0.0
+
+  bin-tiny:
+    # [ANALYTICAL] ~4.72M params (~9.0 MB BF16) — fast GPU smoke runs
+    d_model: 192
+    n_heads: 6
+    d_head: 32
+    d_ff: 512
+    encoder_layers: 2
+    reason_sublayers: 2
+    oov_byte_dim: 96
+    concept_vec_dim: 48
+    surface_dropout: 0.0
+    reasoning_dropout: 0.0
+
+  bin-base:
+    # [ANALYTICAL] ~8.37M full (~6.95M core-only; ~16.0 MB BF16) — primary target on NHATHAO RTX 3050 6 GB
+    d_model: 256
+    n_heads: 4
+    d_head: 64
+    d_ff: 688
+    encoder_layers: 2
+    reason_sublayers: 2
+    oov_byte_dim: 128
+    concept_vec_dim: 64
+    surface_dropout: 0.0
+    reasoning_dropout: 0.0
+
+  bin-small:
+    # [ANALYTICAL] ~18.47M params (~35.2 MB BF16) — higher capacity (enable grad_checkpointing on 6 GB)
+    d_model: 384
+    n_heads: 6
+    d_head: 64
+    d_ff: 1024
+    encoder_layers: 2
+    reason_sublayers: 2
+    oov_byte_dim: 128
+    concept_vec_dim: 96
+    surface_dropout: 0.05
+    reasoning_dropout: 0.0
+
+  bin-medium:
+    # [ANALYTICAL] ~40.22M params (~76.7 MB BF16) — scale-up experiment (12 GB+ GPU)
+    d_model: 512
+    n_heads: 8
+    d_head: 64
+    d_ff: 1376
+    encoder_layers: 3
+    reason_sublayers: 3
+    oov_byte_dim: 160
+    concept_vec_dim: 128
+    surface_dropout: 0.05
+    reasoning_dropout: 0.0
+
+# Fair ablation matrix (same target parameter budget across B0 / B1 / B2 / M1).
+variants:
+  B0:
+    description: "Fixed-depth baseline (no weight-shared recurrence, no O(1) Delta state)"
+    use_delta_state: false
+    use_adaptive_recurrence: false
+    use_verifier_head: false
+  B1:
+    description: "Fixed-depth + Hybrid O(1) Gated Delta-Rule working memory"
+    use_delta_state: true
+    use_adaptive_recurrence: false
+    use_verifier_head: false
+  B2:
+    description: "Adaptive Recurrent Depth without O(1) Delta state (isolates recurrence)"
+    use_delta_state: false
+    use_adaptive_recurrence: true
+    use_verifier_head: true
+  M1:
+    description: "Full bin: Adaptive Recurrent Depth (1..R) + Hybrid O(1) Delta state + Verifier"
+    use_delta_state: true
+    use_adaptive_recurrence: true
+    use_verifier_head: true
+
+# Optimizer & schedule tuned for a small weight-shared recurrent model + continual Wake-Sleep
+# (NOT copied blindly from multi-billion LLM one-shot pretraining).
+training:
+  optimizer: "adamw"
+  fused_optimizer: true             # Uses fused CUDA AdamW kernel when running on CUDA
+  grad_set_to_none: true
+  lr: 6.0e-4                        # Higher base LR suited to ~1M-15M blank-slate params
+  min_lr: 6.0e-5
+  lr_multipliers:
+    surface_and_embed: 1.0
+    recurrent_core: 0.5             # Shared block accumulates gradients across R steps
+    halting_and_verifier: 1.0
+  weight_decay: 0.01
+  exclude_norm_and_bias_wd: true
+  betas: [0.9, 0.98]                # More stable than 0.95 for small batches + replay/RLVR noise
+  eps: 1.0e-8
+  grad_clip_norm: 1.0
+  lr_schedule: "wsd"                # wsd (Warmup-Stable-Decay, continual-friendly) | constant | cosine
+  warmup_steps: 50
+  decay_ratio: 0.15                 # Tail decay fraction for wsd schedule
+  label_smoothing: 0.0
+  eval_every_steps: 200
+  ema:
+    enabled: true                   # Critical for tiny recursive networks on small data (TRM 2025)
+    decay: 0.999
+    warmup: true                    # mu_t = min(decay, (1 + t) / (10 + t))
+    eval_use_ema: true
+  plasticity:
+    continual_backprop_rate: 0.001  # Re-init low-utility SwiGLU units w/ zero out-col (Nature 2024)
+    maturity_steps: 500
+    shrink_perturb_lambda: 0.995    # Optional before deep Sleep (Ash & Adams NeurIPS 2020)
+    shrink_perturb_noise: 0.005
+  rlvr_algorithm: "dr_grpo"         # dr_grpo (unbiased, COLM 2025) | grpo (ablation)
+  rlvr_group_size: 4
+  preference_algorithm: "simpo"     # simpo (reference-free) | dpo (ablation)
+  simpo_beta: 2.0
+  simpo_margin: 0.5
+  conformal_alpha: 0.05             # Split conformal selective prediction error bound (1 - alpha = 95%)
+
+# Interactive Wake-Sleep consolidation schedules (/sleep [quick|standard|deep]).
+sleep_schedules:
+  quick:
+    steps: 50
+    lr_scale: 0.35
+    lr_schedule: "constant"
+    apply_shrink_perturb: false
+    run_formula_induction: true
+    run_regression_gate: true
+  standard:
+    steps: 250
+    lr_scale: 0.50
+    lr_schedule: "wsd"
+    apply_shrink_perturb: false
+    run_formula_induction: true
+    run_regression_gate: true
+  deep:
+    steps: 1000
+    lr_scale: 0.75
+    lr_schedule: "wsd"
+    apply_shrink_perturb: true
+    run_formula_induction: true
+    run_regression_gate: true
+
+# Staged multi-task loss activation (G1 -> G4; avoid blasting competing losses on step 0).
+loss_stages:
+  stage_0_grounding:
+    parse: 1.0
+    reason: 1.0
+    depth_sup: 0.0
+    active_ret: 0.0
+    halting: 0.0
+    verifier: 0.0
+    world_model: 0.0
+    rlvr: 0.0
+    collocation: 0.0
+  stage_1_reasoning:
+    parse: 1.0
+    reason: 1.0
+    depth_sup: 0.2
+    active_ret: 0.2
+    halting: 0.0
+    verifier: 0.0
+    world_model: 0.0
+    rlvr: 0.0
+    collocation: 0.0
+  stage_2_calibration:
+    parse: 1.0
+    reason: 1.0
+    depth_sup: 0.2
+    active_ret: 0.2
+    halting: 0.05
+    verifier: 0.5
+    world_model: 0.0
+    rlvr: 0.0
+    collocation: 0.0
+  stage_3_interactive:
+    parse: 1.0
+    reason: 1.0
+    depth_sup: 0.1
+    active_ret: 0.2
+    halting: 0.05
+    verifier: 0.5
+    world_model: 0.2
+    rlvr: 0.5
+    collocation: 0.3
+
+rewards:
+  correct_answer: 1.0
+  wrong_or_contradiction: -1.0
+  calibrated_abstain_unknown: 0.2
+  unnecessary_abstain_known: -0.3
+  extra_step_penalty: -0.01
+
+# Developmental curriculum pass thresholds (see docs/PLAN.md Section 4).
+curriculum_gates:
+  level_0_concept_and_oov: 0.98
+  level_1_meaning: 0.95
+  level_1_grammar: 0.98
+  level_2_cross_lingual_ood: 0.90
+  level_3_multihop: 0.85
+  level_3_abstention: 0.90
+  level_4_max_regression_drop: 0.02
+
+# Training telemetry & health diagnostics (essential when iterating on a custom architecture).
+diagnostics:
+  log_every_steps: 20
+  profile_vram_every_steps: 100
+  log_grad_norm: true
+  log_update_ratio: true
+  log_delta_state_norm: true
+  log_step_histogram: true
+  abort_on_non_finite: true
+
+# Crash-safe checkpoint & run reproducibility contract.
+checkpoint:
+  save_every_steps: 500
+  keep_last: 3
+  save_optimizer: true
+  save_rng_state: true
+  save_resolved_config: true
+  save_git_rev: true
+  atomic_write: true

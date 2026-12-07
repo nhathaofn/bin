@@ -1,1 +1,1 @@
-"""Blank-slate bilingual (EN-VI) Neuro-Symbolic AI agent package."""
+"""bin — Low-VRAM blank-slate bilingual (EN-VI) Neuro-Symbolic AI model & agent."""

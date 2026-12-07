@@ -15,12 +15,16 @@ configs/*.local.yaml
 # Personal assistant workspace rules (kept locally at repo root)
 GEMINI.md
 
-# Runtime databases, checkpoints & logs
+# Runtime databases, experiment runs, checkpoints, bundles & logs
 data/*.db
 data/*.db-wal
 data/*.db-shm
+runs/
 checkpoints/
+exports/
 logs/
+*.binpkg
+*.usearch
 *.pt
 *.pth
 *.safetensors

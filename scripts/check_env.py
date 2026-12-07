@@ -1,8 +1,10 @@
-"""Verify Python, PyTorch (CUDA/CPU), dtype, hardware profile, SQLite WAL & portable paths."""
+"""Verify Python, PyTorch (CUDA/CPU), AMP precision, fused AdamW, SQLite WAL & bin configs."""
 
 from __future__ import annotations
 
 import argparse
+import importlib.metadata
+import math
 import os
 import pathlib
 import sqlite3
@@ -11,6 +13,7 @@ import tempfile
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 import yaml
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -18,11 +21,11 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from src.config import (  # noqa: E402
-    auto_select_hardware_profile,
     load_model_config,
     load_paths_config,
-    resolve_runtime_dtype,
+    resolve_effective_config,
 )
+from src.experiment import configure_torch_runtime  # noqa: E402
 
 
 def assert_on_drive(path_str: str, required_drive: str, label: str) -> None:
@@ -32,10 +35,21 @@ def assert_on_drive(path_str: str, required_drive: str, label: str) -> None:
         raise RuntimeError(f"{label} ({p}) is on drive {drive}:, expected {required_drive}:")
 
 
+def _pkg_version(name: str) -> str:
+    try:
+        return importlib.metadata.version(name)
+    except importlib.metadata.PackageNotFoundError:
+        return "<not installed>"
+
+
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Verify daudau environment setup.")
+    parser = argparse.ArgumentParser(description="Verify bin environment setup.")
     parser.add_argument("--profile", default=None, help="Override hardware profile name.")
     parser.add_argument("--preset", default=None, help="Override model preset name.")
+    parser.add_argument("--variant", default=None, help="Override ablation variant (B0/B1/B2/M1).")
+    parser.add_argument("--stage", default=None, help="Override active loss stage.")
+    parser.add_argument("--dtype", default=None, help="Override runtime compute_dtype.")
+    parser.add_argument("--delta-steps", type=int, default=100, help="Delta-rule stability smoke steps.")
     parser.add_argument("--allow-cpu", action="store_true", help="Exit 0 even if CUDA is unavailable.")
     return parser.parse_args()
 
@@ -45,31 +59,30 @@ def main() -> int:
     paths_cfg = load_paths_config(ROOT)
     model_cfg = load_model_config(ROOT)
 
-    req_drive = paths_cfg["guards"].get("require_drive")
+    req_drive = paths_cfg.guards.require_drive
     if req_drive:
         assert_on_drive(sys.executable, req_drive, "sys.executable")
-        assert_on_drive(paths_cfg["cache"]["root"], req_drive, "cache.root")
-        assert_on_drive(paths_cfg["storage"]["memory_db"], req_drive, "storage.memory_db")
-        assert_on_drive(paths_cfg["storage"]["checkpoints_dir"], req_drive, "storage.checkpoints_dir")
+        assert_on_drive(paths_cfg.cache_root, req_drive, "cache.root")
+        for key, path_val in paths_cfg.storage.items():
+            assert_on_drive(path_val, req_drive, f"storage.{key}")
 
-    local_override = ROOT / "configs" / "paths.local.yaml"
-    print(f"Repo root    : {paths_cfg['project_root']}")
-    print(f"Local paths  : {local_override if local_override.is_file() else '<none — using portable defaults>'}")
-    print(f"Cache root   : {paths_cfg['cache']['root']} (require_drive={req_drive or 'any'})")
+    print(f"Model / pkg  : {model_cfg.model_name} (pkg bin=={_pkg_version('bin')})")
+    print(f"Repo root    : {paths_cfg.project_root}")
+    print(f"Local paths  : {paths_cfg.local_override_used or '<none — portable defaults>'}")
+    print(f"Local model  : {model_cfg.local_override_used or '<none — repo defaults>'}")
+    print(f"Cache root   : {paths_cfg.cache_root} (require_drive={req_drive or 'any'})")
     print(f"Python       : {sys.version.split()[0]} ({sys.executable})")
-    print(f"NumPy        : {np.__version__}")
-    print(f"PyYAML       : {yaml.__version__}")
-    print(f"SQLite       : {sqlite3.sqlite_version}")
-    print(f"PyTorch      : {torch.__version__}")
-    print(f"Torch CUDA   : {torch.version.cuda}")
+    print(f"Core deps    : numpy=={np.__version__} | pyyaml=={yaml.__version__} | sqlite=={sqlite3.sqlite_version}")
+    print(f"Dev/CLI deps : pytest=={_pkg_version('pytest')} | rich=={_pkg_version('rich')} | ruff=={_pkg_version('ruff')}")
+    print(f"PyTorch      : {torch.__version__} (cuda={torch.version.cuda})")
+
     cuda_ok = torch.cuda.is_available()
     print(f"CUDA avail   : {cuda_ok}")
-
-    for env_name in ("UV_CACHE_DIR", "PIP_CACHE_DIR", "TORCH_HOME", "HF_HOME", "TEMP"):
+    for env_name in ("UV_CACHE_DIR", "PIP_CACHE_DIR", "TORCH_HOME", "TEMP"):
         print(f"  {env_name:14s} = {os.environ.get(env_name, '<unset>')}")
 
     # Verify SQLite WAL mode & Vietnamese UTF-8 NFC
-    tmp_dir = pathlib.Path(paths_cfg["cache"]["tmp"])
+    tmp_dir = pathlib.Path(paths_cfg.cache["tmp"])
     tmp_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=tmp_dir) as td:
         db_file = pathlib.Path(td) / "wal_check.db"
@@ -83,81 +96,126 @@ def main() -> int:
             raise RuntimeError(f"SQLite WAL/UTF-8 check failed: mode={mode}, val={val!r}")
     print("SQLite WAL   : OK (UTF-8 Vietnamese verified)")
 
+    dev_idx = model_cfg.runtime.device_index
     total_vram_gb: float | None = None
     bf16_ok = False
     if cuda_ok:
-        props = torch.cuda.get_device_properties(0)
+        if dev_idx >= torch.cuda.device_count():
+            raise RuntimeError(
+                f"runtime.device_index={dev_idx} out of range (device_count={torch.cuda.device_count()})"
+            )
+        props = torch.cuda.get_device_properties(dev_idx)
         total_vram_gb = props.total_memory / (1024**3)
         bf16_ok = torch.cuda.is_bf16_supported()
         print(
-            f"GPU 0        : {props.name} | cc={props.major}.{props.minor} | "
+            f"GPU {dev_idx}        : {props.name} | cc={props.major}.{props.minor} | "
             f"total_vram={props.total_memory / (1024**2):.0f} MiB ({total_vram_gb:.2f} GiB) | bf16={bf16_ok}"
         )
 
-    profile_name = args.profile or model_cfg["active_hardware_profile"]
-    if profile_name == "auto":
-        profile_name = auto_select_hardware_profile(cuda_ok, total_vram_gb)
-    hw_profile = model_cfg["hardware_profiles"][profile_name]
-
-    preset_name = args.preset or model_cfg["active_preset"]
-    preset = model_cfg["presets"][preset_name]
-    if preset["n_heads"] * preset["d_head"] != preset["d_model"]:
-        raise RuntimeError(f"Invalid preset {preset_name}: n_heads * d_head != d_model")
-
-    eff_batch = hw_profile["batch_size"] * hw_profile["grad_accum"]
-    dtype_str = resolve_runtime_dtype(hw_profile["dtype"], cuda_ok, bf16_ok)
+    eff = resolve_effective_config(
+        model_cfg,
+        cuda_available=cuda_ok,
+        total_vram_gb=total_vram_gb,
+        bf16_supported=bf16_ok,
+        profile_override=args.profile,
+        preset_override=args.preset,
+        variant_override=args.variant,
+        loss_stage_override=args.stage,
+        compute_dtype_override=args.dtype,
+    )
+    hw = eff.hardware
+    pr = eff.preset
     print(
-        f"HW profile   : {profile_name} | batch={hw_profile['batch_size']}x{hw_profile['grad_accum']} "
-        f"(eff={eff_batch}) | grad_ckpt={hw_profile['grad_checkpointing']} | dtype={dtype_str} | "
-        f"max_seq={hw_profile['max_seq_len']} | R={hw_profile['r_max_train']}/{hw_profile['r_max_eval']}"
+        f"HW profile   : {eff.profile_name} ({eff.device}) | batch={hw.batch_size}x{hw.grad_accum} "
+        f"(eff={eff.effective_batch_size}) | workers={hw.num_workers} | grad_ckpt={hw.grad_checkpointing} | "
+        f"max_surf={hw.max_surface_len} | R={hw.r_max_train}/{hw.r_max_eval}"
     )
     print(
-        f"Model config : preset={preset_name} variant={model_cfg['active_variant']} "
-        f"d_model={preset['d_model']} heads={preset['n_heads']} d_ff={preset['d_ff']} "
-        f"sleep={model_cfg['active_sleep_schedule']}"
+        f"Precision    : param={eff.param_dtype} | compute={eff.compute_dtype} | "
+        f"state={eff.state_dtype} (snap={eff.state_snapshot_dtype}) | "
+        f"autocast={eff.use_autocast} | tf32={eff.runtime.allow_tf32} | fused_adamw={eff.use_fused_optimizer}"
+    )
+    print(
+        f"Model config : preset={eff.preset_name} variant={eff.variant_name} "
+        f"d_model={pr.d_model} heads={pr.n_heads}x{pr.d_head} d_ff={pr.d_ff} "
+        f"zy={eff.reasoning.dual_state_zy} slots_it={eff.reasoning.slot_attention_iters} "
+        f"tbptt={eff.reasoning.tbptt_steps} halting={eff.reasoning.halting.mode}"
+    )
+    ret = eff.memory.retrieval
+    print(
+        f"Train / mem  : sched={eff.training.lr_schedule} ema={eff.training.ema.decay if eff.training.ema.enabled else 'off'} "
+        f"rlvr={eff.training.rlvr_algorithm} pref={eff.training.preference_algorithm} "
+        f"conformal_a={eff.training.conformal_alpha} ret=vec({ret.vector_weight})+ppr({ret.ppr_weight}) "
+        f"emb={ret.embed_storage_dtype} k={ret.initial_topk}->{ret.max_total_facts} "
+        f"stage={eff.loss_stage_name} sleep={eff.sleep_schedule_name}"
     )
 
-    if not cuda_ok:
-        if args.allow_cpu:
-            print("CPU mode     : OK (--allow-cpu set; skipping CUDA smoke test)")
+    if eff.device_type != "cuda":
+        if args.allow_cpu or hw.device == "cpu":
+            print("CPU mode     : OK (skipping CUDA smoke test)")
             return 0
-        print("ERROR: torch.cuda.is_available() is False! Pass --allow-cpu for CPU-only check.", file=sys.stderr)
+        print("ERROR: CUDA unavailable! Pass --allow-cpu for CPU-only check.", file=sys.stderr)
         return 1
 
-    dev = torch.device("cuda:0")
-    torch_dtype = getattr(torch, dtype_str)
+    rt_torch = configure_torch_runtime(eff)
+    dev = rt_torch["device"]
+    param_dtype = rt_torch["param_dtype"]
+    compute_dtype = rt_torch["compute_dtype"]
+    state_dtype = rt_torch["state_dtype"]
+
     torch.cuda.reset_peak_memory_stats(dev)
-    torch.manual_seed(model_cfg["runtime"]["seed"])
 
-    d_m = preset["d_model"]
-    a = torch.randn(hw_profile["batch_size"], d_m, device=dev, dtype=torch_dtype, requires_grad=True)
-    b = torch.randn(d_m, d_m, device=dev, dtype=torch_dtype, requires_grad=True)
-    out = (a @ b).sum()
-    out.backward()
-    if not (torch.isfinite(out) and torch.isfinite(a.grad).all() and torch.isfinite(b.grad).all()):
-        raise RuntimeError(f"Non-finite output or gradient in {dtype_str} smoke test")
+    # AMP smoke test: FP32 master weights + BF16/FP16 autocast + fused AdamW + SDPA
+    d_m, nh, dh = pr.d_model, pr.n_heads, pr.d_head
+    lin = torch.nn.Linear(d_m, d_m, bias=False, device=dev, dtype=param_dtype)
+    opt = torch.optim.AdamW(
+        lin.parameters(),
+        lr=eff.training.lr,
+        betas=eff.training.betas,
+        eps=eff.training.eps,
+        weight_decay=eff.training.weight_decay,
+        fused=eff.use_fused_optimizer,
+    )
+    x = torch.randn(hw.batch_size, eff.structure.max_entity_slots, d_m, device=dev, dtype=param_dtype)
+    with torch.amp.autocast(device_type="cuda", dtype=compute_dtype, enabled=eff.use_autocast):
+        y = lin(x)
+        q = y.view(hw.batch_size, eff.structure.max_entity_slots, nh, dh).transpose(1, 2)
+        attn = F.scaled_dot_product_attention(q, q, q)
+        loss = attn.float().pow(2).mean()
+    opt.zero_grad(set_to_none=eff.training.grad_set_to_none)
+    loss.backward()
+    if not (torch.isfinite(loss) and lin.weight.grad is not None and torch.isfinite(lin.weight.grad).all()):
+        raise RuntimeError("Non-finite loss or gradient in AMP CUDA smoke test")
+    opt.step()
 
-    # Quick contraction sanity check for Gated Delta-Rule update on CUDA
+    # Contraction sanity check for symmetric Gated Delta-Rule (incl. negative eigenvalues when scale == 2.0)
+    mem = eff.memory
+    alpha_val = 1.0 / (1.0 + math.exp(-mem.delta_alpha_init_bias))
+    beta_init = mem.delta_beta_scale / (1.0 + math.exp(-mem.delta_beta_init_bias))
+    beta_hi = max(beta_init, mem.delta_beta_scale - 0.02)
     with torch.no_grad():
-        nh, dh = preset["n_heads"], preset["d_head"]
-        state = torch.zeros(nh, dh, dh, device=dev, dtype=torch.float32)
-        for _ in range(100):
-            k = torch.randn(nh, dh, device=dev, dtype=torch.float32)
-            k = k / (k.norm(dim=-1, keepdim=True) + 1e-6)
-            v = torch.randn(nh, dh, device=dev, dtype=torch.float32)
-            alpha = torch.full((nh, 1, 1), 0.95, device=dev)
-            beta = torch.full((nh, 1, 1), 0.25, device=dev)
+        state = torch.zeros(nh, dh, dh, device=dev, dtype=state_dtype)
+        alpha = torch.full((nh, 1, 1), alpha_val, device=dev, dtype=state_dtype)
+        for step in range(args.delta_steps):
+            k = torch.randn(nh, dh, device=dev, dtype=state_dtype)
+            k = k / (k.norm(dim=-1, keepdim=True) + mem.delta_rule_eps)
+            v = torch.randn(nh, dh, device=dev, dtype=state_dtype)
+            beta_cur = beta_init if step < args.delta_steps // 2 else beta_hi
+            beta = torch.full((nh, 1, 1), beta_cur, device=dev, dtype=state_dtype)
             s_dec = alpha * state
             sk = torch.einsum("hij,hj->hi", s_dec, k)
-            err = v - sk
-            state = s_dec + beta * torch.einsum("hi,hj->hij", err, k)
+            state = s_dec + beta * torch.einsum("hi,hj->hij", v - sk, k)
         max_norm = float(state.norm(dim=(-2, -1)).max().item())
         if not np.isfinite(max_norm):
             raise RuntimeError("Delta-rule state became non-finite")
 
     torch.cuda.synchronize(dev)
     peak_mb = torch.cuda.max_memory_allocated(dev) / (1024**2)
-    print(f"CUDA smoke   : OK ({dtype_str}) | Delta 100-step max Frobenius norm={max_norm:.3f} | peak_alloc={peak_mb:.2f} MiB")
+    print(
+        f"CUDA smoke   : OK (param={eff.param_dtype}, amp={eff.compute_dtype}, fused={eff.use_fused_optimizer}) | "
+        f"Delta {args.delta_steps}-step (a={alpha_val:.2f}, b0={beta_init:.2f}, b_max={beta_hi:.2f}) "
+        f"max_norm={max_norm:.3f} | peak_alloc={peak_mb:.2f} MiB"
+    )
     return 0
 
 

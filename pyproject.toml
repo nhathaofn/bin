@@ -3,9 +3,9 @@ requires = ["setuptools>=75.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "rebase-lang-agent"
+name = "bin"
 version = "0.1.0"
-description = "Low-VRAM blank-slate bilingual (EN-VI) Neuro-Symbolic AI agent"
+description = "bin — Low-VRAM blank-slate bilingual (EN-VI) Neuro-Symbolic AI model & agent"
 requires-python = ">=3.12,<3.14"
 dependencies = [
     "numpy>=2.0",
@@ -13,8 +13,13 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+cli = [
+    "rich>=13.0",
+]
 dev = [
     "pytest>=8.0",
+    "ruff>=0.8",
+    "rich>=13.0",
 ]
 
 [tool.setuptools.packages.find]
@@ -25,3 +30,12 @@ include = ["src*"]
 testpaths = ["tests"]
 pythonpath = ["."]
 addopts = "-q"
+
+[tool.ruff]
+target-version = "py313"
+line-length = 100
+src = ["."]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = ["E501"]

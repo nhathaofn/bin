@@ -1,8 +1,9 @@
-# PROJECT_SPEC — Kiến Trúc AI Agent Tự Thiết Kế Từ Đầu (Hướng Low-VRAM, Windows)
+# PROJECT_SPEC — `bin`: Kiến Trúc & Model AI Agent Tự Thiết Kế Từ Đầu (Low-VRAM, Windows)
 
-- **Ngày tạo:** 2026-12-07
-- **Thư mục dự án:** `D:\nhathao\project\manager`
-- **Trạng thái tổng thể:** Đã chốt thiết kế **Chặng 0** và **hoàn thành Mốc M0** (khung dự án, cấu hình `D:\`, `.venv` Python `3.13.17` + `torch==2.11.0+cu128` đã kiểm chứng CUDA BF16 trên RTX 3060). Sẵn sàng sang **Mốc M1** trong `PLAN.md` (tạm gác nhánh coding để ưu tiên lõi tư duy + giao tiếp song ngữ Anh–Việt).
+- **Ngày tạo / cập nhật:** 2026-12-07
+- **Tên dự án & model:** **`bin`** (package `bin==0.1.0`)
+- **Thư mục dự án:** `D:\nhathao\Projects\bin` (máy chính: `NHATHAO`)
+- **Trạng thái tổng thể:** Đã chốt thiết kế **Chặng 0** và **hoàn thành + tối ưu Mốc M0**, đồng bộ hoàn toàn để **train + chạy cục bộ trên máy `NHATHAO`** (`.venv` Python `3.13.18` + `torch==2.14.1+cu126`, đã kiểm chứng AMP FP32/BF16, `fused AdamW`, SDPA trên **RTX 3050 6 GB Laptop GPU**). Nếu về sau thiếu VRAM sẽ tính phương án scale sau. Sẵn sàng sang **Mốc M1** trong `docs/PLAN.md`.
 - **Quy ước độ tin cậy trong tài liệu:**
   - `[ĐÃ ĐO]`: Đọc trực tiếp từ máy trong phiên ngày `2026-12-07`.
   - `[CHƯA ĐO]`: Bị chặn quyền hoặc chưa kiểm tra trực tiếp trên máy.
@@ -47,58 +48,64 @@ Nhờ tách cứng giao diện này, giai đoạn đầu có thể kiểm chứn
 
 ---
 
-## 2. Cấu hình máy & Toolchain hiện tại
+## 2. Cấu hình máy & Toolchain hiện tại (`NHATHAO`)
 
 ### 2.1. Thông số phần cứng & hệ điều hành `[ĐÃ ĐO]`
 
 | Thành phần | Giá trị đo thực tế (2026-12-07) | Ghi chú ảnh hưởng tới dự án |
 | :--- | :--- | :--- |
-| **OS** | Windows 11 Pro `26H2` (`Win32NT 10.0.26300.0`, `CurrentBuild: 26300`, `UBR: 9974`) | Registry hiển thị `ProductName: Windows 10 Pro` theo chuẩn tương thích cũ của Windows 11. |
-| **CPU** | `11th Gen Intel(R) Core(TM) i5-11400F @ 2.60GHz` (`~MHz: 2592`, `12` luồng logic, `Family 6 Model 167 Stepping 1`) | Đủ cho dataloader/prototype nhẹ; giới hạn nếu chạy song song nhiều sandbox compile nặng. |
-| **GPU** | `NVIDIA GeForce RTX 3060` (`12288 MiB` VRAM, `WDDM`, TDP cap `170W`) | Tại thời điểm đo: trống `10240 MiB`, đang dùng `1874 MiB` (lần đo đầu `1821 MiB`), `44C` idle, `15W`. |
-| **Driver / CUDA / Arch** | Driver `610.88`, CUDA UMD `13.3`, Compute Capability `8.6` (Ampere GA106) | Hỗ trợ native **BF16 / TF32** và FlashAttention-2. **Không có FP8 Tensor Core** (cần `sm_89+`). |
-| **PCIe** | Tối đa **Gen 3 x16** (lúc idle tự hạ về Gen 1, độ rộng hiện tại `x16`) | Băng thông offload GPU ↔ RAM bị giới hạn ở PCIe 3.0. |
-| **RAM** | `31.89 GB` (`34237734912` bytes) tổng; `15.86 GB` trống (`50%` load) | Đủ cho prototype, merge/convert model nhỏ. |
-| **Pagefile (Commit)** | Commit tổng `33.89 GB`, trống `14.56 GB` → Pagefile hiện chỉ khoảng **`~2.0 GB`** | **Nút thắt:** rất nhỏ, dễ gây OOM/crash khi load dữ liệu lớn, offload RAM hoặc convert weights. |
-| **Ổ `C:\`** | NTFS, `222.02 GB` tổng, **`23.78 GB` trống** | **Nút thắt nghiêm trọng:** tuyệt đối không để cache ML, venv, dataset, Docker hay checkpoint trên `C:\`. |
-| **Ổ `D:\`** | NTFS, `465.76 GB` tổng, **`301.77 GB` trống** | Ổ chính dùng để chứa toàn bộ cache, môi trường ảo, dataset và checkpoint. |
+| **OS** | Windows 11 Home `26H2` (`Win32NT 10.0.26300.0`, `CurrentBuild: 26300`, `UBR: 9974`, `EditionID: Core`) | Registry hiển thị `ProductName: Windows 10 Home` theo chuẩn tương thích cũ của Windows 11. |
+| **CPU** | `13th Gen Intel(R) Core(TM) i5-13420H` (`8` nhân vật lý, `12` luồng logic, `Family 6 Model 186 Stepping 2`, `~MHz: 2611`) | Dư sức cho dataloader, Mini-World và SQLite cục bộ. |
+| **GPU** | `NVIDIA GeForce RTX 3050 6GB Laptop GPU` (`6144 MiB` VRAM, `WDDM`, TDP cap `75W`) | Lúc idle: trống `6002 MiB` (`0 MiB` app dùng), `42–43C`, `~3–3.7W`. Profile mặc định giới hạn mục tiêu `target_vram_gb = 5.0` để chừa đệm cho WDDM. |
+| **Driver / CUDA / Arch** | Driver `560.94`, CUDA tối đa **`12.6`**, Compute Capability `8.6` (Ampere) | Hỗ trợ native **BF16 / TF32** và SDPA (`flash_sdp`, `mem_efficient_sdp`). **Không có FP8 Tensor Core** (cần `sm_89+`). Dùng wheel `cu126`. |
+| **PCIe** | **Gen 4**, hiện tại `x8` (tối đa `x16`) | Băng thông GPU ↔ RAM cao hơn PCIe 3.0; vẫn nên tránh offload liên tục khi train. |
+| **RAM** | `16 GB` DDR5-`5600` (`17179869184` bytes, 1 thanh); OS khả dụng `15.73 GB` (`5.62 GB` trống lúc đo) | Đặt `DataLoader num_workers = 0` trong profile `rtx3050-6gb` để tránh spawn process nhân đôi commit DLL PyTorch trên Windows. |
+| **Pagefile (Commit)** | Commit tổng `18.35 GB`, trống `4.78 GB` lúc đo → Pagefile hiện khoảng **`~2.62 GB`** (`C:\pagefile.sys`, auto) | Đủ cho `bin-nano`/`bin-tiny`/`bin-base`; nên tăng lên `24–32 GB` nếu sau này train preset lớn (`bin-small`/`bin-medium`). |
+| **Ổ cứng vật lý** | `SKHynix_HFS001TEJ4X112N` (**NVMe SSD** `953.9 GB`) | Tốc độ đọc/ghi nhanh cho SQLite WAL, `.cache` và checkpoint. |
+| **Ổ `C:\`** | NTFS, `451.13 GB` tổng, **`304.48 GB` trống** | Còn rất rộng (`setup_env.ps1` không tiêu tốn dung lượng `C:\`). |
+| **Ổ `D:\`** | NTFS, `250.00 GB` tổng, **`147.26 GB` trống** *(sau khi cài `.venv` + `.cache`, `-4.14 GB`)* | Chứa toàn bộ repo `D:\nhathao\Projects\bin`, `.venv`, `.cache`, `data/`, `checkpoints/`, `logs/`. |
 
 ### 2.2. Phần mềm & công cụ đã kiểm tra `[ĐÃ ĐO]`
 
-- **Đã có:**
-  - `Python 3.13.17` (64-bit, `MSC v.1944`) tại `C:\Users\PC\AppData\Local\Programs\Python\Python313\python.exe`
-  - `py.exe` tại `C:\Users\PC\AppData\Local\Programs\Python\Launcher\py.exe` *(lưu ý: `py -0p` báo `No installed Pythons found!`)*
-  - `uv 0.13.9` tại `C:\Users\PC\.local\bin\uv.exe`
-  - `git 2.56.0.windows.4` tại `C:\Program Files\Git\cmd\git.exe`
-  - `cmake 4.4.4` (gói WinLibs MinGW64)
-  - `Visual Studio 2022 BuildTools` tại `C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools` — **đã xác nhận có MSVC C++** `cl.exe` `14.44.35207` (`Hostx64\x64` và `Hostx64\x86`), `MSBuild`, `SDK`, `DIA SDK` *(chưa nằm trong `PATH` global, cần gọi qua `vcvars64.bat` khi biên dịch)*
-  - `LongPathsEnabled = 1` trong `HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem` *(đã bật sẵn)*
-  - Registry pagefile: `PagingFiles = ?:\pagefile.sys` (tự động), `ExistingPageFiles = \??\C:\pagefile.sys` *(tại lần đo lại cùng ngày `2026-12-07`: `C:\` trống `23.61 GB`, `D:\` trống `294.79 GB`, RTX 3060 trống `10533 MiB`)*
-  - File `C:\Windows\System32\wsl.exe` tồn tại
-- **Chưa có / chưa cấu hình:**
-  - `CUDA Toolkit` (`C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA` không tồn tại; `nvcc` chưa có trong `PATH`)
-  - `cl.exe` (MSVC compiler), `conda`, `ollama`, `llama-server`: chưa có trong `PATH`
-  - Thư viện ML trong Python global (`torch`, `transformers`, `peft`, `trl`, `accelerate`, `bitsandbytes`, `datasets`, `unsloth`, `deepspeed`, `triton`, `flash-attn`, `llama-cpp-python`, `vllm`, `axolotl`, `onnxruntime`, `numpy`, `scipy`): **chưa cài gói nào**
-  - Biến môi trường cache (`HF_HOME`, `PIP_CACHE_DIR`, `UV_CACHE_DIR`): **chưa đặt** (mặc định ghi vào `C:\Users\PC\...`)
+- **Đã cài & sẵn sàng trong dự án:**
+  - `uv 0.13.13` tại `C:\Users\nhath\.local\bin\uv.exe` (đã có trong User `PATH`)
+  - Môi trường ảo `.venv` tại `D:\nhathao\Projects\bin\.venv` dùng **`CPython 3.13.18`** (tự tải vào `.cache\uv_python`, tách biệt khỏi Python hệ thống)
+  - `torch==2.14.1+cu126` (CUDA `12.6`, đã kiểm chứng BF16 backward + SDPA Flash/Mem-Efficient trên RTX 3050 6 GB Laptop)
+  - `numpy==2.5.5`, `pyyaml==6.0.4`, `pytest==9.2.0`, `setuptools==78.1.0`, `rich==15.0.0`, `ruff==0.17.6`, **`bin==0.1.0`** (editable; ghim phiên bản tại `requirements.lock`)
+  - `SQLite 3.54.1` (đã kiểm chứng WAL mode & UTF-8 tiếng Việt NFC)
+  - `git 2.55.0.windows.5` tại `C:\Program Files\Git\cmd\git.exe`
+  - `cmake 4.4.4` (WinLibs MinGW64)
+  - `Visual Studio 2022 BuildTools` — có sẵn MSVC C++ `cl.exe 14.44.35207` (`Hostx64\x64`, chưa nằm trong `PATH` global, gọi qua `vcvars64.bat` khi cần biên dịch)
+  - Python hệ thống (không dùng cho repo vì vượt `requires-python = ">=3.12,<3.14"`): `Python 3.14.7` tại `C:\Program Files\Python314\python.exe`
+  - `LongPathsEnabled = 1` trong `HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem` *(đã bật)*
+- **Tùy chọn chưa cài (chưa bắt buộc ở giai đoạn prototype):**
+  - `CUDA Toolkit` (`nvcc`): chưa cài (chỉ cần nếu sau này viết custom kernel C++/CUDA)
+  - Biến môi trường cache (`UV_CACHE_DIR`, `UV_PYTHON_INSTALL_DIR`, `UV_TOOL_DIR`, `PIP_CACHE_DIR`, `TORCH_HOME`): đã lưu mức User và trong `.vscode/settings.json` trỏ về `D:\nhathao\Projects\bin\.cache\...` *(không tạo `HF_HOME` vì `bin` hoàn toàn blank-slate)*
 
-### 2.3. Thông tin chưa đo được `[CHƯA ĐO]`
-- Số nhân CPU vật lý từ WMI/CIM, model mainboard, chuẩn DDR và tốc độ bus RAM, loại ổ cứng (NVMe/SATA SSD hay HDD) — do `Get-CimInstance` bị chặn quyền (`Access to a CIM resource was not available to the client`).
-- Trạng thái cài đặt distro WSL2 — do `wsl --status` trả về `Wsl/E_ACCESSDENIED`.
+### 2.3. Thông tin chưa kiểm tra `[CHƯA ĐO]`
+- Trạng thái WSL2 / Docker Desktop (chỉ cần từ Chặng 3 khi dựng sandbox lập trình cô lập).
 
 ---
 
 ## 3. Giới hạn tính toán & Ràng buộc thực tế
 
-### 3.1. Ước tính năng lực huấn luyện trên RTX 3060 12 GB
-- `[THAM CHIẾU]` Theo whitepaper Ampere (GA106), RTX 3060 bản stock đạt peak **~25.5 TFLOPS** cho phép nhân **BF16 dense cộng dồn FP32** (`~51.0 TFLOPS` với sparsity 2:4).
-- `[ƯỚC TÍNH]` Với kiến trúc tự viết chưa tối ưu kernel mức datacenter, hiệu suất thực tế thường khoảng **5–10 TFLOPS**. Dùng công thức chuẩn $\text{FLOPs} \approx 6 \times N \times D$ ở mức lạc quan **10 TFLOPS** (nếu kiến trúc lặp $R$ vòng suy luận cho mỗi bước thì thời gian tăng gần theo hệ số $R$):
+### 3.1. Năng lực huấn luyện trên RTX 3050 6 GB Laptop (75W)
+- `[ĐÃ ĐO]` GEMM benchmark trực tiếp ngày `2026-12-07` với `torch==2.14.1+cu126` (`allow_tf32=True`):
+  - **BF16 `4096³`:** **`18.80 TFLOPS`** (`7.31 ms/iter`) · **BF16 `2048³`:** **`13.29 TFLOPS`** (`1.29 ms/iter`)
+  - **FP16 `4096³`:** **`18.27 TFLOPS`** (`7.52 ms/iter`) *(BF16 nhanh hơn nhẹ và không cần GradScaler)*
+  - **TF32 `4096³`:** **`9.28 TFLOPS`** (`14.82 ms/iter`)
+- `[ĐÃ ĐO]` Mô phỏng khối recurrent `bin-base` (`2` sublayers, `d=256, h=4, d_ff=688, B=32, R=8, BF16`, forward+backward+AdamW):
+  - `T = 64`: peak alloc **`337.0 MiB`** (`350.0 MiB` reserved)
+  - `T = 256`: peak alloc **`1272.3 MiB`** (`1462.0 MiB` reserved) — còn dư `> 4.5 GiB` VRAM
+- `[ƯỚC TÍNH]` Với kiến trúc tự viết chưa tối ưu kernel mức datacenter, hiệu suất end-to-end thực tế khoảng **4–7 TFLOPS**. Dùng công thức chuẩn $\text{FLOPs} \approx 6 \times N \times D$ ở mức lạc quan **7 TFLOPS** (nếu lặp $R$ vòng suy luận cho mỗi bước thì thời gian tăng gần theo hệ số $R$):
 
-| Quy mô ($N$) | Lượng token ($D$) | Thời gian 24/7 ở ~10 TFLOPS `[ƯỚC TÍNH]` | Dung lượng token thô `uint16` | Mức khả thi trên máy hiện tại |
+| Quy mô ($N$) | Lượng token ($D$) | Thời gian 24/7 ở ~7 TFLOPS `[ƯỚC TÍNH]` | Dung lượng token thô `uint16` | Mức khả thi trên máy hiện tại (`6 GB` VRAM) |
 | :--- | :--- | :--- | :--- | :--- |
-| **50M** | 1B | **~8.3 giờ** *(~16.7 giờ ở 5 TFLOPS)* | ~2 GB | Khả thi tốt — dùng để kiểm chứng kiến trúc & thuật toán |
-| **150M** | 5B | **~5.2 ngày** | ~10 GB | Khả thi — model mini cho logic/ngôn ngữ hẹp |
-| **1B** | 100B | **~694 ngày (~1.9 năm)** *(peak 100% vẫn ~272 ngày)* | ~200 GB | **Không khả thi local** — cần GPU cloud + thêm ổ đĩa |
-| **3B** | 500B | **~28.5 năm** | ~1 TB | **Không khả thi local** — vượt dung lượng cả 2 ổ đĩa |
+| **~8.37M (`bin-base`)** | 100M | **~12 phút** *(~1.6 giờ nếu tính hệ số `R=8`)* | ~200 MB | **Rất tốt** — cấu hình train chính *(lõi rút gọn `~6.95M`)* |
+| **50M** | 1B | **~11.9 giờ** *(~20.8 giờ ở 4 TFLOPS)* | ~2 GB | Khả thi tốt (cần `grad_checkpointing=true` khi chuỗi dài) |
+| **150M** | 5B | **~7.4 ngày** | ~10 GB | Chậm & sát trần VRAM `6 GB` — cân nhắc khi scale |
+| **1B** | 100B | **~992 ngày (~2.7 năm)** *(peak `18.8 TFLOPS` vẫn ~369 ngày)* | ~200 GB | **Không khả thi local** — tính phương án GPU lớn/cloud sau |
+| **3B** | 500B | **~40.8 năm** | ~1 TB | **Không khả thi local** — vượt dung lượng ổ đĩa |
 
 ### 3.2. Hai ranh giới kỹ thuật quan trọng cần lưu ý
 1. **Ranh giới giữa Logic/Code và Ngôn ngữ tự nhiên (khi bỏ pretrain đọc text):**
@@ -117,7 +124,7 @@ Nhờ tách cứng giao diện này, giai đoạn đầu có thể kiểm chứn
 1. **Giao diện biểu diễn (`Representation`):** Tokenizer (hoặc đọc byte thô / chunk động) + special tokens cấu trúc agent + Embedding & LM Head (có thể `weight tying` để giảm VRAM).
 2. **Lõi mạng nơ-ron (`Backbone / Reasoning Core`):** Normalization (RMSNorm, QK-Norm), Residual, mã hóa vị trí (RoPE hoặc hồi quy), **Token Mixer** (trộn ngữ cảnh giữa các bước) và **Channel Mixer** (SwiGLU / MoE).
 3. **Đường ống dữ liệu / Môi trường sinh kinh nghiệm (`Data / Experience Pipeline`):** Thay vì chỉ đọc corpus tĩnh, có môi trường tương tác, replay buffer, curriculum tăng độ khó, lưu log checkpoint có thể resume khi crash trên Windows.
-4. **Bộ máy học (`Learner`):** Hàm mục tiêu/reward, optimizer (AdamW / Muon), gradient clipping, mixed precision **BF16** (không dùng FP8 trên RTX 3060), gradient checkpointing, và fused kernels (Triton/CUDA) để tránh nghẽn băng thông VRAM.
+4. **Bộ máy học (`Learner`):** Hàm mục tiêu/reward, optimizer (AdamW / Muon), gradient clipping, mixed precision **BF16** (không dùng FP8 trên Ampere `sm_86`), gradient checkpointing, và fused kernels (Triton/CUDA) để tránh nghẽn băng thông VRAM.
 5. **Bộ máy suy luận & nén (`Inference & Quantization`):** Quản lý KV-cache hoặc recurrent state $O(1)$, constrained decoding (Grammar/JSON/AST mask để model nhỏ không sai cú pháp), lượng tử hóa 4-bit (kèm QAT nếu cần giữ độ chính xác), runtime nhẹ trên Windows (CUDA/Vulkan, không phụ thuộc PyTorch nặng khi deploy).
 6. **Hệ thống Agent & Bộ nhớ ngoài (`Agent Harness & Cognitive Memory`):** Vòng lặp điều khiển, sandbox an toàn, công cụ thật (compiler, LSP/IntelliSense, Tree-sitter AST), cùng 4 tầng bộ nhớ:
    - *Working memory:* ngữ cảnh hiện tại.
@@ -168,16 +175,17 @@ Các nhánh thiết kế cho giai đoạn ưu tiên **lõi giao tiếp song ng�
    - Lõi `v1` siêu gọn `2M–15M` tham số (base `~7.2M` `[ƯỚC TÍNH]`), đích suy luận **`<= 2–4 GB` VRAM**.
 8. **Ngôn ngữ lập trình đầu tiên sẽ dạy ở Chặng 3 (khi đã xong lõi giao tiếp):** `[TẠM GÁC]` — chốt sau khi hoàn thành và kiểm chứng lõi giao tiếp song ngữ Anh–Việt trong `PLAN.md`.
 
-### 5.2. Cần chuẩn bị trên máy Windows hiện tại (trước khi cài gói & chạy)
-- [ ] **Chuyển toàn bộ cache & dữ liệu sang `D:\`:** Thiết lập `HF_HOME`, `UV_CACHE_DIR`, `PIP_CACHE_DIR`, `TORCH_HOME`, `UV_PYTHON_INSTALL_DIR`, `TEMP`/`TMP` về `D:\ai_cache\...` để tránh làm đầy ổ `C:\` (`23.61 GB` trống).
-- [ ] **Tăng Windows Pagefile trên ổ `D:\`:** Từ chế độ tự động trên `C:\` (`~2 GB`) sang **`D:\pagefile.sys` (`32–64 GB`)** *(cần chạy PowerShell quyền Administrator và khởi động lại máy)*.
-- [x] **Bật Windows Long Paths:** Đã kiểm tra thực tế `2026-12-07` — `LongPathsEnabled = 1` đã bật sẵn.
-- [x] **Kiểm tra MSVC Build Tools:** Đã xác nhận `2026-12-07` — có sẵn `cl.exe` `14.44.35207` (`Hostx64\x64`), `MSBuild`, `SDK` dưới `C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools`.
-- [x] **Tạo virtual environment riêng trên `D:\` bằng `uv`:** Đã tạo tại `D:\nhathao\project\manager\.venv` với `CPython 3.13.17` (`2026-12-07`, cache & `TEMP` trỏ về `D:\ai_cache\`, ổ `C:\` không mất thêm dung lượng).
-- [x] **Cài stack tối thiểu cho prototype:** Đã cài `torch==2.11.0+cu128` (CUDA `12.8`, đã test BF16 + backward trên RTX 3060), `numpy==2.5.5`, `pyyaml==6.0.4`, `pytest==9.2.0`, `rebase-lang-agent==0.1.0` (editable). `D:\` còn `290.55 GB` trống (`-4.24 GB`). *(Tùy chọn sau: `triton-windows` nếu viết custom kernel.)*
-- [ ] **Cài CUDA Toolkit (chỉ khi cần biên dịch kernel C++/CUDA hoặc runtime riêng).**
-- [ ] **Chuẩn bị sandbox cô lập (Chặng 3 trở đi):** Docker / Windows Sandbox / VM (nếu dùng WSL2/Docker, **bắt buộc** đặt `ext4.vhdx` và data-root trên `D:\`).
-- [ ] **Nâng cấp tùy chọn (chỉ khi đi xa):** Thêm ổ NVMe SSD 1–2 TB nếu lưu nhiều checkpoint/dataset/Docker image; thuê GPU cloud khi cần scale vượt quá ~300M tham số hoặc context/dữ liệu lớn.
+### 5.2. Trạng thái môi trường trên máy Windows hiện tại (`NHATHAO`)
+- [x] **Gom toàn bộ cache & dữ liệu vào repo trên `D:\`:** `D:\nhathao\Projects\bin\.cache\...` (khóa trong `configs/paths.local.yaml`, `.vscode/settings.json` và biến User `UV_CACHE_DIR`, `UV_PYTHON_INSTALL_DIR`, `UV_TOOL_DIR`, `PIP_CACHE_DIR`, `TORCH_HOME`; bỏ `HF_HOME` vì không dùng trọng số có sẵn).
+- [x] **Cài `uv` & tạo virtual environment riêng:** Đã cài `uv 0.13.13` và tạo `.venv` tại `D:\nhathao\Projects\bin\.venv` với `CPython 3.13.18` (`2026-12-07`, `C:\` không mất dung lượng).
+- [x] **Cài stack đầy đủ cho prototype:** Đã cài `torch==2.14.1+cu126` (CUDA `12.6`, kiểm chứng AMP FP32/BF16 + `fused AdamW` + SDPA trên RTX 3050 6 GB Laptop), `numpy==2.5.5`, `pyyaml==6.0.4`, `pytest==9.2.0`, `setuptools==78.1.0`, `rich==15.0.0`, `ruff==0.17.6` và **`bin==0.1.0`** (editable, snapshot tại `requirements.lock`).
+- [x] **Bật Windows Long Paths:** Đã kiểm tra thực tế `2026-12-07` — `LongPathsEnabled = 1`.
+- [x] **Kiểm tra MSVC Build Tools:** Đã xác nhận `2026-12-07` — có sẵn `cl.exe 14.44.35207` (`Hostx64\x64`, phát hiện tự động qua `vswhere.exe`).
+- [x] **Khóa profile máy cục bộ (`configs/model.local.yaml`):** `rtx3050-6gb` (`bin-base`, `M1`, AMP `fp32/bf16`, `batch=64×1`, `num_workers=0`, `max_surface_len=128`, `R=8/12`).
+- [ ] **Tùy chọn — Tăng Windows Pagefile (`24–32 GB`):** Hiện auto `~2.62 GB` trên `C:\pagefile.sys`; đủ cho `bin-base`, chỉ cần nâng khi train preset/dataset lớn.
+- [ ] **Tùy chọn — Cài CUDA Toolkit (`nvcc`):** Chỉ cần khi tự biên dịch kernel C++/CUDA hoặc runtime riêng.
+- [ ] **Chuẩn bị sandbox cô lập (Chặng 3 trở đi):** Docker / Windows Sandbox / VM.
+- [ ] **Nâng cấp/cloud (tính sau nếu thiếu VRAM):** Khi cần scale vượt ngưỡng `6 GB` VRAM (`bin-medium`+ / `> 50M–150M` params).
 
 ---
 
@@ -187,18 +195,18 @@ Các nhánh thiết kế cho giai đoạn ưu tiên **lõi giao tiếp song ng�
 - **Việc cần làm:** Chốt 4 thành phần lõi ở Mục 5.1; viết đặc tả toán học (kích thước tensor, độ phức tạp thời gian & VRAM theo độ dài chuỗi $L$ và số vòng suy nghĩ $R$); chốt giao diện `Environment ↔ Brain` (`observe / think / act / feedback`); chốt **1 baseline nhỏ** để đối chiếu công bằng.
 - **Tiêu chí đạt:** Tài liệu kiến trúc đầy đủ, không còn mục mơ hồ ở vòng lặp forward/backward và tín hiệu học.
 
-### Chặng 1 — Dựng khung "Não trắng" & Thí nghiệm vi mô (`~1M–50M` tham số, local RTX 3060)
+### Chặng 1 — Dựng khung "Não trắng" & Thí nghiệm vi mô (`~1M–36M` tham số, local RTX 3050 6 GB)
 - **Việc cần làm:** Code sạch kiến trúc mới + baseline + bộ nhớ + thuật toán học; chạy trên **môi trường đơn giản chưa dính code thật** để test 3 năng lực gốc:
   1. *Học quy luật & suy luận nhiều bước:* số học, chuỗi ngoặc, state tracking, mô phỏng máy trạng thái / mini-VM.
   2. *Truy hồi bộ nhớ xa (Associative Recall):* nhớ và gọi đúng thông tin nằm cách xa trong chuỗi (bài test mà nhiều kiến trúc $O(1)$ hay trượt).
   3. *Tự học từ tương tác & rút kỹ năng:* kiểm chứng model **thực sự tăng điểm** qua thưởng-phạt / sửa sai mà không cần pretrain đọc corpus tĩnh.
 - **Tiêu chí đạt:** Train ổn định bằng BF16 (không `NaN`), VRAM mở rộng đúng thiết kế ở `512 → 4K → 16K`, điểm suy luận/nhớ tăng rõ rệt và có số liệu so sánh trực tiếp với baseline (cùng số tham số & compute).
 
-### Chặng 2 — Hiểu giao tiếp & Cơ chế tư duy độc lập (`~50M–300M` tham số, local RTX 3060)
+### Chặng 2 — Hiểu giao tiếp & Cơ chế tư duy độc lập (`~7M–50M+` tham số, local RTX 3050 6 GB; scale sau nếu thiếu VRAM)
 - **Việc cần làm:** Nối giao diện giao tiếp đã chọn (ngôn ngữ hẹp dạy tương tác / đặc tả chuẩn / lớp dịch ý định); tích hợp **bộ nhớ dài hạn 4 tầng** (Working / Semantic / Episodic / Procedural); luyện cơ chế *nghĩ thích ứng* (bài dễ ít vòng, bài khó nhiều vòng), *tự phản biện* và **biết báo "thiếu thông tin" thay vì bịa**.
 - **Tiêu chí đạt:** Model hiểu được yêu cầu trong phạm vi định nghĩa, giải thích/trace được chuỗi suy luận, nhớ lại được bài học từ lỗi ở phiên trước và tự tái sử dụng kỹ năng đã lưu.
 
-### Chặng 3 — Lắp mô-đun ngôn ngữ lập trình & Agent thực thi *(local RTX 3060)*
+### Chặng 3 — Lắp mô-đun ngôn ngữ lập trình & Agent thực thi *(local RTX 3050 6 GB)*
 - **Việc cần làm:** Cắm **môi trường lập trình sandbox** cho ngôn ngữ đầu tiên (văn phạm/AST + compiler + unit test + LSP/doc cục bộ); luyện **execution trace** (mô phỏng biến/trạng thái chương trình trước khi sửa) và **RLVR** (thưởng pass test, phạt suy luận thừa/sửa bừa). Sau đó gắn **ngôn ngữ thứ 2** bằng module/adapter riêng (giữ nguyên lõi tư duy) để chứng minh tính mô-đun.
 - **Tiêu chí đạt:** Tự đọc-sửa-compile-sửa lỗi-pass test trên bộ bài benchmark tự tạo; chuyển sang ngôn ngữ thứ 2 nhanh hơn đáng kể so với train lại từ đầu.
 
@@ -208,29 +216,40 @@ Các nhánh thiết kế cho giai đoạn ưu tiên **lõi giao tiếp song ng�
 
 ---
 
-## 7. Cấu trúc thư mục dự kiến (khi bắt đầu code)
+## 7. Cấu trúc thư mục hiện tại
 
 ```text
-D:\nhathao\project\manager\
-├── GEMINI.md            # Quy tắc làm việc phiên trợ lý cục bộ (git-ignored)
-├── README.md            # Hướng dẫn cài đặt & tổng quan nhanh
+D:\nhathao\Projects\bin\
+├── pyproject.toml           # Package `bin`, nguồn sự thật duy nhất cho dependencies, pytest, ruff
+├── requirements.lock        # Snapshot phiên bản gói đã kiểm chứng trên NHATHAO
+├── README.md                # Hướng dẫn cài đặt & tổng quan nhanh
 ├── docs/
-│   ├── PROJECT_SPEC.md  # Tài liệu tổng quan & lộ trình này (đã có)
-│   └── PLAN.md          # Đặc tả kiến trúc sâu Chặng 0 & 4 mốc M0–M4 (đã có)
+│   ├── PROJECT_SPEC.md            # Tài liệu tổng quan & lộ trình này
+│   ├── PLAN.md                    # Đặc tả kiến trúc & lộ trình M0–M4 (gắn link công thức)
+│   └── AI_RESEARCH_FOUNDATIONS.md # Cơ sở 26 nghiên cứu AI, 40 khối công thức & thẩm định khả thi
 ├── src/
-│   ├── core/            # Representation, Reasoning Core, Memory, Baseline
-│   ├── learning/        # Thuật toán học (RL / Wake-Sleep / Interactive / Loss)
-│   ├── env/             # Giao diện Environment chuẩn + môi trường test logic/VM
-│   ├── agent/           # Vòng lặp agent, bộ nhớ 4 tầng, skill library, tools
-│   └── runtime/         # Inference, constrained decoding, quantization, export
-├── configs/             # Cấu hình kích thước model, siêu tham số, đường dẫn D:\
-├── scripts/             # Script setup môi trường, train, eval, benchmark VRAM
-└── tests/               # Unit test toán học, shape tensor, gradient, recall
+│   ├── config.py            # Typed config loader, strict validation & resolve_effective_config()
+│   ├── experiment.py        # Quản lý runs/<run_id>/, atomic checkpoint & runtime PyTorch
+│   ├── core/                # Representation động, Working Memory O(1), Reasoning Core, Baselines (M3)
+│   ├── env/                 # Hợp đồng Environment ↔ Brain, Mini-World, Curriculum (M2)
+│   ├── learning/            # Wake-Sleep, Replay Buffer, Losses, Formula Inducer (M3)
+│   ├── memory/              # Kho SQLite 4 tầng: Working/Semantic/Episodic/Procedural (M1)
+│   └── representation/      # SemanticFrame, tầng bề mặt EN/VI, UTF-8 OOV (M1)
+├── configs/                 # paths.yaml, model.yaml (+ *.local.yaml git-ignored)
+├── scripts/                 # setup_env.ps1, check_env.py (+ chat/train/eval ở M4)
+├── tests/                   # Unit tests pytest (test_m0_env.py)
+├── data/                    # data/seed/, base_knowledge.db & user_memory.db (*.db git-ignored)
+├── runs/                    # Mỗi lần train: config_resolved.yaml, git_rev.txt, metrics.jsonl, ckpts (git-ignored)
+├── checkpoints/             # Checkpoint Wake–Sleep đã promote (git-ignored)
+├── exports/                 # Gói phát hành portable *.binpkg (git-ignored)
+├── logs/                    # Log bổ sung (git-ignored)
+├── .cache/                  # Cache uv/python/uv_tools/pip/torch/tmp (git-ignored, không có huggingface)
+└── .venv/                   # CPython 3.13.18 + torch 2.14.1+cu126 (git-ignored)
 ```
 
-*(Các thư mục `src/`, `docs/`, `configs/`, `scripts/`, `tests/` mới là dự kiến — chưa tạo.)*
+*(Các thư mục `agent/` và `runtime/` ở Chặng 3–4 sẽ được thêm sau khi hoàn tất lõi giao tiếp song ngữ M1–M4.)*
 
 ---
 
 ## 8. Bước tiếp theo gần nhất
-Hoàn thành **Mốc M0** (môi trường Python + PyTorch CUDA trên `D:\` và cấu hình cơ sở) rồi chuyển sang **Mốc M1** (SQLite 4 tầng, dữ liệu hạt giống `~200` khái niệm Anh–Việt và tầng bề mặt EN–VI) theo chi tiết trong `PLAN.md`.
+Mốc **M0** đã hoàn tất và đồng bộ trên máy `NHATHAO`. Chuyển thẳng sang **Mốc M1** (SQLite 4 tầng, dữ liệu hạt giống `~200` khái niệm Anh–Việt, `SemanticFrame` và tầng bề mặt EN–VI) theo chi tiết trong [docs/PLAN.md](PLAN.md).
