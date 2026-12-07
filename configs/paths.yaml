@@ -1,0 +1,22 @@
+# Portable default paths (resolved relative to repository root unless absolute).
+# To override per machine (for example, keeping caches on D:\ when C:\ is tight),
+# copy configs/paths.local.example.yaml to configs/paths.local.yaml (git-ignored).
+
+venv_dir: ".venv"
+
+cache:
+  # Subdirectories (uv, uv_python, uv_tools, pip, torch, huggingface, tmp)
+  # are derived automatically under cache.root unless overridden explicitly.
+  root: ".cache"
+
+storage:
+  data_dir: "data"
+  seed_dir: "data/seed"
+  memory_db: "data/memory.db"
+  checkpoints_dir: "checkpoints"
+  logs_dir: "logs"
+
+guards:
+  require_drive: null             # e.g. "D" in paths.local.yaml if C:\ is low on space
+  min_free_gb: 15.0
+  min_recommended_pagefile_gb: 24.0

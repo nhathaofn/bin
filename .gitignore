@@ -1,0 +1,32 @@
+# Virtual environment & local caches
+.venv/
+.cache/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Machine-specific config overrides
+configs/*.local.yaml
+
+# Personal assistant workspace rules (kept locally at repo root)
+GEMINI.md
+
+# Runtime databases, checkpoints & logs
+data/*.db
+data/*.db-wal
+data/*.db-shm
+checkpoints/
+logs/
+*.pt
+*.pth
+*.safetensors
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

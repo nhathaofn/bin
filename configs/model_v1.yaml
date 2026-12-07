@@ -1,0 +1,296 @@
+# Architecture presets, hardware profiles, training schedules & ablation matrix.
+# See docs/PLAN.md for the full design spec.
+# Create configs/model.local.yaml (git-ignored) to override active settings per PC.
+# NOTE: Parameter counts in comments are theoretical [ESTIMATED] values until measured with sum(p.numel()).
+
+active_preset: "v1-base"            # v1-nano | v1-tiny | v1-base | v1-small | v1-medium
+active_variant: "M1"                # B0 | B1 | B2 | M1
+active_hardware_profile: "auto"     # auto | cpu-debug | low-vram-4gb | rtx3050-6gb | rtx3060-12gb | cloud-24gb
+active_sleep_schedule: "standard"   # quick | standard | deep
+
+runtime:
+  device: "auto"                    # auto | cuda | cpu
+  dtype: "auto"                     # auto (bf16 on sm_80+, fp16 on older CUDA, fp32 on CPU) | bfloat16 | float16 | float32
+  allow_tf32: true                  # Supported on Ampere (sm_86: RTX 3050 / RTX 3060) and newer
+  deterministic: false
+  seed: 42
+  compile_model: false              # torch.compile toggle (leave false on Windows prototype v1)
+
+# Hardware profiles tuned for different GPUs / VRAM budgets (keeps effective batch consistent where practical)
+hardware_profiles:
+  cpu-debug:
+    description: "CPU-only unit tests and tiny smoke runs (no GPU required)"
+    device: "cpu"
+    dtype: "float32"
+    batch_size: 8
+    eval_batch_size: 16
+    grad_accum: 1
+    grad_checkpointing: false
+    num_workers: 0
+    pin_memory: false
+    max_seq_len: 96
+    r_max_train: 4
+    r_max_eval: 6
+    target_vram_gb: 0.0
+    recommended_preset: "v1-nano"
+
+  low-vram-4gb:
+    description: "Entry 4 GB VRAM GPU (e.g. RTX 3050 4 GB Laptop / GTX 1650)"
+    device: "cuda"
+    dtype: "auto"
+    batch_size: 16
+    eval_batch_size: 32
+    grad_accum: 4                   # effective batch = 64
+    grad_checkpointing: true
+    num_workers: 2
+    pin_memory: true
+    max_seq_len: 128
+    r_max_train: 6
+    r_max_eval: 8
+    target_vram_gb: 3.5
+    recommended_preset: "v1-tiny"
+
+  rtx3050-6gb:
+    description: "Home PC — RTX 3050 6 GB (Ampere sm_86, native BF16/TF32, 96-bit bus)"
+    device: "cuda"
+    dtype: "bfloat16"
+    batch_size: 32
+    eval_batch_size: 64
+    grad_accum: 2                   # effective batch = 64
+    grad_checkpointing: false       # turn true when training v1-small / v1-medium
+    num_workers: 2
+    pin_memory: true
+    max_seq_len: 256
+    r_max_train: 8
+    r_max_eval: 12
+    target_vram_gb: 5.0
+    recommended_preset: "v1-base"
+
+  rtx3060-12gb:
+    description: "Work PC — RTX 3060 12 GB (Ampere sm_86, native BF16/TF32, 192-bit bus)"
+    device: "cuda"
+    dtype: "bfloat16"
+    batch_size: 64
+    eval_batch_size: 128
+    grad_accum: 1                   # effective batch = 64
+    grad_checkpointing: false
+    num_workers: 4
+    pin_memory: true
+    max_seq_len: 512
+    r_max_train: 8
+    r_max_eval: 12
+    target_vram_gb: 10.0
+    recommended_preset: "v1-base"
+
+  cloud-24gb:
+    description: "24 GB+ workstation/cloud GPU (e.g. RTX 3090 / 4090 / L4)"
+    device: "cuda"
+    dtype: "bfloat16"
+    batch_size: 128
+    eval_batch_size: 256
+    grad_accum: 1                   # effective batch = 128
+    grad_checkpointing: false
+    num_workers: 6
+    pin_memory: true
+    max_seq_len: 1024
+    r_max_train: 12
+    r_max_eval: 16
+    target_vram_gb: 20.0
+    recommended_preset: "v1-medium"
+
+# Closed-class structural vocabulary sizes (open-class words live in SQLite, not fixed tables)
+closed_vocab:
+  num_languages: 2                  # en, vi (future: code languages via adapters)
+  num_pos_tags: 16
+  num_morph_tags: 32
+  num_semantic_roles: 16
+  num_intents: 24
+  num_relation_types: 32
+  num_onto_types: 32
+  num_clause_ops: 8
+  max_entity_slots: 32              # SLOT_0 .. SLOT_31 per turn
+  max_oov_bytes: 32                 # UTF-8 byte fallback encoder length
+  max_frame_depth: 4                # Max nested clause depth
+
+# Working memory (O(1) Delta state + local window) & 4-tier SQLite policies
+memory:
+  local_window_turns: 8
+  external_topk_facts: 16
+  delta_rule_eps: 1.0e-6
+  delta_state_dtype: "float32"      # Keep recurrence update numerically clean; snapshot as BF16
+  delta_alpha_init_bias: 2.2        # sigmoid(2.2) ~= 0.90 initial retention
+  delta_beta_init_bias: -1.1        # sigmoid(-1.1) ~= 0.25 initial write rate
+  replay_mix:
+    new_and_corrections: 0.40
+    mini_world_current: 0.40
+    older_levels_review: 0.20
+  replay_priority_alpha: 0.6
+  correction_priority_boost: 3.0
+  regression_max_drop: 0.02         # Auto-rollback Sleep checkpoint if old-level accuracy drops > 2%
+  formula_induction_min_count: 3
+  formula_auto_verify_accuracy: 0.95
+  formula_auto_verify_samples: 20
+
+# Adaptive Recurrent Depth (System 1/2) & Verifier defaults
+reasoning:
+  r_max_train: 8
+  r_max_eval: 12
+  ponder_lambda_prior: 0.25         # Expected geometric prior depth ~= 4 steps
+  halt_threshold: 0.85
+  halt_stability_steps: 2           # Require p_known stability across N consecutive steps at eval
+  warmup_fixed_steps: 4
+  input_injection: true
+  use_step_embeddings: true
+  norm_type: "rmsnorm"
+  norm_eps: 1.0e-6
+  qk_norm: true
+  rope_base: 10000.0
+  verifier_thresholds:
+    p_known_min: 0.55
+    p_consistent_min: 0.50
+    p_grounded_min: 0.60
+
+# Model scale presets (all d_model and d_ff are multiples of 16 for Ampere Tensor Cores)
+presets:
+  v1-nano:
+    # [ESTIMATED] ~1.0M params (~2.0 MB BF16) — fast CPU / CI tests
+    d_model: 128
+    n_heads: 4
+    d_head: 32
+    d_ff: 352
+    encoder_layers: 1
+    reason_sublayers: 1
+    oov_byte_dim: 64
+    concept_vec_dim: 32
+    dropout: 0.0
+
+  v1-tiny:
+    # [ESTIMATED] ~2.8M params (~5.6 MB BF16) — smoke / 4 GB VRAM
+    d_model: 160
+    n_heads: 4
+    d_head: 40
+    d_ff: 432
+    encoder_layers: 2
+    reason_sublayers: 2
+    oov_byte_dim: 96
+    concept_vec_dim: 48
+    dropout: 0.05
+
+  v1-base:
+    # [ESTIMATED] ~7.2M params (~14.4 MB BF16) — primary target (RTX 3050 6 GB & RTX 3060 12 GB)
+    d_model: 256
+    n_heads: 4
+    d_head: 64
+    d_ff: 688
+    encoder_layers: 2
+    reason_sublayers: 2
+    oov_byte_dim: 128
+    concept_vec_dim: 64
+    dropout: 0.05
+
+  v1-small:
+    # [ESTIMATED] ~14.8M params (~29.6 MB BF16) — higher capacity (use grad_checkpointing on 6 GB)
+    d_model: 384
+    n_heads: 6
+    d_head: 64
+    d_ff: 1024
+    encoder_layers: 2
+    reason_sublayers: 2
+    oov_byte_dim: 128
+    concept_vec_dim: 96
+    dropout: 0.08
+
+  v1-medium:
+    # [ESTIMATED] ~36M params (~72 MB BF16) — scaling experiment (12 GB / cloud)
+    d_model: 512
+    n_heads: 8
+    d_head: 64
+    d_ff: 1376
+    encoder_layers: 3
+    reason_sublayers: 3
+    oov_byte_dim: 160
+    concept_vec_dim: 128
+    dropout: 0.10
+
+# Fair ablation matrix (same target parameter budget across B0 / B1 / B2 / M1)
+variants:
+  B0:
+    description: "Fixed-depth baseline (no weight-shared recurrence, no O(1) Delta state)"
+    use_delta_state: false
+    use_adaptive_recurrence: false
+    use_verifier_head: false
+  B1:
+    description: "Fixed-depth + Hybrid O(1) Gated Delta-Rule working memory"
+    use_delta_state: true
+    use_adaptive_recurrence: false
+    use_verifier_head: false
+  B2:
+    description: "Adaptive Recurrent Depth without O(1) Delta state (isolates recurrence)"
+    use_delta_state: false
+    use_adaptive_recurrence: true
+    use_verifier_head: true
+  M1:
+    description: "Full: Adaptive Recurrent Depth (1..R) + Hybrid O(1) Delta state + Verifier"
+    use_delta_state: true
+    use_adaptive_recurrence: true
+    use_verifier_head: true
+
+# Optimizer, scheduler & multi-task loss settings
+training:
+  optimizer: "adamw"
+  lr: 3.0e-4
+  min_lr: 3.0e-5
+  weight_decay: 0.01
+  betas: [0.9, 0.95]
+  eps: 1.0e-8
+  grad_clip_norm: 1.0
+  lr_schedule: "cosine"
+  warmup_ratio: 0.05
+  label_smoothing: 0.0
+  log_every_steps: 20
+  eval_every_steps: 200
+  save_every_steps: 500
+  keep_last_checkpoints: 3
+
+# Interactive Wake-Sleep consolidation schedules (/sleep [quick|standard|deep])
+sleep_schedules:
+  quick:
+    steps: 50
+    lr_scale: 0.35
+    run_formula_induction: true
+    run_regression_gate: true
+  standard:
+    steps: 250
+    lr_scale: 0.50
+    run_formula_induction: true
+    run_regression_gate: true
+  deep:
+    steps: 1000
+    lr_scale: 0.75
+    run_formula_induction: true
+    run_regression_gate: true
+
+loss_weights:
+  parse: 1.0
+  reason: 1.0
+  halting_kl: 0.05
+  verifier: 0.5
+  rlvr: 0.5
+  collocation: 0.3
+
+rewards:
+  correct_answer: 1.0
+  wrong_or_contradiction: -1.0
+  calibrated_abstain_unknown: 0.2
+  unnecessary_abstain_known: -0.3
+  extra_step_penalty: -0.01
+
+# Developmental curriculum pass thresholds (see docs/PLAN.md Section 4)
+curriculum_gates:
+  level_0_concept_and_oov: 0.98
+  level_1_meaning: 0.95
+  level_1_grammar: 0.98
+  level_2_cross_lingual_ood: 0.90
+  level_3_multihop: 0.85
+  level_3_abstention: 0.90
+  level_4_max_regression_drop: 0.02
