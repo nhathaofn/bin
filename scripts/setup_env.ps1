@@ -126,7 +126,7 @@ function Get-DriverMaxCudaVersion {
 }
 
 function Parse-CudaIndexVersion([string]$Tag) {
-    if ($Tag -match '^cu(\d{2})(\d)$') {
+    if ($Tag -match '^cu(\d{2})(\d+)$') {
         return [version]::new([int]$Matches[1], [int]$Matches[2])
     }
     return $null
@@ -184,9 +184,27 @@ if ([string]::IsNullOrWhiteSpace($PythonSpec)) {
     $PythonSpec = Read-DefaultPythonSpec $ProjectRoot
 }
 
+$reqDrive = if ($pathsCfg.ContainsKey("guards") -and -not [string]::IsNullOrWhiteSpace([string]$pathsCfg["guards"]["require_drive"])) {
+    ([string]$pathsCfg["guards"]["require_drive"]).Trim().TrimEnd(":").ToUpperInvariant()
+} else {
+    $null
+}
+
 $projDrive = Get-DriveLetterFromPath $ProjectRoot
+$venvDrive = Get-DriveLetterFromPath $venvDir
 $cacheDrive = Get-DriveLetterFromPath $CacheRoot
-$trackedDrives = @("C", $projDrive, $cacheDrive) | Select-Object -Unique
+if ($reqDrive) {
+    foreach ($pair in @(
+        @{ Label = "ProjectRoot"; Path = $ProjectRoot; Drive = $projDrive },
+        @{ Label = "VenvDir";     Path = $venvDir;     Drive = $venvDrive },
+        @{ Label = "CacheRoot";   Path = $CacheRoot;   Drive = $cacheDrive }
+    )) {
+        if ($pair.Drive -ne $reqDrive) {
+            throw "$($pair.Label) ($($pair.Path)) is on drive $($pair.Drive):, expected require_drive=${reqDrive}:."
+        }
+    }
+}
+$trackedDrives = @("C", $projDrive, $venvDrive, $cacheDrive) | Select-Object -Unique
 
 Write-Host "=== [bin] Pre-flight check ===" -ForegroundColor Cyan
 Write-Host ("ProjectRoot  : {0} (drive {1}:)" -f $ProjectRoot, $projDrive)
@@ -222,14 +240,36 @@ if ($mm) {
 $vsCl = Find-MsvcCl
 Write-Host ("MSVC x64 cl.exe = {0}" -f $(if ($vsCl) { $vsCl } else { "not found (optional for Python prototype)" }))
 
+# Resolve per-subdir cache paths (honoring explicit cache.<subdir> overrides like src/config.py)
+$cacheMap = @{}
+foreach ($sub in $cacheSubdirs) {
+    if ($pathsCfg.ContainsKey("cache") -and $pathsCfg["cache"].ContainsKey($sub) -and -not [string]::IsNullOrWhiteSpace([string]$pathsCfg["cache"][$sub])) {
+        $cacheMap[$sub] = Resolve-UnderRoot ([string]$pathsCfg["cache"][$sub]) $ProjectRoot
+    } else {
+        $cacheMap[$sub] = Join-Path $CacheRoot $sub
+    }
+    if ($reqDrive) {
+        $subDrive = Get-DriveLetterFromPath $cacheMap[$sub]
+        if ($subDrive -ne $reqDrive) {
+            throw "cache.$sub ($($cacheMap[$sub])) is on drive ${subDrive}:, expected require_drive=${reqDrive}:."
+        }
+    }
+}
+
 # Ensure cache & storage directory tree exists (derived directly from configs/paths.yaml)
 $dirs = @($CacheRoot)
 foreach ($sub in $cacheSubdirs) {
-    $dirs += (Join-Path $CacheRoot $sub)
+    $dirs += $cacheMap[$sub]
 }
 if ($pathsCfg.ContainsKey("storage")) {
     foreach ($entry in $pathsCfg["storage"].GetEnumerator()) {
         $resolved = Resolve-UnderRoot ([string]$entry.Value) $ProjectRoot
+        if ($reqDrive) {
+            $stDrive = Get-DriveLetterFromPath $resolved
+            if ($stDrive -ne $reqDrive) {
+                throw "storage.$($entry.Key) ($resolved) is on drive ${stDrive}:, expected require_drive=${reqDrive}:."
+            }
+        }
         if ($entry.Key -match '_db$' -or $resolved -match '\.(db|sqlite|sqlite3)$') {
             $dirs += (Split-Path -Parent $resolved)
         } else {
@@ -254,14 +294,14 @@ $subdirToEnv = @{
 foreach ($sub in $cacheSubdirs) {
     if ($subdirToEnv.ContainsKey($sub)) {
         $envName = $subdirToEnv[$sub]
-        $target = Join-Path $CacheRoot $sub
+        $target = $cacheMap[$sub]
         [Environment]::SetEnvironmentVariable($envName, $target, "Process")
         if ($PersistUserEnv) {
             [Environment]::SetEnvironmentVariable($envName, $target, "User")
         }
     }
 }
-$tmpCache = Join-Path $CacheRoot "tmp"
+$tmpCache = if ($cacheMap.ContainsKey("tmp")) { $cacheMap["tmp"] } else { Join-Path $CacheRoot "tmp" }
 [Environment]::SetEnvironmentVariable("TEMP", $tmpCache, "Process")
 [Environment]::SetEnvironmentVariable("TMP", $tmpCache, "Process")
 Write-Host "Cache & TEMP redirected to $CacheRoot (PersistUserEnv=$PersistUserEnv)." -ForegroundColor Green

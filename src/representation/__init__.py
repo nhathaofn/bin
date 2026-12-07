@@ -2,13 +2,10 @@
 
 from __future__ import annotations
 
+from src.representation.en_morphology import EnglishMorphology
 from src.representation.en_surface import (
-    FUNCTION_TAG_TO_PARTICLE_ID,
-    EnglishMorphology,
     EnglishRealizer,
     EnglishSurfaceFrontend,
-    ParticleHint,
-    SurfaceRealizer,
     expand_contractions,
     tokenize_en,
 )
@@ -63,6 +60,11 @@ from src.representation.oov import (
     is_oov_token,
     normalize_nfc,
     strip_vi_accents,
+)
+from src.representation.realizer import SurfaceRealizer
+from src.representation.surface_common import (
+    FUNCTION_TAG_TO_PARTICLE_ID,
+    ParticleHint,
 )
 from src.representation.vi_surface import (
     VietnameseRealizer,

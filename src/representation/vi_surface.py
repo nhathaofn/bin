@@ -9,7 +9,7 @@ CRITICAL ARCHITECTURAL RULE (Neural-First Soft Surface, AI_RESEARCH_FOUNDATIONS 
 - It NEVER commits to a single longest-match segmentation and NEVER predicts or assigns
   ``Intent``, ``predicate``, semantic ``role``, or ``coreference``.
 - ``VietnameseRealizer`` performs deterministic Nấc-1 realization from
-  ``(SemanticFrame | BinGraph, Construction)`` + re-attaching ``Pragmatic Wrapper``s.
+  ``(SemanticFrame, Construction)`` + re-attaching ``Pragmatic Wrapper``s.
 """
 
 from __future__ import annotations
@@ -20,30 +20,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from src.config import ModelConfig
-from src.representation.en_surface import (
-    FUNCTION_TAG_TO_PARTICLE_ID,
-    ParticleHint,
-    SurfaceRealizer,
-    _check_literal_requirements,
-    _clamp_max_candidates,
-    _collapse_whitespace,
-    _fallback_concept_surface,
-    _get_default_model_config,
-    _is_plural_quantity,
-    _is_punct_token,
-    _is_query_entity,
-    _lookup_surface_generic,
-    _normalize_smart_quotes,
-    _parse_json_field,
-    _parse_pos_tag,
-    _resolve_oov_bytes,
-    _resolve_wrappers_for_frame,
-    attach_pragmatic_wrappers_text,
-    extract_pragmatic_wrappers,
-    finalize_sentence_text,
-    select_diverse_token_candidates,
-)
+from src.config import ModelConfig, get_default_model_config
 from src.representation.frames import FrameEntity, SemanticFrame
 from src.representation.graph import EdgeType, Intent, Lang, ModifierFlag, NodeKind, PosTag
 from src.representation.oov import (
@@ -58,9 +35,35 @@ from src.representation.oov import (
     normalize_nfc,
     strip_vi_accents,
 )
+from src.representation.surface_common import (
+    FUNCTION_POS,
+    FUNCTION_TAG_TO_PARTICLE_ID,
+    ParticleHint,
+    cached_get_concept,
+    cached_lookup_lexicon_vi_exact,
+    cached_lookup_lexicon_vi_no_accent,
+    cached_lookup_surface_rows,
+    check_literal_requirements,
+    clamp_max_candidates,
+    coerce_pos_tag,
+    collapse_whitespace,
+    extract_pragmatic_wrappers,
+    fallback_concept_surface,
+    is_plural_quantity,
+    is_punct_token,
+    is_query_entity,
+    lookup_surface_generic,
+    normalize_smart_quotes,
+    render_clause_with_realizer,
+    render_embedded_clause,
+    resolve_oov_bytes,
+    scoped_store_cache,
+    select_diverse_token_candidates,
+)
 
 if TYPE_CHECKING:
     from src.memory.store import MemoryStore
+    from src.representation.realizer import SurfaceRealizer
 
 
 # ---------------------------------------------------------------------------
@@ -167,20 +170,17 @@ _VI_SUFFIX_PRECEDER_BLOCK: dict[str, frozenset[str]] = {
 }
 
 _VI_LEXICAL_PARTICLES: dict[str, tuple[int, str]] = {
-    # Tense / aspect markers
     "đã": (int(ParticleHint.TENSE_PAST), "TENSE_PAST"),
     "đang": (int(ParticleHint.ASPECT_PROG), "ASPECT_PROG"),
     "sẽ": (int(ParticleHint.TENSE_FUT), "TENSE_FUT"),
     "vừa": (int(ParticleHint.ASPECT_RECENT), "ASPECT_RECENT"),
     "mới": (int(ParticleHint.ASPECT_RECENT), "ASPECT_RECENT"),
     "rồi": (int(ParticleHint.ASPECT_PERF), "ASPECT_PERF"),
-    # Negation markers
     "không": (int(ParticleHint.NEG), "NEG"),
     "chẳng": (int(ParticleHint.NEG), "NEG"),
     "chả": (int(ParticleHint.NEG), "NEG"),
     "đừng": (int(ParticleHint.NEG), "NEG"),
     "chưa": (int(ParticleHint.NEG_PERF), "NEG_PERF"),
-    # Quantifiers / plural markers
     "những": (int(ParticleHint.QUANTIFIER), "QUANTIFIER"),
     "các": (int(ParticleHint.QUANTIFIER), "QUANTIFIER"),
     "mọi": (int(ParticleHint.QUANTIFIER), "QUANTIFIER"),
@@ -188,24 +188,19 @@ _VI_LEXICAL_PARTICLES: dict[str, tuple[int, str]] = {
     "vài": (int(ParticleHint.QUANTIFIER), "QUANTIFIER"),
     "nhiều": (int(ParticleHint.QUANTIFIER), "QUANTIFIER"),
     "ít": (int(ParticleHint.QUANTIFIER), "QUANTIFIER"),
-    # Intensifiers
     "rất": (int(ParticleHint.INTENSIFIER), "INTENSIFIER"),
     "hơi": (int(ParticleHint.INTENSIFIER), "INTENSIFIER"),
     "quá": (int(ParticleHint.INTENSIFIER), "INTENSIFIER"),
     "lắm": (int(ParticleHint.INTENSIFIER), "INTENSIFIER"),
     "khá": (int(ParticleHint.INTENSIFIER), "INTENSIFIER"),
-    # Topic markers
     "thì": (int(ParticleHint.TOPIC_MARKER), "TOPIC_MARKER"),
     "mà": (int(ParticleHint.TOPIC_MARKER), "TOPIC_MARKER"),
-    # Passive markers
     "bị": (int(ParticleHint.PASSIVE), "PASSIVE"),
     "được": (int(ParticleHint.PASSIVE), "PASSIVE"),
-    # Modals
     "phải": (int(ParticleHint.MODAL), "MODAL"),
     "muốn": (int(ParticleHint.MODAL), "MODAL"),
     "nên": (int(ParticleHint.MODAL), "MODAL"),
     "cần": (int(ParticleHint.MODAL), "MODAL"),
-    # Demonstratives & possessive & copula
     "này": (int(ParticleHint.DEMONSTRATIVE), "DEMONSTRATIVE"),
     "kia": (int(ParticleHint.DEMONSTRATIVE), "DEMONSTRATIVE"),
     "ấy": (int(ParticleHint.DEMONSTRATIVE), "DEMONSTRATIVE"),
@@ -213,20 +208,17 @@ _VI_LEXICAL_PARTICLES: dict[str, tuple[int, str]] = {
     "nọ": (int(ParticleHint.DEMONSTRATIVE), "DEMONSTRATIVE"),
     "của": (int(ParticleHint.POSSESSIVE), "POSSESSIVE"),
     "là": (int(ParticleHint.COPULA), "COPULA"),
-    # Conjunctions
     "và": (int(ParticleHint.CONJUNCTION), "CONJUNCTION"),
     "nhưng": (int(ParticleHint.CONJUNCTION), "CONJUNCTION"),
     "hoặc": (int(ParticleHint.CONJUNCTION), "CONJUNCTION"),
     "vì": (int(ParticleHint.CONJUNCTION), "CONJUNCTION"),
     "nếu": (int(ParticleHint.CONJUNCTION), "CONJUNCTION"),
-    # WH lexical markers (POS hint only — NOT intent classification)
     "gì": (int(ParticleHint.WH_WORD), "WH_WORD"),
     "ai": (int(ParticleHint.WH_WORD), "WH_WORD"),
     "đâu": (int(ParticleHint.WH_WORD), "WH_WORD"),
     "nào": (int(ParticleHint.WH_WORD), "WH_WORD"),
     "sao": (int(ParticleHint.WH_WORD), "WH_WORD"),
     "mấy": (int(ParticleHint.WH_WORD), "WH_WORD"),
-    # Residual pragmatic particles (when not stripped as outer wrapper)
     "à": (int(ParticleHint.PRAGMATIC_PART), "PRAGMATIC_PART"),
     "ạ": (int(ParticleHint.PRAGMATIC_PART), "PRAGMATIC_PART"),
     "nhé": (int(ParticleHint.PRAGMATIC_PART), "PRAGMATIC_PART"),
@@ -241,16 +233,16 @@ _VI_LEXICAL_PARTICLES: dict[str, tuple[int, str]] = {
 for _clf in _VI_CLASSIFIERS:
     _VI_LEXICAL_PARTICLES.setdefault(_clf, (int(ParticleHint.CLASSIFIER), "CLASSIFIER"))
 
-_FUNCTION_POS = frozenset(
-    {PosTag.DET, PosTag.AUX, PosTag.PART, PosTag.CLF, PosTag.CONJ, PosTag.WH, PosTag.ADP}
+_VI_NUM_PATTERN = r"\d+(?:[.,]\d+)?"
+_VI_NUM_RE = re.compile(_VI_NUM_PATTERN)
+_VI_TOKEN_RE = re.compile(
+    rf"{_VI_NUM_PATTERN}|[^\W\d_]+|[.?!,;:()\[\]{{}}\"'…—–\-]", flags=re.UNICODE
 )
-
-_VI_TOKEN_RE = re.compile(r"\d+(?:[.,]\d+)?|[^\W\d_]+|[.?!,;:()\[\]{}\"'…—–\-]", flags=re.UNICODE)
 
 
 def normalize_vi(text: str) -> str:
     """Normalize Vietnamese text to Unicode NFC, standardize smart quotes & whitespace."""
-    return _collapse_whitespace(_normalize_smart_quotes(normalize_nfc(text)))
+    return collapse_whitespace(normalize_smart_quotes(normalize_nfc(text)))
 
 
 def tokenize_vi(text: str) -> list[str]:
@@ -273,7 +265,7 @@ class VietnameseSurfaceFrontend:
 
     def __init__(self, store: MemoryStore, model_config: ModelConfig | None = None) -> None:
         self.store = store
-        self.model_config = model_config or _get_default_model_config()
+        self.model_config = model_config or get_default_model_config()
 
     def normalize(self, text: str) -> str:
         """Normalize text to Unicode NFC with clean quotes & whitespace."""
@@ -291,13 +283,11 @@ class VietnameseSurfaceFrontend:
             check_lexicon_prefix_compound=True,
         )
 
-    def _lookup_vi_exact(self, surface: str) -> list[Mapping[str, Any]]:
-        rows = self.store.lookup_lexicon_vi(surface, allow_no_accent=False)
-        return [r for r in rows if str(r.get("status", "SEED")).upper() != "REJECTED"]
+    def _lookup_vi_exact(self, surface: str) -> tuple[dict[str, Any], ...]:
+        return cached_lookup_lexicon_vi_exact(self.store, surface)
 
-    def _lookup_vi_no_accent(self, surface_no_accent: str) -> list[Mapping[str, Any]]:
-        rows = self.store.lookup_lexicon_vi(surface_no_accent, no_accent_only=True)
-        return [r for r in rows if str(r.get("status", "SEED")).upper() != "REJECTED"]
+    def _lookup_vi_no_accent(self, surface_no_accent: str) -> tuple[dict[str, Any], ...]:
+        return cached_lookup_lexicon_vi_no_accent(self.store, surface_no_accent)
 
     def _row_to_candidate(
         self,
@@ -307,10 +297,10 @@ class VietnameseSurfaceFrontend:
         *,
         match_kind: str,
     ) -> LexiconCandidate:
-        pos = _parse_pos_tag(row.get("pos"))
+        pos = coerce_pos_tag(row.get("pos"))
         concept_id = str(row["concept_id"])
         surface = normalize_nfc(str(row["surface"]))
-        feats = _parse_json_field(row, "features", "features_json", {})
+        feats = row.get("features")
         func_tag: str | None = None
         if isinstance(feats, Mapping) and feats.get("function_tag"):
             func_tag = str(feats["function_tag"])
@@ -319,7 +309,7 @@ class VietnameseSurfaceFrontend:
         elif surface.lower() in _VI_LEXICAL_PARTICLES:
             func_tag = _VI_LEXICAL_PARTICLES[surface.lower()][1]
 
-        is_func = concept_id.startswith("FUNC:") or pos in _FUNCTION_POS
+        is_func = concept_id.startswith("FUNC:") or pos in FUNCTION_POS
         clf = row.get("classifier")
         return LexiconCandidate(
             concept_id=concept_id,
@@ -346,8 +336,24 @@ class VietnameseSurfaceFrontend:
         max_oov_bytes: int | None = None,
     ) -> SurfaceAnalysis:
         """Emit parallel UTF-8 byte stream + overlapping Soft Lexicon Lattice (``A <= 3``)."""
-        cap = _clamp_max_candidates(max_candidates)
-        eff_oov_bytes = _resolve_oov_bytes(self.model_config, max_oov_bytes)
+        with scoped_store_cache(self.store):
+            return self._analyze_inner(
+                text,
+                max_candidates=max_candidates,
+                max_surface_len=max_surface_len,
+                max_oov_bytes=max_oov_bytes,
+            )
+
+    def _analyze_inner(
+        self,
+        text: str,
+        *,
+        max_candidates: int,
+        max_surface_len: int | None,
+        max_oov_bytes: int | None,
+    ) -> SurfaceAnalysis:
+        cap = clamp_max_candidates(max_candidates)
+        eff_oov_bytes = resolve_oov_bytes(self.model_config, max_oov_bytes)
 
         normalized_text = self.normalize(text)
         core_text, wrappers = self.extract_wrappers(normalized_text)
@@ -358,13 +364,12 @@ class VietnameseSurfaceFrontend:
         n_tok = len(raw_tokens)
         norm_tokens = [normalize_nfc(tok).lower() for tok in raw_tokens]
         no_accent_tokens = [strip_vi_accents(tok) for tok in norm_tokens]
-        is_punct = [_is_punct_token(tok) for tok in raw_tokens]
+        is_punct = [is_punct_token(tok) for tok in raw_tokens]
         alpha_indices = [
             k
             for k in range(n_tok)
             if not is_punct[k] and any(ch.isalpha() for ch in norm_tokens[k])
         ]
-        # True only for multi-token inputs with ZERO Vietnamese diacritics (e.g. "con cho")
         clause_fully_unaccented = len(alpha_indices) >= 2 and all(
             norm_tokens[k] == no_accent_tokens[k] for k in alpha_indices
         )
@@ -372,8 +377,6 @@ class VietnameseSurfaceFrontend:
         spans: list[LatticeSpan] = []
         covering: list[list[tuple[int, LexiconCandidate]]] = [[] for _ in range(n_tok)]
 
-        # Enumerate ALL contiguous non-punctuation spans of length 1..4 syllables.
-        # NEVER commit to a single longest-match segmentation!
         for i in range(n_tok):
             if is_punct[i]:
                 continue
@@ -389,25 +392,16 @@ class VietnameseSurfaceFrontend:
                 span_items: list[tuple[int, LexiconCandidate]] = []
                 if exact_rows:
                     for row in exact_rows:
-                        cand = self._row_to_candidate(row, i, j, match_kind="exact")
-                        span_items.append((0, cand))
-                    # In fully unaccented multi-token inputs (e.g. "con cho"), append
-                    # lower-priority no_accent alternatives (e.g. "chó" -> CONCEPT:dog)
-                    # behind exact unaccented matches ("cho" -> give), without ever
-                    # polluting normal accented Vietnamese ("Tôi cho bạn sách.").
+                        span_items.append((0, self._row_to_candidate(row, i, j, match_kind="exact")))
                     if clause_fully_unaccented and span_len == 1 and span_surface == span_no_acc:
                         for row in self._lookup_vi_no_accent(span_no_acc):
                             row_surf = normalize_nfc(str(row["surface"])).lower()
                             if row_surf == span_surface:
                                 continue
-                            cand = self._row_to_candidate(row, i, j, match_kind="no_accent")
-                            span_items.append((1, cand))
+                            span_items.append(
+                                (1, self._row_to_candidate(row, i, j, match_kind="no_accent"))
+                            )
                 else:
-                    # Lightweight unaccented fallback:
-                    # - Single syllable: STRICTLY unaccented input only (norm == no_accent)
-                    #   so accented OOV words ("chợ", "bán", "cà", "méo", "má", "đà") stay OOV!
-                    # - Multi-syllable span: requires >= 1 unaccented syllable AND exact
-                    #   agreement on every accented syllable in the span.
                     if span_len == 1:
                         allow_fb = norm_tokens[i] == no_accent_tokens[i]
                     else:
@@ -415,27 +409,23 @@ class VietnameseSurfaceFrontend:
                             norm_tokens[k] == no_accent_tokens[k] for k in range(i, j)
                         )
                     if allow_fb:
-                        fb_rows = self._lookup_vi_no_accent(span_no_acc)
-                        for row in fb_rows:
+                        for row in self._lookup_vi_no_accent(span_no_acc):
                             row_surf = normalize_nfc(str(row["surface"])).lower()
                             if span_len > 1 and span_surface != span_no_acc:
                                 row_syls = row_surf.split()
                                 if len(row_syls) != span_len:
                                     continue
-                                mismatch = False
-                                for off in range(span_len):
-                                    t_orig = norm_tokens[i + off]
-                                    t_plain = no_accent_tokens[i + off]
-                                    if t_orig != t_plain and row_syls[off] != t_orig:
-                                        mismatch = True
-                                        break
-                                if mismatch:
+                                if any(
+                                    norm_tokens[i + off] != no_accent_tokens[i + off]
+                                    and row_syls[off] != norm_tokens[i + off]
+                                    for off in range(span_len)
+                                ):
                                     continue
-                            cand = self._row_to_candidate(row, i, j, match_kind="no_accent")
-                            span_items.append((1, cand))
+                            span_items.append(
+                                (1, self._row_to_candidate(row, i, j, match_kind="no_accent"))
+                            )
 
                 if span_items:
-                    # Deduplicate inside span by (concept_id, pos)
                     dedup: dict[tuple[str, PosTag], tuple[int, LexiconCandidate]] = {}
                     for prio, cand in span_items:
                         key = (cand.concept_id, cand.pos)
@@ -475,18 +465,19 @@ class VietnameseSurfaceFrontend:
             raw_tok = raw_tokens[i]
             norm_tok = norm_tokens[i]
             if is_punct[i]:
-                lt = LatticeToken(
-                    index=i,
-                    text=raw_tok,
-                    normalized=norm_tok,
-                    lemma_hint=norm_tok,
-                    pos_hint=PosTag.PUNCT,
-                    particle_id=int(ParticleHint.NONE),
-                    is_oov=False,
-                    candidates=(),
-                    max_candidates=cap,
+                lattice_tokens.append(
+                    LatticeToken(
+                        index=i,
+                        text=raw_tok,
+                        normalized=norm_tok,
+                        lemma_hint=norm_tok,
+                        pos_hint=PosTag.PUNCT,
+                        particle_id=int(ParticleHint.NONE),
+                        is_oov=False,
+                        candidates=(),
+                        max_candidates=cap,
+                    )
                 )
-                lattice_tokens.append(lt)
                 cand_closed_ids[i] = (int(Lang.VI), int(PosTag.PUNCT), 0, 0)
                 cand_concept_ids_list.append((None,) * cap)
                 continue
@@ -499,12 +490,10 @@ class VietnameseSurfaceFrontend:
                 pos_hint = top.pos
             else:
                 lemma_hint = norm_tok
-                pos_hint = PosTag.NUM if re.fullmatch(r"\d+(?:[.,]\d+)?", norm_tok) else PosTag.OOV
+                pos_hint = PosTag.NUM if _VI_NUM_RE.fullmatch(norm_tok) else PosTag.OOV
                 if pos_hint == PosTag.NUM:
                     tok_oov = False
 
-            # Resolve lexical particle / function hint ID (0 = NONE).
-            # NEVER copy particle_id from match_kind == "no_accent" candidates!
             particle_id = int(ParticleHint.NONE)
             if norm_tok in _VI_LEXICAL_PARTICLES:
                 particle_id = _VI_LEXICAL_PARTICLES[norm_tok][0]
@@ -525,7 +514,6 @@ class VietnameseSurfaceFrontend:
                             particle_id = _VI_LEXICAL_PARTICLES[cand.surface.lower()][0]
                             break
                 if particle_id == int(ParticleHint.NONE):
-                    # Also pick up exact multi-syllable function compounds like "có thể" (MODAL_CAN)
                     for cand in exact_selected:
                         if (
                             cand.function_tag
@@ -534,18 +522,19 @@ class VietnameseSurfaceFrontend:
                             particle_id = FUNCTION_TAG_TO_PARTICLE_ID[cand.function_tag.upper()]
                             break
 
-            lt = LatticeToken(
-                index=i,
-                text=raw_tok,
-                normalized=norm_tok,
-                lemma_hint=lemma_hint,
-                pos_hint=pos_hint,
-                particle_id=particle_id,
-                is_oov=tok_oov,
-                candidates=selected,
-                max_candidates=cap,
+            lattice_tokens.append(
+                LatticeToken(
+                    index=i,
+                    text=raw_tok,
+                    normalized=norm_tok,
+                    lemma_hint=lemma_hint,
+                    pos_hint=pos_hint,
+                    particle_id=particle_id,
+                    is_oov=tok_oov,
+                    candidates=selected,
+                    max_candidates=cap,
+                )
             )
-            lattice_tokens.append(lt)
             cand_closed_ids[i] = (
                 int(Lang.VI),
                 int(pos_hint),
@@ -646,17 +635,17 @@ class VietnameseRealizer:
     def lookup_surface(self, concept_id: str | None, preferred_pos: str | None = None) -> str:
         if not concept_id:
             return ""
-        hit = _lookup_surface_generic(self.store, concept_id, Lang.VI, preferred_pos)
+        hit = lookup_surface_generic(self.store, concept_id, Lang.VI, preferred_pos)
         if hit:
             return normalize_nfc(hit)
         if preferred_pos == "ADP" and concept_id in _VI_PREP_FALLBACK:
             return _VI_PREP_FALLBACK[concept_id]
-        return _fallback_concept_surface(concept_id)
+        return fallback_concept_surface(concept_id)
 
     def lookup_classifier(self, concept_id: str | None) -> str | None:
         if not concept_id or concept_id in _VI_PRONOUNS:
             return None
-        concept_row = self.store.get_concept(concept_id)
+        concept_row = cached_get_concept(self.store, concept_id)
         if concept_row is not None and concept_row.get("vi_classifier"):
             return normalize_nfc(str(concept_row["vi_classifier"])).strip()
         return None
@@ -668,10 +657,7 @@ class VietnameseRealizer:
         pos_mode: str = "NP",
         classifier_mode: str = "auto",
     ) -> str:
-        """Render a ``FrameEntity`` into Vietnamese NP order:
-
-        ``[quantifier/plural/num] + [classifier] + noun + [adjectives] + [của possessor] + [demonstrative]``
-        """
+        """Render a ``FrameEntity`` into Vietnamese NP order."""
         if entity.modifiers & int(ModifierFlag.PRO_DROP):
             return ""
 
@@ -707,7 +693,6 @@ class VietnameseRealizer:
         if entity.literal_value is not None and cid is None:
             return normalize_nfc(str(entity.literal_value))
 
-        # Proper name in literal_value (e.g. "Nam", "Lan") — no classifier
         if entity.literal_value is not None and entity.literal_value[:1].isupper():
             head = normalize_nfc(entity.literal_value)
             is_proper = True
@@ -715,22 +700,29 @@ class VietnameseRealizer:
             head = self.lookup_surface(cid, "NOUN")
             is_proper = False
 
-        if cid in _VI_PRONOUNS and not entity.properties and not entity.quantity and entity.possessor is None:
+        if (
+            cid in _VI_PRONOUNS
+            and not entity.properties
+            and not entity.quantity
+            and entity.possessor is None
+        ):
             return head
 
         np_parts: list[str] = []
         has_quant = entity.quantity is not None
         is_plural = bool(mods & int(ModifierFlag.PLURAL))
 
-        # 1. Quantifier / plural marker / numeral
         if has_quant:
             np_parts.append(normalize_nfc(str(entity.quantity)))
         elif is_plural and not is_proper:
             np_parts.append("các" if (mods & int(ModifierFlag.DEF)) else "những")
-        elif (mods & int(ModifierFlag.INDEF)) and not is_proper and not _is_plural_quantity(entity.quantity):
+        elif (
+            (mods & int(ModifierFlag.INDEF))
+            and not is_proper
+            and not is_plural_quantity(entity.quantity)
+        ):
             np_parts.append("một")
 
-        # 2. Classifier (avoid doubling if head noun already starts with the classifier)
         cmode = (classifier_mode or "auto").lower()
         if not is_proper and cmode != "none" and cid not in _VI_PRONOUNS:
             clf = self.lookup_classifier(cid)
@@ -758,33 +750,25 @@ class VietnameseRealizer:
                 if should_emit and not already_has:
                     np_parts.append(clf)
 
-        # 3. Head noun
         if head:
             np_parts.append(head)
 
-        # 4. Post-nominal adjectives / properties
         for prop in entity.properties:
             psurf = self.lookup_surface(prop, "ADJ")
             if psurf:
                 np_parts.append(psurf)
 
-        # 5. Possessor ("của ...")
         if entity.possessor is not None:
             poss_str = self.render_np(entity.possessor, classifier_mode="auto")
             if poss_str:
                 np_parts.append(f"của {poss_str}")
 
-        # 6. Nested entity relations
         for rel_edge, child in entity.relations:
             prep = _VI_EDGE_PREP.get(rel_edge)
             child_str = self.render_np(child, classifier_mode="auto")
             if child_str:
-                if prep:
-                    np_parts.append(f"{prep} {child_str}")
-                else:
-                    np_parts.append(child_str)
+                np_parts.append(f"{prep} {child_str}" if prep else child_str)
 
-        # 7. Final demonstrative ("này" / "kia")
         if mods & int(ModifierFlag.PROXIMAL):
             np_parts.append("này")
         elif mods & int(ModifierFlag.DISTAL):
@@ -852,7 +836,7 @@ class VietnameseRealizer:
         self,
         frame: SemanticFrame,
         pattern: Sequence[Mapping[str, Any]],
-        sub_realizer: SurfaceRealizer,
+        sub_realizer: Any,
     ) -> list[str]:
         mods = int(frame.predicate_modifiers)
         has_neg = bool(mods & int(ModifierFlag.NEG))
@@ -890,13 +874,12 @@ class VietnameseRealizer:
             optional = bool(elem.get("optional", False))
 
             if kind == "literal":
-                if not _check_literal_requirements(elem, frame, lang=Lang.VI):
+                if not check_literal_requirements(elem, frame, lang=Lang.VI):
                     continue
                 text = normalize_nfc(str(elem.get("text", ""))).strip()
                 if not text:
                     continue
                 low_t = text.lower()
-                # Avoid "đã có", "đang có", "sẽ có", "có thể có" when ASK_YN puts tense before "có"
                 if frame.intent == Intent.ASK_YN and low_t == "có":
                     if out and out[-1] == "có thể":
                         continue
@@ -908,7 +891,6 @@ class VietnameseRealizer:
                         out.append(text)
                         out.extend(trailing_tense)
                         continue
-                # Avoid "có phải không ... không?" / double "không ... không" at end of ASK_YN
                 if (
                     frame.intent == Intent.ASK_YN
                     and low_t == "không"
@@ -918,7 +900,6 @@ class VietnameseRealizer:
                 ):
                     out.append("phải không")
                     continue
-                # VI IS_A copula: "không là" -> "không phải là"; ASK_YN "có là" -> "có phải là"
                 if low_t == "là" and (
                     elem.get("requires_role") == "IS_A"
                     or frame.get_arg(EdgeType.IS_A) is not None
@@ -929,13 +910,7 @@ class VietnameseRealizer:
                     if frame.intent == Intent.ASK_YN and out and out[-1] == "có":
                         out.append("phải là")
                         continue
-                # Inject missing NEG before "là" on teach/correct constructions lacking a neg slot
-                if (
-                    low_t == "là"
-                    and has_neg
-                    and not has_neg_slot
-                    and not neg_emitted
-                ):
+                if low_t == "là" and has_neg and not has_neg_slot and not neg_emitted:
                     nw = self._compose_vi_neg_word(mods, frame.intent)
                     if nw == "chưa" and out and out[-1] == "đã":
                         out.pop()
@@ -943,7 +918,6 @@ class VietnameseRealizer:
                     out.append("phải là")
                     neg_emitted = True
                     continue
-                # Avoid "có không" in ASK_YN by leaving "không" before predicate cleanly
                 out.append(text)
 
             elif kind == "slot":
@@ -956,10 +930,7 @@ class VietnameseRealizer:
                     continue
                 entities = frame.get_args(role)
                 if not entities:
-                    if optional:
-                        continue
                     continue
-                # Inject missing tense/neg before predicative ADJ/IS_A when pattern lacks them
                 if (
                     role in {EdgeType.HAS_PROP, EdgeType.VALUE}
                     and has_neg
@@ -973,7 +944,7 @@ class VietnameseRealizer:
                     neg_emitted = True
                 rendered_list: list[str] = []
                 for ent in entities:
-                    if _is_query_entity(ent) and any(
+                    if is_query_entity(ent) and any(
                         str(p.get("kind", "")).lower() == "wh"
                         and str(p.get("role", "")).upper() == role_name
                         for p in pattern
@@ -1008,11 +979,11 @@ class VietnameseRealizer:
                     neg_follows = has_neg and any(
                         str(p.get("kind", "")).lower() == "neg" for p in pattern[idx + 1 :]
                     )
-                    # Defer modal past following NEG so modal+NEG renders "không thể" / "không muốn"
-                    defer_modal = neg_follows and not has_separate_modal and bool(
-                        self._modal_marker(mods, frame.predicate)
+                    defer_modal = (
+                        neg_follows
+                        and not has_separate_modal
+                        and bool(self._modal_marker(mods, frame.predicate))
                     )
-                    # For FUT + NEG + PROG, emit "sẽ" before "không" and "đang" after "không"
                     defer_prog = neg_follows and bool(
                         (mods & int(ModifierFlag.FUT)) and (mods & int(ModifierFlag.PROG))
                     )
@@ -1023,7 +994,6 @@ class VietnameseRealizer:
                         include_prog=not defer_prog,
                     )
                     for mk in markers:
-                        # Avoid "có có thể" right after ASK_YN literal "có"
                         if mk == "có thể" and out and out[-1] == "có":
                             out.append("thể")
                         else:
@@ -1045,10 +1015,7 @@ class VietnameseRealizer:
                     elif not optional:
                         out.append("thể" if (after_neg or after_co) else "có thể")
                 elif aux_type == "be":
-                    if out and out[-1] in {"không", "chưa"}:
-                        out.append("phải là")
-                    else:
-                        out.append("là")
+                    out.append("phải là" if (out and out[-1] in {"không", "chưa"}) else "là")
 
             elif kind == "neg":
                 if (not has_neg and optional) or neg_emitted:
@@ -1058,7 +1025,6 @@ class VietnameseRealizer:
                 nw = self._compose_vi_neg_word(mods, frame.intent, style)
                 if nw == "chưa" and out and out[-1] == "đã":
                     out.pop()
-                # Avoid awkward "có không" in ASK_YN by replacing leading "có" when negating directly
                 if frame.intent == Intent.ASK_YN and nw == "không" and out and out[-1] == "có":
                     out.pop()
                 out.append(nw)
@@ -1069,14 +1035,19 @@ class VietnameseRealizer:
                 _flush_pending_after_neg(after_neg=bool(out and out[-1] in {"không", "chưa"}))
                 if not frame.predicate:
                     continue
-                # If construction omitted aux/neg slots, inject frame modifiers cleanly BEFORE "ở"
                 injected: list[str] = []
                 if not has_aux and not tense_emitted:
-                    defer_modal = has_neg and not has_neg_slot and not neg_emitted and bool(
-                        self._modal_marker(mods, frame.predicate)
+                    defer_modal = (
+                        has_neg
+                        and not has_neg_slot
+                        and not neg_emitted
+                        and bool(self._modal_marker(mods, frame.predicate))
                     )
-                    defer_prog = has_neg and not has_neg_slot and not neg_emitted and bool(
-                        (mods & int(ModifierFlag.FUT)) and (mods & int(ModifierFlag.PROG))
+                    defer_prog = (
+                        has_neg
+                        and not has_neg_slot
+                        and not neg_emitted
+                        and bool((mods & int(ModifierFlag.FUT)) and (mods & int(ModifierFlag.PROG)))
                     )
                     injected.extend(
                         self._tense_markers(
@@ -1107,11 +1078,9 @@ class VietnameseRealizer:
                     neg_emitted = True
 
                 if injected:
-                    # Never inject tense/neg AFTER literal "ở" (avoids "có ở đã trong")
                     insert_at = len(out)
                     if insert_at > 0 and out[insert_at - 1].lower() == "ở":
                         insert_at -= 1
-                    # Avoid "có có thể" or "có không" in ASK_YN
                     if insert_at > 0 and out[insert_at - 1] == "có":
                         if injected[0] == "có thể":
                             injected[0] = "thể"
@@ -1136,8 +1105,8 @@ class VietnameseRealizer:
                         or (has_loc_slot and not has_overt_loc)
                         or (
                             not has_overt_loc
-                            and not self.store.lookup_surface_for_concept(
-                                frame.predicate, lang="VI", pos="ADP"
+                            and not cached_lookup_surface_rows(
+                                self.store, frame.predicate, Lang.VI, "ADP"
                             )
                         )
                     ):
@@ -1145,7 +1114,6 @@ class VietnameseRealizer:
                 pref = "ADP" if pred_pos == "PREP" else pred_pos
                 surf = self.lookup_surface(frame.predicate, pref)
                 if surf:
-                    # Avoid duplicating preceding literal "ở" if lookup returned "ở trong"
                     if out and out[-1].lower() == "ở" and surf.lower().startswith("ở "):
                         surf = surf[2:].strip()
                     out.append(surf)
@@ -1158,8 +1126,6 @@ class VietnameseRealizer:
                     continue
                 matched = [sc for sc in frame.sub_clauses if sc.connector == conn]
                 if not matched:
-                    if optional:
-                        continue
                     continue
                 rendered_connectors.add(conn)
                 sub_texts = [
@@ -1176,17 +1142,19 @@ class VietnameseRealizer:
 
         _flush_pending_after_neg(after_neg=bool(out and out[-1] in {"không", "chưa"}))
 
-        # Append any remaining sub-clauses not explicitly matched by pattern so none are dropped
         for sc in frame.sub_clauses:
             if sc.connector in rendered_connectors:
                 continue
             sub_txt = sub_realizer._realize_clause(sc.frame, Lang.VI)
             if sub_txt:
-                conn_w = _VI_CONNECTOR_TEXT.get(sc.connector, "và")
-                out.append(conn_w)
+                out.append(_VI_CONNECTOR_TEXT.get(sc.connector, "và"))
                 out.append(sub_txt)
 
         return out
+
+    def _realize_clause(self, frame: SemanticFrame, lang: Lang = Lang.VI) -> str:
+        del lang
+        return render_embedded_clause(self, self.store, frame, Lang.VI)
 
     def realize(
         self,
@@ -1195,36 +1163,23 @@ class VietnameseRealizer:
         *,
         wrapper_ids: Sequence[str] | None = None,
         attach_wrappers: bool = True,
-        sub_realizer: SurfaceRealizer | None = None,
+        sub_realizer: Any = None,
         capitalize: bool = True,
     ) -> str:
         """Realize a ``SemanticFrame`` into Unicode NFC Vietnamese surface text."""
-        helper = sub_realizer or SurfaceRealizer(self.store)
-        cx = dict(construction) if construction is not None else helper.select_construction(frame, Lang.VI)
-        pattern = _parse_json_field(cx, "pattern", "pattern_json", [])
-        template = _parse_json_field(cx, "frame_template", "frame_template_json", {})
-        punct = str(template.get("punctuation", "")) if isinstance(template, Mapping) else ""
-        if not punct:
-            if frame.intent in {Intent.ASK_WH, Intent.ASK_YN, Intent.CLARIFY}:
-                punct = "?"
-            elif frame.intent in {Intent.COMMAND, Intent.GREET}:
-                punct = "!"
-            else:
-                punct = "."
-
-        tokens = self._render_pattern_tokens(frame, pattern, helper)
-        if not tokens:
-            tokens = self._fallback_tokens(frame, helper)
-
-        wrappers = _resolve_wrappers_for_frame(
-            self.store, frame, Lang.VI, wrapper_ids, attach_wrappers
+        return render_clause_with_realizer(
+            self,
+            self.store,
+            frame,
+            Lang.VI,
+            construction=construction,
+            wrapper_ids=wrapper_ids,
+            attach_wrappers=attach_wrappers,
+            sub_realizer=sub_realizer,
+            capitalize=capitalize,
         )
-        if wrappers:
-            raw_core = finalize_sentence_text(tokens, punctuation=punct, capitalize=False)
-            return attach_pragmatic_wrappers_text(raw_core, wrappers, Lang.VI, lower_core=False)
-        return finalize_sentence_text(tokens, punctuation=punct, capitalize=capitalize)
 
-    def _fallback_tokens(self, frame: SemanticFrame, helper: SurfaceRealizer) -> list[str]:
+    def _fallback_tokens(self, frame: SemanticFrame, helper: Any) -> list[str]:
         if frame.intent == Intent.ABSTAIN:
             return ["tôi", "chưa", "biết"]
         if frame.intent == Intent.GREET:
@@ -1252,7 +1207,10 @@ class VietnameseRealizer:
             defer_prog = bool((mods & int(ModifierFlag.FUT)) and (mods & int(ModifierFlag.PROG)))
             parts.extend(
                 self._tense_markers(
-                    mods, include_modal=False, predicate=frame.predicate, include_prog=not defer_prog
+                    mods,
+                    include_modal=False,
+                    predicate=frame.predicate,
+                    include_prog=not defer_prog,
                 )
             )
             nw = self._compose_vi_neg_word(mods, frame.intent)
@@ -1275,15 +1233,22 @@ class VietnameseRealizer:
             if s:
                 parts.append(s)
         for sc in frame.sub_clauses:
-            conn_w = _VI_CONNECTOR_TEXT.get(sc.connector, "và")
             sub_txt = helper._realize_clause(sc.frame, Lang.VI)
             if sub_txt:
-                parts.append(conn_w)
+                parts.append(_VI_CONNECTOR_TEXT.get(sc.connector, "và"))
                 parts.append(sub_txt)
         return parts
 
 
-__all__ = [
+def __getattr__(name: str) -> Any:
+    if name == "SurfaceRealizer":
+        from src.representation.realizer import SurfaceRealizer
+
+        return SurfaceRealizer
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+__all__ = [  # noqa: F822 — SurfaceRealizer resolved via PEP 562 __getattr__
     "SurfaceRealizer",
     "VietnameseRealizer",
     "VietnameseSurfaceFrontend",

@@ -8,7 +8,9 @@
 CREATE TABLE IF NOT EXISTS schema_meta (
     version INTEGER PRIMARY KEY,
     db_role TEXT NOT NULL,
-    applied_at TEXT NOT NULL
+    applied_at TEXT NOT NULL,
+    concept_vec_dim INTEGER,
+    embed_storage_dtype TEXT
 );
 
 INSERT OR IGNORE INTO schema_meta (version, db_role, applied_at)
@@ -137,11 +139,11 @@ CREATE INDEX IF NOT EXISTS idx_semantic_facts_valid_to
     ON semantic_facts (valid_to_tick);
 
 CREATE INDEX IF NOT EXISTS idx_semantic_facts_active_conflicts
-    ON semantic_facts (conflict_flag, valid_to_tick, conflict_group)
+    ON semantic_facts (conflict_group)
     WHERE conflict_flag = 1 AND valid_to_tick IS NULL;
 
-CREATE INDEX IF NOT EXISTS idx_semantic_facts_kind_conflict
-    ON semantic_facts (fact_kind, conflict_flag);
+CREATE INDEX IF NOT EXISTS idx_semantic_facts_source
+    ON semantic_facts (source);
 
 -- Tier 4: Procedural Memory
 
@@ -189,6 +191,9 @@ CREATE TABLE IF NOT EXISTS collocations (
     UNIQUE(lang, head_id, dep_id, rel_type)
 );
 
+CREATE INDEX IF NOT EXISTS idx_collocations_dep
+    ON collocations (dep_id);
+
 CREATE TABLE IF NOT EXISTS induction_candidates (
     candidate_id INTEGER PRIMARY KEY AUTOINCREMENT,
     lang TEXT NOT NULL CHECK(lang IN ('EN','VI')),
@@ -215,7 +220,9 @@ CREATE INDEX IF NOT EXISTS idx_induction_candidates_status_lang
 CREATE TABLE IF NOT EXISTS schema_meta (
     version INTEGER PRIMARY KEY,
     db_role TEXT NOT NULL,
-    applied_at TEXT NOT NULL
+    applied_at TEXT NOT NULL,
+    concept_vec_dim INTEGER,
+    embed_storage_dtype TEXT
 );
 
 INSERT OR IGNORE INTO schema_meta (version, db_role, applied_at)
@@ -228,7 +235,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     current_tick INTEGER NOT NULL DEFAULT 0,
-    active_lang TEXT NOT NULL DEFAULT 'EN',
+    active_lang TEXT NOT NULL DEFAULT 'EN' CHECK(active_lang IN ('EN','VI')),
     state_blob BLOB,
     state_dtype TEXT NOT NULL DEFAULT 'bfloat16',
     coref_table_json TEXT NOT NULL DEFAULT '{}',
@@ -240,7 +247,7 @@ CREATE TABLE IF NOT EXISTS working_turns (
     session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
     turn_index INTEGER NOT NULL,
     role TEXT NOT NULL CHECK(role IN ('user','assistant','system')),
-    lang TEXT NOT NULL,
+    lang TEXT NOT NULL CHECK(lang IN ('EN','VI')),
     raw_text TEXT NOT NULL,
     turn_graph_json TEXT NOT NULL DEFAULT '{}',
     coref_map_json TEXT NOT NULL DEFAULT '{}',
@@ -254,7 +261,7 @@ CREATE TABLE IF NOT EXISTS episodes (
     episode_id INTEGER PRIMARY KEY AUTOINCREMENT,
     session_id TEXT,
     tick INTEGER NOT NULL DEFAULT 0,
-    lang TEXT NOT NULL,
+    lang TEXT NOT NULL CHECK(lang IN ('EN','VI')),
     input_text TEXT NOT NULL,
     output_text TEXT NOT NULL DEFAULT '',
     reward REAL,
@@ -268,6 +275,9 @@ CREATE INDEX IF NOT EXISTS idx_episodes_session_tick
 
 CREATE INDEX IF NOT EXISTS idx_episodes_archived_tick
     ON episodes (archived, tick DESC);
+
+CREATE INDEX IF NOT EXISTS idx_episodes_archived_session_tick
+    ON episodes (archived, session_id, tick DESC, episode_id DESC);
 
 CREATE TABLE IF NOT EXISTS corrections (
     correction_id INTEGER PRIMARY KEY AUTOINCREMENT,

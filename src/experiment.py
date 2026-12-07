@@ -8,6 +8,8 @@ import os
 import pathlib
 import random
 import subprocess
+import threading
+import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -27,6 +29,20 @@ class RunPaths:
     metrics_file: pathlib.Path
     best_ckpt: pathlib.Path
     last_ckpt: pathlib.Path
+
+
+def _unique_tmp_path(target: pathlib.Path) -> pathlib.Path:
+    tid = threading.get_ident()
+    token = uuid.uuid4().hex[:12]
+    return target.with_name(f"{target.name}.tmp.{os.getpid()}.{tid}.{token}")
+
+
+def _cleanup_tmp(tmp: pathlib.Path) -> None:
+    try:
+        if tmp.exists():
+            tmp.unlink()
+    except OSError:
+        pass
 
 
 def get_git_revision(repo_root: pathlib.Path) -> str:
@@ -51,15 +67,23 @@ def get_git_revision(repo_root: pathlib.Path) -> str:
 
 
 def atomic_write_text(path: pathlib.Path, content: str, encoding: str = "utf-8") -> None:
+    """Write text atomically using a unique temp file, flush+fsync, and ``os.replace``."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f"{path.name}.tmp.{os.getpid()}")
-    tmp.write_text(content, encoding=encoding)
-    os.replace(tmp, path)
+    tmp = _unique_tmp_path(path)
+    try:
+        with tmp.open("w", encoding=encoding, newline="\n") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        _cleanup_tmp(tmp)
+        raise
 
 
 def append_jsonl(path: pathlib.Path, record: Mapping[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as fh:
+    with path.open("a", encoding="utf-8", newline="\n") as fh:
         fh.write(json.dumps(dict(record), ensure_ascii=False) + "\n")
 
 
@@ -81,14 +105,15 @@ def create_run_dir(
 
     root = pathlib.Path(runs_root)
     root.mkdir(parents=True, exist_ok=True)
-    run_id = base_id
-    run_dir = root / run_id
-    suffix = 1
-    while run_dir.exists():
-        run_id = f"{base_id}_{suffix}"
+    suffix = 0
+    while True:
+        run_id = base_id if suffix == 0 else f"{base_id}_{suffix}"
         run_dir = root / run_id
-        suffix += 1
-    run_dir.mkdir(parents=True, exist_ok=False)
+        try:
+            run_dir.mkdir(parents=False, exist_ok=False)
+            break
+        except FileExistsError:
+            suffix += 1
 
     paths = RunPaths(
         run_id=run_id,
@@ -136,10 +161,17 @@ def configure_torch_runtime(effective_cfg: EffectiveConfig) -> dict[str, Any]:
 
 
 def save_checkpoint_atomic(path: pathlib.Path, payload: Mapping[str, Any]) -> None:
-    """Write a PyTorch checkpoint via temporary file + os.replace to avoid corruption."""
+    """Write a PyTorch checkpoint via unique temp file, flush+fsync, and ``os.replace``."""
     import torch
 
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f"{path.name}.tmp.{os.getpid()}")
-    torch.save(dict(payload), tmp)
-    os.replace(tmp, path)
+    tmp = _unique_tmp_path(path)
+    try:
+        with tmp.open("wb") as fh:
+            torch.save(dict(payload), fh)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        _cleanup_tmp(tmp)
+        raise

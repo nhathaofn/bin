@@ -1,0 +1,31 @@
+# Normalize line endings across Windows/Linux while keeping Windows batch files CRLF.
+* text=auto eol=lf
+
+*.py text eol=lf
+*.sql text eol=lf
+*.json text eol=lf
+*.yaml text eol=lf
+*.yml text eol=lf
+*.toml text eol=lf
+*.lock text eol=lf
+*.md text eol=lf
+*.txt text eol=lf
+*.gitignore text eol=lf
+*.gitattributes text eol=lf
+*.sh text eol=lf
+
+# Keep PowerShell scripts safe and consistent (ASCII-only UTF-8 without BOM works under PS 5.1)
+*.ps1 text eol=lf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Binary artifacts & databases
+*.db binary
+*.db-wal binary
+*.db-shm binary
+*.binpkg binary
+*.usearch binary
+*.pt binary
+*.pth binary
+*.safetensors binary
+*.pyc binary

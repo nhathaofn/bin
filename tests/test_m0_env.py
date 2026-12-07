@@ -2,22 +2,46 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import math
 import pathlib
+import random
 import sqlite3
+from types import MappingProxyType
 
+import numpy as np
 import pytest
 import yaml
 
 from src.config import (
     VALID_SDPA_HEAD_DIMS,
     auto_select_hardware_profile,
+    clear_default_model_config_cache,
+    get_default_model_config,
     load_model_config,
     load_paths_config,
     resolve_effective_config,
     resolve_runtime_dtype,
 )
-from src.experiment import append_jsonl, atomic_write_text, create_run_dir
+from src.experiment import (
+    append_jsonl,
+    atomic_write_text,
+    configure_torch_runtime,
+    create_run_dir,
+    save_checkpoint_atomic,
+)
+from src.utils import (
+    freeze_value,
+    is_strict_int,
+    is_strict_number,
+    json_dumps,
+    json_loads,
+    normalize_nfc,
+    parse_bool,
+    parse_metadata,
+    strip_vi_accents,
+    unfreeze_value,
+)
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -217,3 +241,156 @@ def test_sqlite_wal_vietnamese_utf8(tmp_path: pathlib.Path) -> None:
         assert row == ("penguin", "chim cánh cụt")
     finally:
         conn.close()
+
+
+@pytest.mark.parametrize(
+    ("yaml_text", "match"),
+    [
+        ("structure:\n  max_entity_slots: -5\n", "max_entity_slots"),
+        ("structure:\n  max_entity_slots: 'thirty-two'\n", "max_entity_slots"),
+        ("structure:\n  max_entity_slots: true\n", "max_entity_slots"),
+        ("structure:\n  max_oov_bytes: 0\n", "max_oov_bytes"),
+        ("structure:\n  max_frame_depth: 0\n", "max_frame_depth"),
+        ("presets:\n  bin-base:\n    encoder_layers: 0\n", "encoder_layers"),
+        ("presets:\n  bin-base:\n    reason_sublayers: -1\n", "reason_sublayers"),
+        ("memory:\n  local_window_turns: 0\n", "local_window_turns"),
+        ("memory:\n  delta_rule_eps: 0.0\n", "delta_rule_eps"),
+        ("memory:\n  correction_priority_boost: 0.0\n", "correction_priority_boost"),
+        ("memory:\n  regression_max_drop: 1.5\n", "regression_max_drop"),
+        ("memory:\n  formula_auto_verify_accuracy: 0.0\n", "formula_auto_verify_accuracy"),
+        ("positional:\n  surface_rope_base: -10.0\n", "surface_rope_base"),
+        ("reasoning:\n  norm_type: 'batchnorm'\n", "norm_type"),
+        ("reasoning:\n  norm_eps: 0.0\n", "norm_eps"),
+        ("reasoning:\n  halting:\n    state_delta_tol: -0.1\n", "state_delta_tol"),
+        ("reasoning:\n  halting:\n    stability_steps: 0\n", "stability_steps"),
+        ("reasoning:\n  verifier_thresholds:\n    p_known_min: 1.2\n", "p_known_min"),
+        ("training:\n  optimizer: 'unknown_opt'\n", "optimizer"),
+        ("training:\n  lr_multipliers:\n    recurrent_core: 0.0\n", "recurrent_core"),
+        ("training:\n  weight_decay: -0.01\n", "weight_decay"),
+        ("training:\n  betas: [true, 0.98]\n", "betas"),
+        ("training:\n  label_smoothing: 1.0\n", "label_smoothing"),
+        ("loss_stages:\n  stage_0_grounding:\n    parse: -1.0\n", "parse"),
+        ("rewards:\n  correct_answer: -0.5\n", "correct_answer"),
+        ("rewards:\n  wrong_or_contradiction: 0.5\n", "wrong_or_contradiction"),
+        ("rewards:\n  extra_step_penalty: 0.1\n", "extra_step_penalty"),
+        ("curriculum_gates:\n  level_0_concept_and_oov: 1.5\n", "level_0_concept_and_oov"),
+        ("diagnostics:\n  log_every_steps: 0\n", "log_every_steps"),
+        ("checkpoint:\n  save_every_steps: 0\n", "save_every_steps"),
+        ("checkpoint:\n  keep_last: 0\n", "keep_last"),
+        ("runtime:\n  deterministic: 'yes'\n", "deterministic"),
+    ],
+)
+def test_config_strict_type_and_range_validation(
+    tmp_path: pathlib.Path, yaml_text: str, match: str
+) -> None:
+    bad_file = tmp_path / "override.yaml"
+    bad_file.write_text(yaml_text, encoding="utf-8")
+    with pytest.raises(ValueError, match=match):
+        load_model_config(ROOT, local_override=bad_file, use_local_override=True)
+
+
+def test_default_model_config_cache_and_clear() -> None:
+    clear_default_model_config_cache()
+    c1 = get_default_model_config()
+    c2 = get_default_model_config()
+    assert c1 is c2
+    clear_default_model_config_cache()
+    c3 = get_default_model_config()
+    assert c3 == c1
+    assert c3 is not c1
+
+
+def test_atomic_checkpoint_concurrent_run_dirs_and_torch_runtime(
+    tmp_path: pathlib.Path,
+) -> None:
+    import torch
+
+    # Concurrent create_run_dir calls within the same second produce distinct directories
+    cfg = load_model_config(ROOT, use_local_override=False)
+    eff = resolve_effective_config(cfg, cuda_available=False)
+    runs_root = tmp_path / "runs"
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(
+            pool.map(
+                lambda _: create_run_dir(runs_root, eff, tag="race", repo_root=ROOT),
+                range(4),
+            )
+        )
+    assert len({r.run_id for r in results}) == 4
+    assert all(r.run_dir.is_dir() and r.config_file.is_file() for r in results)
+
+    # save_checkpoint_atomic writes cleanly and leaves zero stray .tmp.* files
+    ckpt_path = tmp_path / "ckpt" / "model.pt"
+    save_checkpoint_atomic(ckpt_path, {"step": 7, "w": torch.tensor([1.0, 2.0])})
+    loaded = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+    assert loaded["step"] == 7
+    assert torch.equal(loaded["w"], torch.tensor([1.0, 2.0]))
+    assert list(ckpt_path.parent.glob("*.tmp.*")) == []
+
+    # Failed save cleans up its temp file
+    class _Unpicklable:
+        def __reduce__(self) -> tuple[object, ...]:
+            raise RuntimeError("boom")
+
+    bad_ckpt = tmp_path / "ckpt" / "bad.pt"
+    with pytest.raises(RuntimeError, match="boom"):
+        save_checkpoint_atomic(bad_ckpt, {"bad": _Unpicklable()})
+    assert not bad_ckpt.exists()
+    assert list(bad_ckpt.parent.glob("*.tmp.*")) == []
+
+    # configure_torch_runtime (CPU) returns expected dtypes while preserving caller RNG afterward
+    py_state = random.getstate()
+    np_state = np.random.get_state()
+    try:
+        rt = configure_torch_runtime(eff)
+        assert rt["device"] == torch.device("cpu")
+        assert rt["param_dtype"] is torch.float32
+        assert rt["compute_dtype"] is torch.float32
+        assert rt["state_dtype"] is torch.float32
+    finally:
+        random.setstate(py_state)
+        np.random.set_state(np_state)
+
+
+def test_shared_utils_freeze_unfreeze_and_vietnamese_helpers() -> None:
+    assert is_strict_int(3) and not is_strict_int(True) and not is_strict_int(3.0)
+    assert is_strict_number(3.5) and is_strict_number(2) and not is_strict_number(False)
+    assert parse_bool(True, "flag") is True
+    with pytest.raises(ValueError, match="flag"):
+        parse_bool(1, "flag")
+    assert parse_metadata([["k", "v"]], "meta") == (("k", "v"),)
+    assert normalize_nfc("tie\u0302\u0301ng") == "tiếng"
+    assert strip_vi_accents("Đà Nẵng — điện thoại") == "Da Nang — dien thoai"
+
+    src_map = {"outer": {"items": [1, 2]}, "tag": "ok"}
+    frozen = freeze_value(src_map)
+    assert isinstance(frozen, MappingProxyType)
+    assert isinstance(frozen["outer"], MappingProxyType)
+    assert frozen == src_map
+    with pytest.raises(TypeError):
+        frozen["tag"] = "mutated"
+    src_map["tag"] = "caller_mut"
+    src_map["outer"]["items"].append(99)
+    assert frozen["tag"] == "ok"
+    assert frozen["outer"]["items"] == [1, 2]
+
+    deep_frozen = freeze_value({"xs": [1, 2], "ys": {3}}, freeze_lists=True)
+    assert deep_frozen["xs"] == (1, 2)
+    assert deep_frozen["ys"] == frozenset({3})
+
+    plain = unfreeze_value(frozen)
+    assert type(plain) is dict and type(plain["outer"]) is dict
+    assert json_loads(json_dumps(frozen)) == {"outer": {"items": [1, 2]}, "tag": "ok"}
+
+
+def test_requirements_lock_utf8_no_bom_and_lf() -> None:
+    raw = (ROOT / "requirements.lock").read_bytes()
+    assert not raw.startswith(b"\xef\xbb\xbf"), "requirements.lock must not have UTF-8 BOM"
+    assert b"\r\n" not in raw, "requirements.lock must use LF line endings"
+    pinned = [
+        line.strip()
+        for line in raw.decode("utf-8").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    assert len(pinned) == 22
+    assert all("==" in p for p in pinned)

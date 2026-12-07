@@ -19,6 +19,9 @@ GEMINI.md
 data/*.db
 data/*.db-wal
 data/*.db-shm
+data/**/*.db
+data/**/*.db-wal
+data/**/*.db-shm
 runs/
 checkpoints/
 exports/

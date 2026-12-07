@@ -7,15 +7,14 @@ on the underlying ``BinGraph``) plus structural and morphosyntactic validation.
 
 from __future__ import annotations
 
-import functools
 import json
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from enum import IntEnum, IntFlag
+from enum import IntFlag
 from typing import Any
 
-from src.config import ModelConfig, load_model_config
+from src.config import get_default_model_config
 from src.representation.graph import (
     CLAUSE_CONNECTOR_EDGES,
     CODE_EDGE_TYPES,
@@ -33,6 +32,7 @@ from src.representation.graph import (
     is_arbitrary_var_name,
     validate_bin_graph,
 )
+from src.utils import is_strict_int, parse_bool, parse_enum, parse_metadata
 
 # Internal lightweight metadata keys used only on sub-clause roots when sub-clause
 # root metadata differs from parent / default; stripped cleanly in from_bin_graph().
@@ -58,64 +58,18 @@ _TENSE_FLAGS: tuple[ModifierFlag, ...] = (
 )
 
 
-@functools.lru_cache(maxsize=1)
-def _default_model_config() -> ModelConfig:
-    return load_model_config()
-
-
 def _default_max_entity_slots() -> int:
-    return _default_model_config().structure.max_entity_slots
+    return get_default_model_config().structure.max_entity_slots
 
 
 def _default_max_frame_depth() -> int:
-    return _default_model_config().structure.max_frame_depth
+    return get_default_model_config().structure.max_frame_depth
 
 
-def _is_strict_int(val: Any) -> bool:
-    return isinstance(val, int) and not isinstance(val, bool)
-
-
-def _parse_bool(raw: Any, field_name: str) -> bool:
-    if isinstance(raw, bool):
-        return raw
-    raise ValueError(f"Expected bool for {field_name}, got {raw!r}")
-
-
-def _parse_enum[E: IntEnum](enum_cls: type[E], raw: Any, field_name: str) -> E:
-    if isinstance(raw, enum_cls):
-        return raw
-    if isinstance(raw, str):
-        try:
-            return enum_cls[raw]
-        except KeyError as exc:
-            raise ValueError(f"Unknown {enum_cls.__name__} name for {field_name}: {raw!r}") from exc
-    if _is_strict_int(raw):
-        try:
-            return enum_cls(raw)
-        except ValueError as exc:
-            raise ValueError(
-                f"Unknown {enum_cls.__name__} value for {field_name}: {raw!r}"
-            ) from exc
-    raise ValueError(f"Invalid {enum_cls.__name__} for {field_name}: {raw!r}")
-
-
-def _parse_metadata(raw: Any, field_name: str) -> tuple[tuple[str, str], ...]:
-    if raw is None:
-        return ()
-    if isinstance(raw, Mapping):
-        return tuple((str(k), str(v)) for k, v in raw.items())
-    if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
-        out: list[tuple[str, str]] = []
-        for idx, pair in enumerate(raw):
-            if (
-                not isinstance(pair, Sequence)
-                or isinstance(pair, (str, bytes))
-                or len(pair) != 2
-            ):
-                raise ValueError(f"{field_name}[{idx}] must be a 2-element [key, value] pair")
-            out.append((pair[0], pair[1]))
-        return tuple(out)
-    raise ValueError(f"{field_name} must be a sequence of [key, value] pairs")
+_is_strict_int = is_strict_int
+_parse_bool = parse_bool
+_parse_enum = parse_enum
+_parse_metadata = parse_metadata
 
 
 # ---------------------------------------------------------------------------
@@ -1169,11 +1123,19 @@ def _collect_slot_hints(frame: SemanticFrame, out: set[int]) -> None:
 # ---------------------------------------------------------------------------
 
 
-def frame_depth(frame: SemanticFrame) -> int:
+def frame_depth(frame: SemanticFrame, *, _seen: set[int] | None = None) -> int:
     """Return nested clause depth of *frame* (1 for a clause with no sub-clauses)."""
+    active = set() if _seen is None else _seen
+    fid = id(frame)
+    if fid in active:
+        raise ValueError("Cyclic SemanticFrame sub_clauses reference detected")
     if not frame.sub_clauses:
         return 1
-    return 1 + max(frame_depth(sub.frame) for sub in frame.sub_clauses)
+    active.add(fid)
+    try:
+        return 1 + max(frame_depth(sub.frame, _seen=active) for sub in frame.sub_clauses)
+    finally:
+        active.remove(fid)
 
 
 def _safe_has_query_entity(entity: Any, seen: set[int]) -> bool:
@@ -1191,19 +1153,29 @@ def _safe_has_query_entity(entity: Any, seen: set[int]) -> bool:
     return False
 
 
-def _safe_has_query(clause: Any) -> bool:
+def _safe_has_query(clause: Any, _seen_clauses: set[int] | None = None) -> bool:
     if not isinstance(clause, SemanticFrame):
         return False
-    if clause.predicate_is_query is True:
-        return True
-    seen: set[int] = set()
-    for arg in clause.arguments:
-        if isinstance(arg, FrameArgument) and _safe_has_query_entity(arg.entity, seen):
+    active = set() if _seen_clauses is None else _seen_clauses
+    cid = id(clause)
+    if cid in active:
+        return False
+    active.add(cid)
+    try:
+        if clause.predicate_is_query is True:
             return True
-    for sub in clause.sub_clauses:
-        if isinstance(sub, SubClause) and _safe_has_query(sub.frame):
-            return True
-    return False
+        seen: set[int] = set()
+        if isinstance(clause.arguments, tuple):
+            for arg in clause.arguments:
+                if isinstance(arg, FrameArgument) and _safe_has_query_entity(arg.entity, seen):
+                    return True
+        if isinstance(clause.sub_clauses, tuple):
+            for sub in clause.sub_clauses:
+                if isinstance(sub, SubClause) and _safe_has_query(sub.frame, active):
+                    return True
+        return False
+    finally:
+        active.remove(cid)
 
 
 def _check_modifiers(mods: Any, label: str, violations: list[str]) -> None:
@@ -1247,6 +1219,7 @@ def check_frame(
     clause_hints: set[int] = set()
     shared_entities: dict[int, tuple[Any, ...]] = {}
     active_entity_ids: set[int] = set()
+    active_clause_ids: set[int] = set()
     node_count = 0
 
     def _validate_entity(
@@ -1424,8 +1397,22 @@ def check_frame(
             violations.append(f"{path}: expected SemanticFrame, got {type(clause).__name__}")
             return
 
+        clause_obj_id = id(clause)
+        if clause_obj_id in active_clause_ids:
+            violations.append(f"{path}: cyclic SemanticFrame object reference")
+            return
         if cur_depth > d_max:
             violations.append(f"{path}: clause depth {cur_depth} exceeds max_frame_depth={d_max}")
+            return
+
+        active_clause_ids.add(clause_obj_id)
+        try:
+            _validate_clause_body(clause, cur_depth, path)
+        finally:
+            active_clause_ids.remove(clause_obj_id)
+
+    def _validate_clause_body(clause: SemanticFrame, cur_depth: int, path: str) -> None:
+        nonlocal node_count
 
         if not isinstance(clause.intent, Intent):
             violations.append(f"{path}: invalid intent {clause.intent!r}")
@@ -1471,9 +1458,17 @@ def check_frame(
                     violations.append(
                         f"{path}.predicate_metadata[{m_idx}]: reserved metadata key {pair[0]!r}"
                     )
-        for t_idx, tag in enumerate(clause.pragmatic_tags):
-            if not isinstance(tag, str) or not tag.strip():
-                violations.append(f"{path}.pragmatic_tags[{t_idx}]: must be a non-empty string")
+        if not isinstance(clause.pragmatic_tags, tuple):
+            violations.append(
+                f"{path}: pragmatic_tags must be a tuple of non-empty strings, "
+                f"got {type(clause.pragmatic_tags).__name__}"
+            )
+        else:
+            for t_idx, tag in enumerate(clause.pragmatic_tags):
+                if not isinstance(tag, str) or not tag.strip():
+                    violations.append(
+                        f"{path}.pragmatic_tags[{t_idx}]: must be a non-empty string"
+                    )
 
         if clause.predicate is not None:
             if not isinstance(clause.predicate, str) or not clause.predicate.strip():
@@ -1501,41 +1496,67 @@ def check_frame(
         node_count += 1
 
         seen_arg_edges: set[tuple[EdgeType, int]] = set()
-        for a_idx, arg in enumerate(clause.arguments):
-            if not isinstance(arg, FrameArgument):
-                violations.append(
-                    f"{path}.arguments[{a_idx}]: expected FrameArgument, got {type(arg).__name__}"
-                )
-                continue
-            if not isinstance(arg.role, EdgeType) or arg.role == EdgeType.NO_EDGE:
-                violations.append(f"{path}.arguments[{a_idx}]: invalid role {arg.role!r}")
-            elif arg.role in CODE_EDGE_TYPES:
-                violations.append(
-                    f"{path}.arguments[{a_idx}]: NL SemanticFrame cannot use code edge type "
-                    f"{arg.role.name}"
-                )
-            ent_hint, _ = _validate_entity(arg.entity, f"{path}.arguments[{a_idx}]")
-            if ent_hint is not None and isinstance(arg.role, EdgeType):
-                key = (arg.role, ent_hint)
-                if key in seen_arg_edges:
+        if not isinstance(clause.arguments, tuple):
+            violations.append(
+                f"{path}: arguments must be a tuple of FrameArgument, "
+                f"got {type(clause.arguments).__name__}"
+            )
+        else:
+            for a_idx, arg in enumerate(clause.arguments):
+                if not isinstance(arg, FrameArgument):
                     violations.append(
-                        f"{path}.arguments[{a_idx}]: duplicate edge "
-                        f"({arg.role.name} -> slot_hint {ent_hint})"
+                        f"{path}.arguments[{a_idx}]: expected FrameArgument, "
+                        f"got {type(arg).__name__}"
                     )
-                seen_arg_edges.add(key)
+                    continue
+                if not isinstance(arg.role, EdgeType) or arg.role == EdgeType.NO_EDGE:
+                    violations.append(f"{path}.arguments[{a_idx}]: invalid role {arg.role!r}")
+                elif arg.role in CODE_EDGE_TYPES:
+                    violations.append(
+                        f"{path}.arguments[{a_idx}]: NL SemanticFrame cannot use code edge type "
+                        f"{arg.role.name}"
+                    )
+                elif (
+                    arg.role in CLAUSE_CONNECTOR_EDGES
+                    and isinstance(arg.entity, FrameEntity)
+                    and arg.entity.kind in {NodeKind.EVENT_PRED, NodeKind.CLAUSE}
+                ):
+                    violations.append(
+                        f"{path}.arguments[{a_idx}]: clause-connector role {arg.role.name} "
+                        f"with {arg.entity.kind.name} entity must be encoded in sub_clauses"
+                    )
+                ent_hint, _ = _validate_entity(arg.entity, f"{path}.arguments[{a_idx}]")
+                if ent_hint is not None and isinstance(arg.role, EdgeType):
+                    key = (arg.role, ent_hint)
+                    if key in seen_arg_edges:
+                        violations.append(
+                            f"{path}.arguments[{a_idx}]: duplicate edge "
+                            f"({arg.role.name} -> slot_hint {ent_hint})"
+                        )
+                    seen_arg_edges.add(key)
 
-        for s_idx, sub in enumerate(clause.sub_clauses):
-            if not isinstance(sub, SubClause):
-                violations.append(
-                    f"{path}.sub_clauses[{s_idx}]: expected SubClause, got {type(sub).__name__}"
-                )
-                continue
-            if not isinstance(sub.connector, EdgeType) or sub.connector not in CLAUSE_CONNECTOR_EDGES:
-                violations.append(
-                    f"{path}.sub_clauses[{s_idx}]: connector {sub.connector!r} must be in "
-                    "CLAUSE_CONNECTOR_EDGES"
-                )
-            _validate_clause(sub.frame, cur_depth + 1, f"{path}.sub_clauses[{s_idx}]")
+        if not isinstance(clause.sub_clauses, tuple):
+            violations.append(
+                f"{path}: sub_clauses must be a tuple of SubClause, "
+                f"got {type(clause.sub_clauses).__name__}"
+            )
+        else:
+            for s_idx, sub in enumerate(clause.sub_clauses):
+                if not isinstance(sub, SubClause):
+                    violations.append(
+                        f"{path}.sub_clauses[{s_idx}]: expected SubClause, "
+                        f"got {type(sub).__name__}"
+                    )
+                    continue
+                if (
+                    not isinstance(sub.connector, EdgeType)
+                    or sub.connector not in CLAUSE_CONNECTOR_EDGES
+                ):
+                    violations.append(
+                        f"{path}.sub_clauses[{s_idx}]: connector {sub.connector!r} must be in "
+                        "CLAUSE_CONNECTOR_EDGES"
+                    )
+                _validate_clause(sub.frame, cur_depth + 1, f"{path}.sub_clauses[{s_idx}]")
 
     _validate_clause(frame, cur_depth=1, path="root")
 

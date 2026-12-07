@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import functools
 import math
 import pathlib
+import types
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
-from typing import Any
+from typing import Any, Union, get_args, get_origin, get_type_hints
 
 import yaml
+
+from src.utils import is_strict_int, is_strict_number
 
 VALID_DTYPES = frozenset({"auto", "float32", "bfloat16", "float16"})
 VALID_CONCRETE_DTYPES = frozenset({"float32", "bfloat16", "float16"})
@@ -21,6 +25,8 @@ VALID_LR_SCHEDULES = frozenset({"wsd", "constant", "cosine"})
 VALID_RLVR_ALGORITHMS = frozenset({"dr_grpo", "grpo"})
 VALID_PREFERENCE_ALGORITHMS = frozenset({"simpo", "dpo"})
 VALID_SDPA_HEAD_DIMS = frozenset({32, 64, 128})
+VALID_NORM_TYPES = frozenset({"rmsnorm", "layernorm"})
+VALID_OPTIMIZERS = frozenset({"adamw", "adam", "sgd", "muon"})
 
 
 # ---------------------------------------------------------------------------
@@ -76,6 +82,64 @@ def _strict_keys(data: Mapping[str, Any], allowed: set[str], required: set[str],
         raise ValueError(f"Missing required key(s) in '{section}': {missing}")
 
 
+def _validate_field_type(val: Any, expected: Any, label: str) -> Any:
+    """Strictly validate *val* against dataclass annotation *expected* (no bool-as-int)."""
+    origin = get_origin(expected)
+    if origin in (Union, types.UnionType):
+        args = get_args(expected)
+        if val is None and type(None) in args:
+            return None
+        non_none = [a for a in args if a is not type(None)]
+        for option in non_none:
+            try:
+                return _validate_field_type(val, option, label)
+            except ValueError:
+                continue
+        raise ValueError(
+            f"Invalid type for '{label}': expected {expected}, got {type(val).__name__} ({val!r})"
+        )
+    if expected is bool:
+        if not isinstance(val, bool):
+            raise ValueError(f"Field '{label}' must be bool, got {type(val).__name__} ({val!r})")
+        return val
+    if expected is int:
+        if not is_strict_int(val):
+            raise ValueError(f"Field '{label}' must be int, got {type(val).__name__} ({val!r})")
+        return val
+    if expected is float:
+        if not is_strict_number(val) or not math.isfinite(float(val)):
+            raise ValueError(
+                f"Field '{label}' must be a finite float, got {type(val).__name__} ({val!r})"
+            )
+        return float(val)
+    if expected is str:
+        if not isinstance(val, str):
+            raise ValueError(f"Field '{label}' must be str, got {type(val).__name__} ({val!r})")
+        return val
+    if origin is tuple:
+        if not isinstance(val, tuple):
+            raise ValueError(f"Field '{label}' must be tuple, got {type(val).__name__}")
+        t_args = get_args(expected)
+        if len(t_args) == 2 and t_args[1] is Ellipsis:
+            return tuple(
+                _validate_field_type(item, t_args[0], f"{label}[{idx}]")
+                for idx, item in enumerate(val)
+            )
+        if t_args and len(val) != len(t_args):
+            raise ValueError(f"Field '{label}' expected {len(t_args)} elements, got {len(val)}")
+        return tuple(
+            _validate_field_type(item, elem_t, f"{label}[{idx}]")
+            for idx, (item, elem_t) in enumerate(zip(val, t_args, strict=True))
+        )
+    if isinstance(expected, type):
+        if not isinstance(val, expected):
+            raise ValueError(
+                f"Field '{label}' must be {expected.__name__}, got {type(val).__name__}"
+            )
+        return val
+    return val
+
+
 def _build_dataclass[T](cls: type[T], data: Mapping[str, Any], section: str) -> T:
     fields = dataclasses.fields(cls)  # type: ignore[arg-type]
     allowed = {f.name for f in fields}
@@ -85,7 +149,14 @@ def _build_dataclass[T](cls: type[T], data: Mapping[str, Any], section: str) -> 
         if f.default is dataclasses.MISSING and f.default_factory is dataclasses.MISSING
     }
     _strict_keys(data, allowed, required, section)
-    return cls(**dict(data))
+    hints = get_type_hints(cls)
+    coerced: dict[str, Any] = {}
+    for key, val in data.items():
+        if key in hints:
+            coerced[key] = _validate_field_type(val, hints[key], f"{section}.{key}")
+        else:
+            coerced[key] = val
+    return cls(**coerced)
 
 
 # ---------------------------------------------------------------------------
@@ -167,6 +238,8 @@ def load_paths_config(
     storage_map = {str(k): _resolve_path(str(v), root) for k, v in storage_raw.items()}
 
     guards = _build_dataclass(GuardsConfig, raw["guards"], "paths.guards")
+    if guards.require_drive is not None and not guards.require_drive.strip():
+        raise ValueError("'paths.guards.require_drive' must be null or a non-empty drive letter")
     if guards.min_free_gb < 0 or guards.min_recommended_pagefile_gb < 0:
         raise ValueError("Guard thresholds in 'paths.guards' must be non-negative")
 
@@ -547,11 +620,27 @@ def _normalize_for_yaml(obj: Any) -> Any:
 # ---------------------------------------------------------------------------
 
 
+def _require_finite(val: Any, label: str) -> float:
+    if not is_strict_number(val) or not math.isfinite(float(val)):
+        raise ValueError(f"{label} must be a finite number, got {val!r}")
+    return float(val)
+
+
+def _require_int_ge(val: Any, minimum: int, label: str) -> int:
+    if not is_strict_int(val) or val < minimum:
+        raise ValueError(f"{label} must be an int >= {minimum}, got {val!r}")
+    return val
+
+
+def _require_bool(val: Any, label: str) -> None:
+    if not isinstance(val, bool):
+        raise ValueError(f"{label} must be bool, got {val!r}")
+
+
 def validate_model_config(cfg: ModelConfig) -> None:
-    if not cfg.model_name.strip():
+    if not isinstance(cfg.model_name, str) or not cfg.model_name.strip():
         raise ValueError("'model_name' must be non-empty")
-    if cfg.config_version < 1:
-        raise ValueError("'config_version' must be >= 1")
+    _require_int_ge(cfg.config_version, 1, "config_version")
 
     if cfg.active.preset not in cfg.presets:
         raise ValueError(f"Unknown active.preset: {cfg.active.preset!r}")
@@ -565,8 +654,11 @@ def validate_model_config(cfg: ModelConfig) -> None:
         raise ValueError(f"Unknown active.loss_stage: {cfg.active.loss_stage!r}")
 
     rt = cfg.runtime
-    if rt.device_index < 0:
-        raise ValueError("runtime.device_index must be >= 0")
+    _require_int_ge(rt.device_index, 0, "runtime.device_index")
+    if not is_strict_int(rt.seed):
+        raise ValueError(f"runtime.seed must be an int, got {rt.seed!r}")
+    for bname in ("deterministic", "allow_tf32", "compile_model", "non_blocking_transfer"):
+        _require_bool(getattr(rt, bname), f"runtime.{bname}")
     if rt.matmul_precision not in VALID_MATMUL_PRECISIONS:
         raise ValueError(f"Invalid runtime.matmul_precision: {rt.matmul_precision!r}")
     if rt.param_dtype not in VALID_CONCRETE_DTYPES:
@@ -581,22 +673,36 @@ def validate_model_config(cfg: ModelConfig) -> None:
     if not any(p.device == "cpu" for p in cfg.hardware_profiles.values()):
         raise ValueError("At least one CPU hardware profile must be defined")
     for name, prof in cfg.hardware_profiles.items():
+        if not isinstance(prof.description, str) or not prof.description.strip():
+            raise ValueError(f"Profile '{name}': description must be non-empty")
         if prof.device not in {"cpu", "cuda"}:
             raise ValueError(f"Profile '{name}': device must be 'cpu' or 'cuda'")
-        if prof.min_vram_gb < 0 or prof.target_vram_gb < 0:
+        if _require_finite(prof.min_vram_gb, f"hardware_profiles.{name}.min_vram_gb") < 0 or (
+            _require_finite(prof.target_vram_gb, f"hardware_profiles.{name}.target_vram_gb") < 0
+        ):
             raise ValueError(f"Profile '{name}': VRAM bounds must be >= 0")
-        if prof.batch_size < 1 or prof.eval_batch_size < 1 or prof.grad_accum < 1:
-            raise ValueError(f"Profile '{name}': batch sizes and grad_accum must be >= 1")
-        if prof.num_workers < 0:
-            raise ValueError(f"Profile '{name}': num_workers must be >= 0")
-        if prof.max_surface_len < 16:
-            raise ValueError(f"Profile '{name}': max_surface_len must be >= 16")
-        if prof.r_max_train < 1 or prof.r_max_eval < prof.r_max_train:
-            raise ValueError(f"Profile '{name}': require 1 <= r_max_train <= r_max_eval")
+        _require_int_ge(prof.batch_size, 1, f"hardware_profiles.{name}.batch_size")
+        _require_int_ge(prof.eval_batch_size, 1, f"hardware_profiles.{name}.eval_batch_size")
+        _require_int_ge(prof.grad_accum, 1, f"hardware_profiles.{name}.grad_accum")
+        _require_bool(prof.grad_checkpointing, f"hardware_profiles.{name}.grad_checkpointing")
+        _require_int_ge(prof.num_workers, 0, f"hardware_profiles.{name}.num_workers")
+        _require_bool(prof.pin_memory, f"hardware_profiles.{name}.pin_memory")
+        _require_int_ge(prof.max_surface_len, 16, f"hardware_profiles.{name}.max_surface_len")
+        _require_int_ge(prof.r_max_train, 1, f"hardware_profiles.{name}.r_max_train")
+        _require_int_ge(prof.r_max_eval, prof.r_max_train, f"hardware_profiles.{name}.r_max_eval")
         if prof.recommended_preset not in cfg.presets:
             raise ValueError(f"Profile '{name}': unknown recommended_preset {prof.recommended_preset!r}")
 
+    st = cfg.structure
+    _require_int_ge(st.max_entity_slots, 1, "structure.max_entity_slots")
+    _require_int_ge(st.max_oov_bytes, 1, "structure.max_oov_bytes")
+    _require_int_ge(st.max_frame_depth, 1, "structure.max_frame_depth")
+
     for name, preset in cfg.presets.items():
+        _require_int_ge(preset.d_model, 16, f"presets.{name}.d_model")
+        _require_int_ge(preset.n_heads, 1, f"presets.{name}.n_heads")
+        _require_int_ge(preset.d_head, 1, f"presets.{name}.d_head")
+        _require_int_ge(preset.d_ff, 16, f"presets.{name}.d_ff")
         if preset.n_heads * preset.d_head != preset.d_model:
             raise ValueError(f"Preset '{name}': n_heads * d_head != d_model")
         if preset.d_model % 16 != 0 or preset.d_ff % 16 != 0:
@@ -605,91 +711,259 @@ def validate_model_config(cfg: ModelConfig) -> None:
             raise ValueError(f"Preset '{name}': d_head={preset.d_head} must be in {sorted(VALID_SDPA_HEAD_DIMS)}")
         if preset.d_ff <= preset.d_model:
             raise ValueError(f"Preset '{name}': d_ff must exceed d_model")
-        if preset.concept_vec_dim <= 0 or preset.oov_byte_dim <= 0:
-            raise ValueError(f"Preset '{name}': concept_vec_dim and oov_byte_dim must be > 0")
-        if not (0.0 <= preset.surface_dropout < 0.5 and 0.0 <= preset.reasoning_dropout < 0.5):
+        _require_int_ge(preset.encoder_layers, 1, f"presets.{name}.encoder_layers")
+        _require_int_ge(preset.reason_sublayers, 1, f"presets.{name}.reason_sublayers")
+        _require_int_ge(preset.oov_byte_dim, 1, f"presets.{name}.oov_byte_dim")
+        _require_int_ge(preset.concept_vec_dim, 1, f"presets.{name}.concept_vec_dim")
+        s_drop = _require_finite(preset.surface_dropout, f"presets.{name}.surface_dropout")
+        r_drop = _require_finite(preset.reasoning_dropout, f"presets.{name}.reasoning_dropout")
+        if not (0.0 <= s_drop < 0.5 and 0.0 <= r_drop < 0.5):
             raise ValueError(f"Preset '{name}': dropouts must be in [0.0, 0.5)")
 
+    for vname, var in cfg.variants.items():
+        if not isinstance(var.description, str) or not var.description.strip():
+            raise ValueError(f"variants.{vname}.description must be non-empty")
+        for bname in ("use_delta_state", "use_adaptive_recurrence", "use_verifier_head"):
+            _require_bool(getattr(var, bname), f"variants.{vname}.{bname}")
+
     mem = cfg.memory
-    if not (0.0 < mem.delta_beta_scale <= 2.0):
+    _require_int_ge(mem.local_window_turns, 1, "memory.local_window_turns")
+    if _require_finite(mem.delta_rule_eps, "memory.delta_rule_eps") <= 0.0:
+        raise ValueError("memory.delta_rule_eps must be > 0")
+    _require_finite(mem.delta_alpha_init_bias, "memory.delta_alpha_init_bias")
+    _require_finite(mem.delta_beta_init_bias, "memory.delta_beta_init_bias")
+    beta_scale = _require_finite(mem.delta_beta_scale, "memory.delta_beta_scale")
+    if not (0.0 < beta_scale <= 2.0):
         raise ValueError(
             f"memory.delta_beta_scale must be in (0.0, 2.0] for spectral contraction, got {mem.delta_beta_scale}"
         )
-    if not (0.0 <= mem.surprise_momentum < 1.0):
+    if not (0.0 <= _require_finite(mem.surprise_momentum, "memory.surprise_momentum") < 1.0):
         raise ValueError("memory.surprise_momentum must be in [0.0, 1.0)")
+    if _require_finite(mem.replay_priority_alpha, "memory.replay_priority_alpha") < 0.0:
+        raise ValueError("memory.replay_priority_alpha must be >= 0")
+    if _require_finite(mem.correction_priority_boost, "memory.correction_priority_boost") <= 0.0:
+        raise ValueError("memory.correction_priority_boost must be > 0")
+    if not (0.0 <= _require_finite(mem.regression_max_drop, "memory.regression_max_drop") <= 1.0):
+        raise ValueError("memory.regression_max_drop must be in [0.0, 1.0]")
+    _require_int_ge(mem.formula_induction_min_count, 1, "memory.formula_induction_min_count")
+    if not (
+        0.0
+        < _require_finite(mem.formula_auto_verify_accuracy, "memory.formula_auto_verify_accuracy")
+        <= 1.0
+    ):
+        raise ValueError("memory.formula_auto_verify_accuracy must be in (0.0, 1.0]")
+    _require_int_ge(mem.formula_auto_verify_samples, 1, "memory.formula_auto_verify_samples")
+
     ret = mem.retrieval
-    if ret.vector_weight < 0.0 or ret.ppr_weight < 0.0:
+    _require_bool(ret.use_vector_search, "memory.retrieval.use_vector_search")
+    _require_bool(ret.use_ppr, "memory.retrieval.use_ppr")
+    vec_w = _require_finite(ret.vector_weight, "memory.retrieval.vector_weight")
+    ppr_w = _require_finite(ret.ppr_weight, "memory.retrieval.ppr_weight")
+    if vec_w < 0.0 or ppr_w < 0.0:
         raise ValueError("memory.retrieval: vector_weight and ppr_weight must be non-negative")
     if (ret.use_vector_search or ret.use_ppr) and not math.isclose(
-        ret.vector_weight + ret.ppr_weight, 1.0, rel_tol=1e-6
+        vec_w + ppr_w, 1.0, rel_tol=1e-6
     ):
         raise ValueError(
-            f"memory.retrieval: vector_weight + ppr_weight must sum to 1.0, got {ret.vector_weight + ret.ppr_weight}"
+            f"memory.retrieval: vector_weight + ppr_weight must sum to 1.0, got {vec_w + ppr_w}"
         )
     if ret.embed_storage_dtype not in VALID_CONCRETE_DTYPES:
         raise ValueError(f"Invalid memory.retrieval.embed_storage_dtype: {ret.embed_storage_dtype!r}")
-    if ret.ann_switch_threshold < 1000:
-        raise ValueError("memory.retrieval.ann_switch_threshold must be >= 1000")
-    if not (0.0 < ret.ppr_damping < 1.0) or ret.ppr_iters < 1:
-        raise ValueError("memory.retrieval: require 0 < ppr_damping < 1 and ppr_iters >= 1")
-    if ret.initial_topk < 1 or ret.max_total_facts < ret.initial_topk:
-        raise ValueError("memory.retrieval: require 1 <= initial_topk <= max_total_facts")
-    if ret.active_max_hops < 0 or ret.active_step_k < 1:
-        raise ValueError("memory.retrieval: require active_max_hops >= 0 and active_step_k >= 1")
-    if not (0.0 < ret.active_gate_threshold < 1.0):
+    _require_int_ge(ret.ann_switch_threshold, 1000, "memory.retrieval.ann_switch_threshold")
+    if not (0.0 < _require_finite(ret.ppr_damping, "memory.retrieval.ppr_damping") < 1.0):
+        raise ValueError("memory.retrieval: require 0 < ppr_damping < 1")
+    _require_int_ge(ret.ppr_iters, 1, "memory.retrieval.ppr_iters")
+    _require_int_ge(ret.initial_topk, 1, "memory.retrieval.initial_topk")
+    _require_int_ge(ret.max_total_facts, ret.initial_topk, "memory.retrieval.max_total_facts")
+    _require_int_ge(ret.active_max_hops, 0, "memory.retrieval.active_max_hops")
+    _require_int_ge(ret.active_step_k, 1, "memory.retrieval.active_step_k")
+    if not (
+        0.0
+        < _require_finite(ret.active_gate_threshold, "memory.retrieval.active_gate_threshold")
+        < 1.0
+    ):
         raise ValueError("memory.retrieval.active_gate_threshold must be in (0.0, 1.0)")
-    if mem.der_pp.logit_mse_weight < 0.0 or mem.der_pp.label_ce_weight < 0.0:
+    if (
+        _require_finite(mem.der_pp.logit_mse_weight, "memory.der_pp.logit_mse_weight") < 0.0
+        or _require_finite(mem.der_pp.label_ce_weight, "memory.der_pp.label_ce_weight") < 0.0
+    ):
         raise ValueError("memory.der_pp weights must be non-negative")
 
     mix = mem.replay_mix
-    mix_vals = (mix.new_and_corrections, mix.mini_world_current, mix.older_levels_review)
+    mix_vals = (
+        _require_finite(mix.new_and_corrections, "memory.replay_mix.new_and_corrections"),
+        _require_finite(mix.mini_world_current, "memory.replay_mix.mini_world_current"),
+        _require_finite(mix.older_levels_review, "memory.replay_mix.older_levels_review"),
+    )
     if any(v < 0 for v in mix_vals) or not math.isclose(sum(mix_vals), 1.0, rel_tol=1e-6):
         raise ValueError(f"memory.replay_mix must be non-negative and sum to 1.0, got {mix_vals}")
 
     if cfg.positional.surface_encoder not in VALID_POSITIONAL_MODES:
         raise ValueError(f"Invalid positional.surface_encoder: {cfg.positional.surface_encoder!r}")
+    if _require_finite(cfg.positional.surface_rope_base, "positional.surface_rope_base") <= 0.0:
+        raise ValueError("positional.surface_rope_base must be > 0")
     if cfg.positional.reasoning_core not in VALID_POSITIONAL_MODES:
         raise ValueError(f"Invalid positional.reasoning_core: {cfg.positional.reasoning_core!r}")
 
-    if cfg.reasoning.slot_attention_iters < 1 or cfg.reasoning.tbptt_steps < 1:
-        raise ValueError("reasoning.slot_attention_iters and tbptt_steps must be >= 1")
-    if cfg.reasoning.depth_sampling.sigma <= 0.0:
+    reas = cfg.reasoning
+    for bname in ("dual_state_zy", "input_injection", "use_step_embeddings", "qk_norm"):
+        _require_bool(getattr(reas, bname), f"reasoning.{bname}")
+    _require_int_ge(reas.slot_attention_iters, 1, "reasoning.slot_attention_iters")
+    _require_int_ge(reas.tbptt_steps, 1, "reasoning.tbptt_steps")
+    _require_bool(reas.depth_sampling.enabled, "reasoning.depth_sampling.enabled")
+    if _require_finite(reas.depth_sampling.sigma, "reasoning.depth_sampling.sigma") <= 0.0:
         raise ValueError("reasoning.depth_sampling.sigma must be > 0")
-    if cfg.reasoning.halting.mode not in VALID_HALTING_MODES:
-        raise ValueError(f"Invalid reasoning.halting.mode: {cfg.reasoning.halting.mode!r}")
+    if reas.norm_type not in VALID_NORM_TYPES:
+        raise ValueError(f"Invalid reasoning.norm_type: {reas.norm_type!r}")
+    if _require_finite(reas.norm_eps, "reasoning.norm_eps") <= 0.0:
+        raise ValueError("reasoning.norm_eps must be > 0")
+
+    halt = reas.halting
+    if halt.mode not in VALID_HALTING_MODES:
+        raise ValueError(f"Invalid reasoning.halting.mode: {halt.mode!r}")
+    if _require_finite(halt.state_delta_tol, "reasoning.halting.state_delta_tol") <= 0.0:
+        raise ValueError("reasoning.halting.state_delta_tol must be > 0")
+    _require_int_ge(halt.stability_steps, 1, "reasoning.halting.stability_steps")
+    _require_int_ge(halt.warmup_fixed_steps, 0, "reasoning.halting.warmup_fixed_steps")
+    if not (
+        0.0
+        < _require_finite(halt.ponder_lambda_prior, "reasoning.halting.ponder_lambda_prior")
+        < 1.0
+    ):
+        raise ValueError("reasoning.halting.ponder_lambda_prior must be in (0.0, 1.0)")
+    if not (
+        0.0
+        < _require_finite(halt.ponder_halt_threshold, "reasoning.halting.ponder_halt_threshold")
+        <= 1.0
+    ):
+        raise ValueError("reasoning.halting.ponder_halt_threshold must be in (0.0, 1.0]")
+
+    vt = reas.verifier_thresholds
+    for tname in ("p_known_min", "p_consistent_min", "p_grounded_min"):
+        tval = _require_finite(getattr(vt, tname), f"reasoning.verifier_thresholds.{tname}")
+        if not (0.0 <= tval <= 1.0):
+            raise ValueError(f"reasoning.verifier_thresholds.{tname} must be in [0.0, 1.0]")
 
     tr = cfg.training
+    if tr.optimizer not in VALID_OPTIMIZERS:
+        raise ValueError(f"Invalid training.optimizer: {tr.optimizer!r}")
+    for bname in ("fused_optimizer", "grad_set_to_none", "exclude_norm_and_bias_wd"):
+        _require_bool(getattr(tr, bname), f"training.{bname}")
     if tr.lr_schedule not in VALID_LR_SCHEDULES:
         raise ValueError(f"Invalid training.lr_schedule: {tr.lr_schedule!r}")
-    if len(tr.betas) != 2 or not all(0.0 < b < 1.0 for b in tr.betas):
+    if len(tr.betas) != 2 or not all(
+        0.0 < _require_finite(b, f"training.betas[{i}]") < 1.0 for i, b in enumerate(tr.betas)
+    ):
         raise ValueError(f"training.betas must be a pair in (0, 1), got {tr.betas}")
-    if tr.lr <= 0 or tr.min_lr < 0 or tr.min_lr > tr.lr:
+    lr_val = _require_finite(tr.lr, "training.lr")
+    min_lr_val = _require_finite(tr.min_lr, "training.min_lr")
+    if lr_val <= 0 or min_lr_val < 0 or min_lr_val > lr_val:
         raise ValueError("Require 0 <= training.min_lr <= training.lr and lr > 0")
-    if not (0.0 <= tr.decay_ratio < 1.0):
+    for mname in ("surface_and_embed", "recurrent_core", "halting_and_verifier"):
+        if _require_finite(getattr(tr.lr_multipliers, mname), f"training.lr_multipliers.{mname}") <= 0.0:
+            raise ValueError(f"training.lr_multipliers.{mname} must be > 0")
+    if _require_finite(tr.weight_decay, "training.weight_decay") < 0.0:
+        raise ValueError("training.weight_decay must be >= 0")
+    if _require_finite(tr.eps, "training.eps") <= 0.0:
+        raise ValueError("training.eps must be > 0")
+    if _require_finite(tr.grad_clip_norm, "training.grad_clip_norm") < 0.0:
+        raise ValueError("training.grad_clip_norm must be >= 0")
+    _require_int_ge(tr.warmup_steps, 0, "training.warmup_steps")
+    if not (0.0 <= _require_finite(tr.decay_ratio, "training.decay_ratio") < 1.0):
         raise ValueError("training.decay_ratio must be in [0.0, 1.0)")
-    if not (0.0 < tr.ema.decay < 1.0):
+    if not (0.0 <= _require_finite(tr.label_smoothing, "training.label_smoothing") < 1.0):
+        raise ValueError("training.label_smoothing must be in [0.0, 1.0)")
+    _require_int_ge(tr.eval_every_steps, 1, "training.eval_every_steps")
+    for bname in ("enabled", "warmup", "eval_use_ema"):
+        _require_bool(getattr(tr.ema, bname), f"training.ema.{bname}")
+    if not (0.0 < _require_finite(tr.ema.decay, "training.ema.decay") < 1.0):
         raise ValueError("training.ema.decay must be in (0.0, 1.0)")
     pl = tr.plasticity
-    if not (0.0 <= pl.continual_backprop_rate < 0.1) or pl.maturity_steps < 1:
-        raise ValueError("training.plasticity: require 0 <= continual_backprop_rate < 0.1 and maturity_steps >= 1")
-    if not (0.0 < pl.shrink_perturb_lambda <= 1.0) or pl.shrink_perturb_noise < 0.0:
+    if not (
+        0.0
+        <= _require_finite(pl.continual_backprop_rate, "training.plasticity.continual_backprop_rate")
+        < 0.1
+    ):
+        raise ValueError("training.plasticity: continual_backprop_rate must be in [0.0, 0.1)")
+    _require_int_ge(pl.maturity_steps, 1, "training.plasticity.maturity_steps")
+    if not (
+        0.0
+        < _require_finite(pl.shrink_perturb_lambda, "training.plasticity.shrink_perturb_lambda")
+        <= 1.0
+    ) or _require_finite(pl.shrink_perturb_noise, "training.plasticity.shrink_perturb_noise") < 0.0:
         raise ValueError("training.plasticity: invalid shrink_perturb parameters")
     if tr.rlvr_algorithm not in VALID_RLVR_ALGORITHMS:
         raise ValueError(f"Invalid training.rlvr_algorithm: {tr.rlvr_algorithm!r}")
-    if tr.rlvr_group_size < 2:
-        raise ValueError("training.rlvr_group_size must be >= 2")
+    _require_int_ge(tr.rlvr_group_size, 2, "training.rlvr_group_size")
     if tr.preference_algorithm not in VALID_PREFERENCE_ALGORITHMS:
         raise ValueError(f"Invalid training.preference_algorithm: {tr.preference_algorithm!r}")
-    if tr.simpo_beta <= 0.0 or tr.simpo_margin < 0.0:
+    if (
+        _require_finite(tr.simpo_beta, "training.simpo_beta") <= 0.0
+        or _require_finite(tr.simpo_margin, "training.simpo_margin") < 0.0
+    ):
         raise ValueError("training: require simpo_beta > 0 and simpo_margin >= 0")
-    if not (0.0 < tr.conformal_alpha < 0.5):
+    if not (0.0 < _require_finite(tr.conformal_alpha, "training.conformal_alpha") < 0.5):
         raise ValueError("training.conformal_alpha must be in (0.0, 0.5)")
 
     for sname, sched in cfg.sleep_schedules.items():
-        if sched.steps < 1 or sched.lr_scale <= 0:
-            raise ValueError(f"sleep_schedules.{sname}: steps >= 1 and lr_scale > 0 required")
+        _require_int_ge(sched.steps, 1, f"sleep_schedules.{sname}.steps")
+        if _require_finite(sched.lr_scale, f"sleep_schedules.{sname}.lr_scale") <= 0.0:
+            raise ValueError(f"sleep_schedules.{sname}.lr_scale must be > 0")
         if sched.lr_schedule not in VALID_LR_SCHEDULES:
             raise ValueError(f"sleep_schedules.{sname}: invalid lr_schedule {sched.lr_schedule!r}")
+        for bname in ("apply_shrink_perturb", "run_formula_induction", "run_regression_gate"):
+            _require_bool(getattr(sched, bname), f"sleep_schedules.{sname}.{bname}")
+
+    for stage_name, weights in cfg.loss_stages.items():
+        for wfield in dataclasses.fields(LossWeights):
+            wval = _require_finite(
+                getattr(weights, wfield.name), f"loss_stages.{stage_name}.{wfield.name}"
+            )
+            if wval < 0.0:
+                raise ValueError(
+                    f"loss_stages.{stage_name}.{wfield.name} must be >= 0.0, got {wval!r}"
+                )
+
+    rew = cfg.rewards
+    if _require_finite(rew.correct_answer, "rewards.correct_answer") < 0.0:
+        raise ValueError("rewards.correct_answer must be >= 0.0")
+    if _require_finite(rew.wrong_or_contradiction, "rewards.wrong_or_contradiction") > 0.0:
+        raise ValueError("rewards.wrong_or_contradiction must be <= 0.0")
+    _require_finite(rew.calibrated_abstain_unknown, "rewards.calibrated_abstain_unknown")
+    _require_finite(rew.unnecessary_abstain_known, "rewards.unnecessary_abstain_known")
+    if _require_finite(rew.extra_step_penalty, "rewards.extra_step_penalty") > 0.0:
+        raise ValueError("rewards.extra_step_penalty must be <= 0.0")
+
+    for gfield in dataclasses.fields(CurriculumGates):
+        gval = _require_finite(getattr(cfg.curriculum_gates, gfield.name), f"curriculum_gates.{gfield.name}")
+        if not (0.0 <= gval <= 1.0):
+            raise ValueError(
+                f"curriculum_gates.{gfield.name} must be in [0.0, 1.0], got {gval!r}"
+            )
+
+    diag = cfg.diagnostics
+    _require_int_ge(diag.log_every_steps, 1, "diagnostics.log_every_steps")
+    _require_int_ge(diag.profile_vram_every_steps, 1, "diagnostics.profile_vram_every_steps")
+    for bname in (
+        "log_grad_norm",
+        "log_update_ratio",
+        "log_delta_state_norm",
+        "log_step_histogram",
+        "abort_on_non_finite",
+    ):
+        _require_bool(getattr(diag, bname), f"diagnostics.{bname}")
+
+    ckpt = cfg.checkpoint
+    _require_int_ge(ckpt.save_every_steps, 1, "checkpoint.save_every_steps")
+    _require_int_ge(ckpt.keep_last, 1, "checkpoint.keep_last")
+    for bname in (
+        "save_optimizer",
+        "save_rng_state",
+        "save_resolved_config",
+        "save_git_rev",
+        "atomic_write",
+    ):
+        _require_bool(getattr(ckpt, bname), f"checkpoint.{bname}")
 
 
 def load_model_config(
@@ -762,11 +1036,20 @@ def load_model_config(
     betas_raw = tr_raw.get("betas")
     if not isinstance(betas_raw, (list, tuple)):
         raise ValueError("'training.betas' must be a 2-element sequence")
+    if not all(is_strict_number(x) and math.isfinite(float(x)) for x in betas_raw):
+        raise ValueError(f"'training.betas' elements must be finite numbers, got {betas_raw!r}")
     tr_raw["betas"] = tuple(float(x) for x in betas_raw)
 
+    if not isinstance(raw["model_name"], str):
+        raise ValueError(f"'model_name' must be str, got {type(raw['model_name']).__name__}")
+    if not is_strict_int(raw["config_version"]):
+        raise ValueError(
+            f"'config_version' must be int, got {type(raw['config_version']).__name__}"
+        )
+
     cfg = ModelConfig(
-        model_name=str(raw["model_name"]),
-        config_version=int(raw["config_version"]),
+        model_name=raw["model_name"],
+        config_version=raw["config_version"],
         active=_build_dataclass(ActiveSelection, raw["active"], "active"),
         runtime=_build_dataclass(RuntimeConfig, raw["runtime"], "runtime"),
         hardware_profiles={
@@ -796,6 +1079,17 @@ def load_model_config(
     )
     validate_model_config(cfg)
     return cfg
+
+
+@functools.lru_cache(maxsize=1)
+def get_default_model_config() -> ModelConfig:
+    """Return the process-wide cached default :class:`ModelConfig` loaded from ``configs/``."""
+    return load_model_config()
+
+
+def clear_default_model_config_cache() -> None:
+    """Invalidate the cached default :class:`ModelConfig` (e.g. after config edits in tests)."""
+    get_default_model_config.cache_clear()
 
 
 def auto_select_hardware_profile(

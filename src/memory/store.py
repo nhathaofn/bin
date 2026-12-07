@@ -2,18 +2,16 @@
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
-import functools
-import json
 import math
 import os
 import pathlib
+import random
 import re
 import sqlite3
-import unicodedata
 import uuid
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import Any
 
 import numpy as np
@@ -26,9 +24,53 @@ from src.config import (
     ModelPreset,
     PathsConfig,
     RetrievalConfig,
-    load_model_config,
+    get_default_model_config,
     load_paths_config,
 )
+from src.memory.facts import (
+    ACTIVE_FACT_STATUSES,
+    MULTI_VALUED_REL_TYPES,
+    VALID_FACT_KINDS,
+    FactWriteResult,
+    add_semantic_fact_impl,
+    fact_dedup_key,
+    get_active_facts_impl,
+    get_conflicting_facts_impl,
+    get_fact_impl,
+    row_to_fact,
+)
+from src.memory.packing import (
+    _as_finite_float32_array,
+    _default_embed_spec,
+    _dtype_itemsize,
+    pack_embed,
+    pack_logits,
+    unpack_embed,
+    unpack_logits,
+)
+from src.memory.retrieval import (
+    VALID_DIRECTIONS,
+    RetrievedFact,
+    _GraphCache,
+    cache_stamp_impl,
+    get_graph_cache_impl,
+    hybrid_retrieve_impl,
+    query_hop_impl,
+    should_use_ann_impl,
+)
+from src.memory.seed_loader import (
+    UPSERT_COLLOCATION_SQL,
+    UPSERT_CONCEPT_REL_SQL,
+    UPSERT_CONCEPT_SQL,
+    UPSERT_CONSTRUCTION_SQL,
+    UPSERT_LEXICON_EN_SQL,
+    UPSERT_LEXICON_VI_SQL,
+    UPSERT_MORPHOLOGY_SQL,
+    UPSERT_WRAPPER_SQL,
+    load_seed_dir_impl,
+    nfc_recursive,
+)
+from src.utils import is_strict_int, json_dumps, json_loads, normalize_nfc, strip_vi_accents
 
 SCHEMA_VERSION = 1
 BASE_SCHEMA_MARKER = "-- === BASE_KNOWLEDGE_SCHEMA ==="
@@ -36,89 +78,52 @@ USER_SCHEMA_MARKER = "-- === USER_MEMORY_SCHEMA ==="
 SCHEMA_SQL_PATH = pathlib.Path(__file__).resolve().with_name("schema.sql")
 
 VALID_STATUSES = frozenset({"SEED", "CANDIDATE", "VERIFIED", "REJECTED"})
-ACTIVE_FACT_STATUSES = frozenset({"SEED", "VERIFIED"})
-MULTI_VALUED_REL_TYPES = frozenset({"HAS_PROP", "PART_OF", "CAN_PROP", "AND", "OR", "COMPARE"})
-VALID_FACT_KINDS = frozenset({"TRANSIENT", "DEFINITIONAL"})
 VALID_LANGS = frozenset({"EN", "VI"})
 VALID_WRAPPER_POSITIONS = frozenset({"PREFIX", "SUFFIX", "CIRCUMFIX"})
 VALID_ROLES = frozenset({"user", "assistant", "system"})
 VALID_REPLAY_BUCKETS = frozenset({"new", "correction", "mini_world", "review"})
-VALID_DIRECTIONS = frozenset({"out", "in", "both"})
 
 _ALIAS_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _RESERVED_ALIASES = frozenset({"main", "temp", "user_mem"})
 
+# Backward-compatible alias for the shared NFC helper in `src.utils`.
+normalize_vi_nfc = normalize_nfc
+_nfc_recursive = nfc_recursive
+_fact_dedup_key = fact_dedup_key
+_row_to_fact = row_to_fact
 
-# ---------------------------------------------------------------------------
-# Public result dataclasses
-# ---------------------------------------------------------------------------
+__all__ = [
+    "ACTIVE_FACT_STATUSES",
+    "BASE_SCHEMA_MARKER",
+    "MULTI_VALUED_REL_TYPES",
+    "SCHEMA_SQL_PATH",
+    "SCHEMA_VERSION",
+    "USER_SCHEMA_MARKER",
+    "VALID_DIRECTIONS",
+    "VALID_FACT_KINDS",
+    "VALID_LANGS",
+    "VALID_REPLAY_BUCKETS",
+    "VALID_ROLES",
+    "VALID_STATUSES",
+    "VALID_WRAPPER_POSITIONS",
+    "FactWriteResult",
+    "MemoryStore",
+    "RetrievedFact",
+    "load_schema_parts",
+    "normalize_vi_nfc",
+    "pack_embed",
+    "pack_logits",
+    "strip_vi_accents",
+    "unpack_embed",
+    "unpack_logits",
+]
 
-
-@dataclass(frozen=True)
-class FactWriteResult:
-    """Outcome of inserting/updating a semantic fact under conflict rules."""
-
-    fact_id: int
-    action: str  # 'inserted' | 'unchanged' | 'updated' | 'promoted' | 'superseded' | 'inserted_historical' | 'conflict'
-    superseded_ids: tuple[int, ...] = ()
-    conflict_ids: tuple[int, ...] = ()
-    conflict_group: str | None = None
-
-
-@dataclass(frozen=True)
-class RetrievedFact:
-    """Single fact scored by hybrid dense cosine + sparse Personalized PageRank."""
-
-    fact_id: int
-    src_id: str
-    rel_type: str
-    dst_id: str
-    fact_kind: str
-    polarity: int
-    confidence: float
-    score: float
-    vector_score: float
-    ppr_score: float
-    source_db: str
-    valid_from_tick: int
-    valid_to_tick: int | None
-    conflict_flag: int
-
-
-@dataclass(slots=True)
-class _GraphCache:
-    """Vectorized graph + normalized embedding cache for fast hybrid retrieval."""
-
-    n_facts: int
-    n_nodes: int
-    node_to_idx: dict[str, int]
-    fact_ids: tuple[int, ...]
-    fact_ids_arr: np.ndarray
-    src_ids: tuple[str, ...]
-    rel_types: tuple[str, ...]
-    dst_ids: tuple[str, ...]
-    fact_kinds: tuple[str, ...]
-    polarities: tuple[int, ...]
-    confidences: tuple[float, ...]
-    conf_weight_arr: np.ndarray
-    db_order_arr: np.ndarray
-    source_dbs: tuple[str, ...]
-    valid_from_ticks: tuple[int, ...]
-    valid_to_ticks: tuple[int | None, ...]
-    conflict_flags: tuple[int, ...]
-    src_idx: np.ndarray
-    dst_idx: np.ndarray
-    edge_src: np.ndarray
-    edge_dst: np.ndarray
-    trans_w: np.ndarray
-    dangling_idx: np.ndarray
-    has_embed_idx: np.ndarray
-    embed_normed: np.ndarray
-    stamp: tuple[int, ...]
+# Re-export silence for internal compatibility helper `_default_embed_spec`.
+_ = _default_embed_spec
 
 
 # ---------------------------------------------------------------------------
-# Schema, URI, text & serialization helpers
+# Schema, URI, validation & row decoding helpers
 # ---------------------------------------------------------------------------
 
 
@@ -141,46 +146,11 @@ def load_schema_parts(schema_path: str | pathlib.Path | None = None) -> tuple[st
 
 def _path_to_sqlite_uri(path: pathlib.Path, *, mode: str | None = None) -> str:
     uri = path.resolve().as_uri()
-    if mode is not None:
-        return f"{uri}?mode={mode}"
-    return uri
+    return f"{uri}?mode={mode}" if mode is not None else uri
 
 
 def _utc_now_iso() -> str:
     return dt.datetime.now(dt.UTC).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
-
-
-def normalize_vi_nfc(text: str) -> str:
-    """Normalize a string to Unicode NFC."""
-    return unicodedata.normalize("NFC", text)
-
-
-def strip_vi_accents(text: str) -> str:
-    """Remove Vietnamese diacritics while mapping đ->d and Đ->D."""
-    nfc = unicodedata.normalize("NFC", text).replace("đ", "d").replace("Đ", "D")
-    decomposed = unicodedata.normalize("NFD", nfc)
-    stripped = "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn")
-    return unicodedata.normalize("NFC", stripped)
-
-
-def _nfc_recursive(obj: Any) -> Any:
-    if isinstance(obj, str):
-        return unicodedata.normalize("NFC", obj)
-    if isinstance(obj, list):
-        return [_nfc_recursive(x) for x in obj]
-    if isinstance(obj, tuple):
-        return [_nfc_recursive(x) for x in obj]
-    if isinstance(obj, Mapping):
-        return {unicodedata.normalize("NFC", str(k)): _nfc_recursive(v) for k, v in obj.items()}
-    return obj
-
-
-def _json_dumps(obj: Any) -> str:
-    return json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
-
-
-def _json_loads(raw: str) -> Any:
-    return json.loads(raw)
 
 
 def _validate_alias(alias: str) -> str:
@@ -223,17 +193,36 @@ def _validate_existing_schema_meta(
     conn: sqlite3.Connection,
     schema: str,
     expected_role: str,
+    *,
+    expected_dim: int | None = None,
+    expected_dtype: str | None = None,
+    require_table: bool = False,
+    require_embed_spec: bool = False,
 ) -> None:
-    """Validate `db_role` and `MAX(version)` on an existing DB before running DDL or attaching."""
+    """Validate `db_role`, `MAX(version)`, and persisted embedding spec on an existing DB."""
     tbl = conn.execute(
         f'SELECT 1 FROM "{schema}".sqlite_master WHERE type = ? AND name = ?',
         ("table", "schema_meta"),
     ).fetchone()
     if tbl is None:
+        if require_table:
+            raise ValueError(f"Database {schema!r} is missing required schema_meta table")
         return
-    rows = conn.execute(
-        f'SELECT version, db_role FROM "{schema}".schema_meta ORDER BY version DESC'
-    ).fetchall()
+
+    col_rows = conn.execute(f'PRAGMA "{schema}".table_info(schema_meta)').fetchall()
+    cols = {str(r[1]) for r in col_rows}
+    has_embed_cols = "concept_vec_dim" in cols and "embed_storage_dtype" in cols
+
+    if has_embed_cols:
+        rows = conn.execute(
+            f'SELECT version, db_role, concept_vec_dim, embed_storage_dtype '
+            f'FROM "{schema}".schema_meta ORDER BY version DESC'
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            f'SELECT version, db_role FROM "{schema}".schema_meta ORDER BY version DESC'
+        ).fetchall()
+
     if not rows:
         raise ValueError(f"schema_meta table in database {schema!r} is empty")
     roles = {str(r[1]) for r in rows}
@@ -249,18 +238,157 @@ def _validate_existing_schema_meta(
             f"found {max_version}"
         )
 
+    if has_embed_cols:
+        latest = rows[0]
+        stored_dim = latest[2]
+        stored_dtype = latest[3]
+        if stored_dim is not None and expected_dim is not None and int(stored_dim) != int(expected_dim):
+            raise ValueError(
+                f"Embedding concept_vec_dim mismatch in {schema!r}: "
+                f"expected {expected_dim}, found {stored_dim}"
+            )
+        if (
+            stored_dtype is not None
+            and expected_dtype is not None
+            and str(stored_dtype) != str(expected_dtype)
+        ):
+            raise ValueError(
+                f"Embedding embed_storage_dtype mismatch in {schema!r}: "
+                f"expected {expected_dtype!r}, found {stored_dtype!r}"
+            )
+        if require_embed_spec and (stored_dim is None or stored_dtype is None):
+            raise ValueError(
+                f"schema_meta in {schema!r} is missing concept_vec_dim or embed_storage_dtype"
+            )
+    elif require_embed_spec:
+        raise ValueError(
+            f"schema_meta in {schema!r} is missing required concept_vec_dim/embed_storage_dtype columns"
+        )
 
-def _fact_dedup_key(row: Mapping[str, Any], *, active_only: bool) -> tuple[Any, ...]:
-    base = (
-        row["src_id"],
-        row["rel_type"],
-        row["dst_id"],
-        int(row["polarity"]),
-        row["fact_kind"],
+
+def _stamp_schema_meta(
+    conn: sqlite3.Connection,
+    schema: str,
+    role: str,
+    concept_vec_dim: int,
+    embed_storage_dtype: str,
+) -> None:
+    """Ensure `schema_meta` records `concept_vec_dim` and `embed_storage_dtype` safely."""
+    cols = {str(r[1]) for r in conn.execute(f'PRAGMA "{schema}".table_info(schema_meta)').fetchall()}
+    if "concept_vec_dim" not in cols:
+        conn.execute(f'ALTER TABLE "{schema}".schema_meta ADD COLUMN concept_vec_dim INTEGER')
+    if "embed_storage_dtype" not in cols:
+        conn.execute(f'ALTER TABLE "{schema}".schema_meta ADD COLUMN embed_storage_dtype TEXT')
+
+    row = conn.execute(
+        f'SELECT concept_vec_dim, embed_storage_dtype FROM "{schema}".schema_meta '
+        "WHERE version = ?",
+        (SCHEMA_VERSION,),
+    ).fetchone()
+    if row is None:
+        raise RuntimeError(f"schema_meta missing version {SCHEMA_VERSION} in {schema!r}")
+
+    stored_dim, stored_dtype = row[0], row[1]
+    if stored_dim is not None and int(stored_dim) != int(concept_vec_dim):
+        raise ValueError(
+            f"Embedding concept_vec_dim mismatch in {schema!r}: "
+            f"expected {concept_vec_dim}, found {stored_dim}"
+        )
+    if stored_dtype is not None and str(stored_dtype) != str(embed_storage_dtype):
+        raise ValueError(
+            f"Embedding embed_storage_dtype mismatch in {schema!r}: "
+            f"expected {embed_storage_dtype!r}, found {stored_dtype!r}"
+        )
+
+    if stored_dim is None or stored_dtype is None:
+        expected_nbytes = int(concept_vec_dim) * _dtype_itemsize(embed_storage_dtype)
+        embed_tables = ("concepts", "semantic_facts") if role == "base_knowledge" else ("episodes",)
+        for tbl in embed_tables:
+            bad = conn.execute(
+                f'SELECT LENGTH(embed) FROM "{schema}"."{tbl}" '
+                "WHERE embed IS NOT NULL AND LENGTH(embed) != ? LIMIT 1",
+                (expected_nbytes,),
+            ).fetchone()
+            if bad is not None:
+                raise ValueError(
+                    f"Existing embed BLOB in {schema!r}.{tbl} has {bad[0]} bytes; "
+                    f"expected {expected_nbytes} bytes for dim={concept_vec_dim}, "
+                    f"dtype={embed_storage_dtype!r}"
+                )
+        conn.execute(
+            f'UPDATE "{schema}".schema_meta '
+            "SET concept_vec_dim = COALESCE(concept_vec_dim, ?), "
+            "    embed_storage_dtype = COALESCE(embed_storage_dtype, ?) "
+            "WHERE version = ?",
+            (int(concept_vec_dim), str(embed_storage_dtype), SCHEMA_VERSION),
+        )
+
+
+def _install_epoch_triggers(conn: sqlite3.Connection) -> None:
+    """Install in-memory TEMP table + triggers for exact per-domain mutation epochs.
+
+    - `graph_epoch`: bumped strictly on `main.semantic_facts` and `main.concept_relations`.
+    - `knowledge_epoch`: bumped strictly on Semantic/Procedural lookup tables (excluding
+      `constructions.usage_count` increments so usage telemetry never evicts pattern caches).
+    - Writes to `user_mem` never bump either epoch; TEMP triggers never touch `base_knowledge.db`.
+    """
+    stmts = [
+        """
+        CREATE TEMP TABLE IF NOT EXISTS _bin_epoch_state (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            graph_epoch INTEGER NOT NULL DEFAULT 0,
+            knowledge_epoch INTEGER NOT NULL DEFAULT 0
+        )
+        """,
+        "INSERT OR IGNORE INTO temp._bin_epoch_state (id, graph_epoch, knowledge_epoch) VALUES (1, 0, 0)",
+    ]
+
+    for tbl in ("semantic_facts", "concept_relations"):
+        for ev in ("INSERT", "UPDATE", "DELETE"):
+            stmts.append(
+                f"CREATE TEMP TRIGGER IF NOT EXISTS _bin_trg_g_{tbl}_{ev.lower()} "
+                f"AFTER {ev} ON main.{tbl} BEGIN "
+                "UPDATE _bin_epoch_state SET graph_epoch = graph_epoch + 1 WHERE id = 1; "
+                "END"
+            )
+
+    knowledge_tables = (
+        "concepts",
+        "concept_relations",
+        "lexicon_en",
+        "lexicon_vi",
+        "morphology_irregular",
+        "pragmatic_wrappers",
+        "collocations",
     )
-    if active_only:
-        return base
-    return (*base, int(row["valid_from_tick"]), row["valid_to_tick"])
+    for tbl in knowledge_tables:
+        for ev in ("INSERT", "UPDATE", "DELETE"):
+            stmts.append(
+                f"CREATE TEMP TRIGGER IF NOT EXISTS _bin_trg_k_{tbl}_{ev.lower()} "
+                f"AFTER {ev} ON main.{tbl} BEGIN "
+                "UPDATE _bin_epoch_state SET knowledge_epoch = knowledge_epoch + 1 WHERE id = 1; "
+                "END"
+            )
+
+    # For constructions, ignore pure `usage_count` updates so telemetry keeps caches hot.
+    for ev in ("INSERT", "DELETE"):
+        stmts.append(
+            f"CREATE TEMP TRIGGER IF NOT EXISTS _bin_trg_k_constructions_{ev.lower()} "
+            f"AFTER {ev} ON main.constructions BEGIN "
+            "UPDATE _bin_epoch_state SET knowledge_epoch = knowledge_epoch + 1 WHERE id = 1; "
+            "END"
+        )
+    stmts.append(
+        "CREATE TEMP TRIGGER IF NOT EXISTS _bin_trg_k_constructions_update "
+        "AFTER UPDATE OF lang, intent, name, pattern_json, frame_template_json, "
+        "priority, status, mdl_gain ON main.constructions BEGIN "
+        "UPDATE _bin_epoch_state SET knowledge_epoch = knowledge_epoch + 1 WHERE id = 1; "
+        "END"
+    )
+
+    for sql in stmts:
+        conn.execute(sql)
+    conn.commit()
 
 
 def _validate_status(status: str) -> str:
@@ -280,271 +408,86 @@ def _status_filter_clause(
     status: str | Sequence[str] | set[str] | frozenset[str] | None,
 ) -> tuple[str, list[str]]:
     if status is None:
-        return "", []
+        return "status != 'REJECTED'", []
     if isinstance(status, str):
-        _validate_status(status)
-        return "status = ?", [status]
-    vals = [_validate_status(s) for s in status]
+        return "status = ?", [_validate_status(status)]
+    vals = [_validate_status(str(s)) for s in status]
     if not vals:
         return "1 = 0", []
     placeholders = ", ".join("?" for _ in vals)
     return f"status IN ({placeholders})", vals
 
 
-# ---------------------------------------------------------------------------
-# Compact embedding & teacher_logits BLOB packing
-# ---------------------------------------------------------------------------
-
-
-@functools.lru_cache(maxsize=1)
-def _default_embed_spec() -> tuple[int, str]:
-    cfg = load_model_config()
-    preset = cfg.presets[cfg.active.preset]
-    return int(preset.concept_vec_dim), str(cfg.memory.retrieval.embed_storage_dtype)
-
-
-def _dtype_itemsize(dtype: str) -> int:
-    if dtype not in VALID_CONCRETE_DTYPES:
-        raise ValueError(
-            f"Unsupported storage dtype {dtype!r}; expected one of {sorted(VALID_CONCRETE_DTYPES)}"
-        )
-    return 4 if dtype == "float32" else 2
-
-
-def _as_finite_float32_array(values: npt.ArrayLike, *, label: str) -> np.ndarray:
-    raw = np.asarray(values)
-    if raw.dtype == np.bool_ or not np.issubdtype(raw.dtype, np.number):
-        raise ValueError(f"{label} must contain real numeric values, got dtype={raw.dtype}")
-    if np.issubdtype(raw.dtype, np.complexfloating):
-        raise ValueError(f"{label} must be real-valued, got complex dtype={raw.dtype}")
-    arr = np.ascontiguousarray(raw, dtype="<f4")
-    if not np.all(np.isfinite(arr)):
-        raise ValueError(f"{label} contains NaN or Inf values")
-    return arr
-
-
-def _encode_float32_to_bytes(arr: np.ndarray, dtype: str, *, label: str) -> bytes:
-    _dtype_itemsize(dtype)
-    if dtype == "float32":
-        return arr.astype("<f4", copy=False).tobytes()
-    if dtype == "float16":
-        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
-            casted = arr.astype("<f2")
-        if not np.all(np.isfinite(casted)):
-            raise ValueError(f"{label} overflows float16 range to non-finite value")
-        return casted.tobytes()
-    # IEEE 754 bfloat16 with round-to-nearest-even in pure NumPy.
-    u32 = np.ascontiguousarray(arr, dtype="<f4").view("<u4")
-    rounding_bias = np.uint32(0x7FFF) + ((u32 >> np.uint32(16)) & np.uint32(1))
-    bf16 = ((u32 + rounding_bias) >> np.uint32(16)).astype("<u2")
-    if np.any((bf16 & np.uint16(0x7F80)) == np.uint16(0x7F80)):
-        raise ValueError(f"{label} overflows bfloat16 range to non-finite value")
-    return bf16.tobytes()
-
-
-def _decode_bytes_to_float32(
-    blob: bytes | bytearray | memoryview,
-    count: int,
-    dtype: str,
+def _decode_row(
+    row: sqlite3.Row,
+    json_cols: tuple[tuple[str, str], ...],
     *,
-    label: str,
-) -> np.ndarray:
-    if not isinstance(blob, (bytes, bytearray, memoryview)):
-        raise TypeError(f"{label} must be bytes-like, got {type(blob).__name__}")
-    itemsize = _dtype_itemsize(dtype)
-    view = memoryview(blob)
-    expected = count * itemsize
-    if view.nbytes != expected:
-        raise ValueError(
-            f"{label} byte length mismatch for dtype={dtype!r} count={count}: "
-            f"expected {expected} bytes, got {view.nbytes}"
-        )
-    if count == 0:
-        return np.empty((0,), dtype=np.float32)
-    if dtype == "float32":
-        arr = np.frombuffer(view, dtype="<f4").astype(np.float32, copy=True)
-    elif dtype == "float16":
-        arr = np.frombuffer(view, dtype="<f2").astype(np.float32, copy=True)
-    else:
-        u32 = np.frombuffer(view, dtype="<u2").astype("<u4") << np.uint32(16)
-        arr = u32.view("<f4").astype(np.float32, copy=True)
-    if not np.all(np.isfinite(arr)):
-        raise ValueError(f"{label} decoded bytes contain NaN or Inf values")
-    return arr
-
-
-def pack_embed(
-    vec: npt.ArrayLike,
-    *,
-    dim: int | None = None,
-    dtype: str | None = None,
-) -> bytes:
-    """Pack a 1D concept/fact/episode embedding into a compact little-endian BLOB.
-
-    Defaults for `dim` and `dtype` are loaded from `configs/model.yaml` when omitted.
-    """
-    default_dim, default_dtype = _default_embed_spec() if (dim is None or dtype is None) else (0, "")
-    target_dim = default_dim if dim is None else int(dim)
-    target_dtype = default_dtype if dtype is None else str(dtype)
-    if target_dim <= 0:
-        raise ValueError(f"Embedding dim must be > 0, got {target_dim}")
-    arr = _as_finite_float32_array(vec, label="embed")
-    if arr.ndim != 1 or arr.shape[0] != target_dim:
-        raise ValueError(f"embed must have shape ({target_dim},), got {arr.shape}")
-    return _encode_float32_to_bytes(arr, target_dtype, label="embed")
-
-
-def unpack_embed(
-    blob: bytes | bytearray | memoryview,
-    *,
-    dim: int | None = None,
-    dtype: str | None = None,
-    out_dtype: npt.DTypeLike = np.float32,
-) -> np.ndarray:
-    """Unpack a compact embedding BLOB into a finite contiguous 1D NumPy vector."""
-    default_dim, default_dtype = _default_embed_spec() if (dim is None or dtype is None) else (0, "")
-    target_dim = default_dim if dim is None else int(dim)
-    target_dtype = default_dtype if dtype is None else str(dtype)
-    if target_dim <= 0:
-        raise ValueError(f"Embedding dim must be > 0, got {target_dim}")
-    arr = _decode_bytes_to_float32(blob, target_dim, target_dtype, label="embed")
-    return arr.astype(out_dtype, copy=False)
-
-
-def _parse_shape_str(shape_str: str) -> tuple[int, ...]:
-    cleaned = shape_str.strip()
-    if not cleaned:
-        raise ValueError("teacher_logits shape_str must be non-empty")
-    if cleaned.startswith("[") and cleaned.endswith("]"):
-        parsed = json.loads(cleaned)
-        if not isinstance(parsed, list) or not all(isinstance(x, int) and x >= 0 for x in parsed):
-            raise ValueError(f"Invalid JSON shape_str: {shape_str!r}")
-        return tuple(parsed)
-    parts = [p.strip() for p in cleaned.split(",") if p.strip() != ""]
-    dims: list[int] = []
-    for part in parts:
-        val = int(part)
-        if val < 0:
-            raise ValueError(f"Negative dimension in shape_str: {shape_str!r}")
-        dims.append(val)
-    if not dims:
-        raise ValueError(f"Invalid shape_str: {shape_str!r}")
-    return tuple(dims)
-
-
-def pack_logits(arr: npt.ArrayLike, *, dtype: str = "float16") -> tuple[bytes, str, str]:
-    """Pack teacher logits array into `(blob, shape_str, dtype)` for `replay_buffer`."""
-    f32 = _as_finite_float32_array(arr, label="teacher_logits")
-    if f32.ndim < 1:
-        raise ValueError(f"teacher_logits must have ndim >= 1, got shape {f32.shape}")
-    blob = _encode_float32_to_bytes(f32.ravel(), dtype, label="teacher_logits")
-    shape_str = ",".join(str(d) for d in f32.shape)
-    return blob, shape_str, dtype
-
-
-def unpack_logits(
-    blob: bytes | bytearray | memoryview,
-    shape_str: str,
-    dtype: str = "float16",
-    *,
-    out_dtype: npt.DTypeLike = np.float32,
-) -> np.ndarray:
-    """Unpack `replay_buffer.teacher_logits` BLOB back into a NumPy array."""
-    shape = _parse_shape_str(shape_str)
-    count = math.prod(shape)
-    flat = _decode_bytes_to_float32(blob, count, dtype, label="teacher_logits")
-    return flat.reshape(shape).astype(out_dtype, copy=False)
-
-
-# ---------------------------------------------------------------------------
-# Row conversion helpers (include both raw *_json columns and parsed objects)
-# ---------------------------------------------------------------------------
-
-
-def _row_to_concept(row: sqlite3.Row, source_db: str) -> dict[str, Any]:
-    d = dict(row)
-    d["default_props"] = _json_loads(d["default_props_json"])
-    d["source_db"] = source_db
-    return d
-
-
-def _row_to_lexicon_en(row: sqlite3.Row, source_db: str) -> dict[str, Any]:
-    d = dict(row)
-    d["morph_features"] = _json_loads(d["morph_features_json"])
-    d["source_db"] = source_db
-    return d
-
-
-def _row_to_lexicon_vi(
-    row: sqlite3.Row, source_db: str, *, match_kind: str | None = None
+    source_db: str | None = None,
+    match_kind: str | None = None,
 ) -> dict[str, Any]:
     d = dict(row)
-    d["features"] = _json_loads(d["features_json"])
-    d["source_db"] = source_db
+    for raw_col, out_key in json_cols:
+        d[out_key] = json_loads(d[raw_col])
+    if source_db is not None:
+        d["source_db"] = source_db
     if match_kind is not None:
         d["match_kind"] = match_kind
     return d
 
 
-def _row_to_fact(row: sqlite3.Row, source_db: str) -> dict[str, Any]:
-    d = dict(row)
-    d["metadata"] = _json_loads(d["metadata_json"])
-    d["source_db"] = source_db
-    return d
+def _row_to_concept(row: sqlite3.Row, source_db: str) -> dict[str, Any]:
+    return _decode_row(row, (("default_props_json", "default_props"),), source_db=source_db)
+
+
+def _row_to_lexicon_en(row: sqlite3.Row, source_db: str) -> dict[str, Any]:
+    return _decode_row(row, (("morph_features_json", "morph_features"),), source_db=source_db)
+
+
+def _row_to_lexicon_vi(
+    row: sqlite3.Row, source_db: str, *, match_kind: str | None = None
+) -> dict[str, Any]:
+    return _decode_row(
+        row, (("features_json", "features"),), source_db=source_db, match_kind=match_kind
+    )
 
 
 def _row_to_construction(row: sqlite3.Row, source_db: str) -> dict[str, Any]:
-    d = dict(row)
-    d["pattern"] = _json_loads(d["pattern_json"])
-    d["frame_template"] = _json_loads(d["frame_template_json"])
-    d["source_db"] = source_db
-    return d
+    return _decode_row(
+        row,
+        (("pattern_json", "pattern"), ("frame_template_json", "frame_template")),
+        source_db=source_db,
+    )
 
 
 def _row_to_wrapper(row: sqlite3.Row, source_db: str) -> dict[str, Any]:
-    d = dict(row)
-    d["allowed_intents"] = _json_loads(d["allowed_intents_json"])
-    d["source_db"] = source_db
-    return d
+    return _decode_row(row, (("allowed_intents_json", "allowed_intents"),), source_db=source_db)
 
 
 def _row_to_candidate(row: sqlite3.Row) -> dict[str, Any]:
-    d = dict(row)
-    d["pattern"] = _json_loads(d["pattern_json"])
-    d["frame_template"] = _json_loads(d["frame_template_json"])
-    d["sample_sentences"] = _json_loads(d["sample_sentences_json"])
-    return d
+    return _decode_row(
+        row,
+        (
+            ("pattern_json", "pattern"),
+            ("frame_template_json", "frame_template"),
+            ("sample_sentences_json", "sample_sentences"),
+        ),
+    )
 
 
 def _row_to_session(row: sqlite3.Row) -> dict[str, Any]:
-    d = dict(row)
-    d["coref_table"] = _json_loads(d["coref_table_json"])
-    d["metadata"] = _json_loads(d["metadata_json"])
-    return d
+    return _decode_row(row, (("coref_table_json", "coref_table"), ("metadata_json", "metadata")))
 
 
 def _row_to_turn(row: sqlite3.Row) -> dict[str, Any]:
-    d = dict(row)
-    d["turn_graph"] = _json_loads(d["turn_graph_json"])
-    d["coref_map"] = _json_loads(d["coref_map_json"])
-    return d
+    return _decode_row(row, (("turn_graph_json", "turn_graph"), ("coref_map_json", "coref_map")))
 
 
 def _row_to_episode(row: sqlite3.Row) -> dict[str, Any]:
-    d = dict(row)
-    d["trace"] = _json_loads(d["trace_json"])
-    return d
+    return _decode_row(row, (("trace_json", "trace"),))
 
 
 def _row_to_replay(row: sqlite3.Row) -> dict[str, Any]:
-    d = dict(row)
-    d["payload"] = _json_loads(d["payload_json"])
-    return d
-
-
-# ---------------------------------------------------------------------------
-# MemoryStore
-# ---------------------------------------------------------------------------
+    return _decode_row(row, (("payload_json", "payload"),))
 
 
 def _apply_wal_pragmas(conn: sqlite3.Connection) -> None:
@@ -553,6 +496,55 @@ def _apply_wal_pragmas(conn: sqlite3.Connection) -> None:
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA temp_store = MEMORY")
     conn.execute("PRAGMA busy_timeout = 5000")
+
+
+def _allocate_quotas(total: int, weights: tuple[float, float, float]) -> tuple[int, int, int]:
+    """Largest-remainder integer allocation summing exactly to `total`."""
+    if total <= 0:
+        return (0, 0, 0)
+    w_sum = sum(max(0.0, float(w)) for w in weights)
+    if w_sum <= 0.0:
+        base, rem = divmod(total, 3)
+        return (base + (1 if rem > 0 else 0), base + (1 if rem > 1 else 0), base)
+    exact = [total * max(0.0, float(w)) / w_sum for w in weights]
+    floors = [int(math.floor(x)) for x in exact]
+    remainder = total - sum(floors)
+    order = sorted(range(3), key=lambda i: (-(exact[i] - floors[i]), i))
+    for i in order[:remainder]:
+        floors[i] += 1
+    return (floors[0], floors[1], floors[2])
+
+
+def _sample_without_replacement(
+    pool: list[dict[str, Any]],
+    k: int,
+    *,
+    rng: random.Random | None,
+    prioritized: bool,
+) -> list[dict[str, Any]]:
+    """Deterministic top-k (when `rng is None`) or weighted sampling without replacement."""
+    if k <= 0 or not pool:
+        return []
+    if len(pool) <= k:
+        return list(pool)
+    if rng is None:
+        return pool[:k]
+    if not prioritized:
+        return rng.sample(pool, k)
+    # Efraimidis-Spirakis weighted reservoir key: u ** (1 / w), sorted descending.
+    scored: list[tuple[float, int, dict[str, Any]]] = []
+    for item in pool:
+        w = max(float(item["priority"]), 1e-12)
+        u = max(rng.random(), 1e-15)
+        key = math.log(u) / w
+        scored.append((key, -int(item["item_id"]), item))
+    scored.sort(key=lambda t: (t[0], t[1]), reverse=True)
+    return [item for _, _, item in scored[:k]]
+
+
+# ---------------------------------------------------------------------------
+# MemoryStore
+# ---------------------------------------------------------------------------
 
 
 class MemoryStore:
@@ -582,7 +574,7 @@ class MemoryStore:
             paths_config if paths_config is not None else load_paths_config()
         )
         self.model_config: ModelConfig = (
-            model_config if model_config is not None else load_model_config()
+            model_config if model_config is not None else get_default_model_config()
         )
         resolved_preset = preset_name if preset_name is not None else self.model_config.active.preset
         if resolved_preset not in self.model_config.presets:
@@ -596,6 +588,7 @@ class MemoryStore:
         self.retrieval_config: RetrievalConfig = self.model_config.memory.retrieval
         self.concept_vec_dim: int = int(self.preset.concept_vec_dim)
         self.embed_storage_dtype: str = str(self.retrieval_config.embed_storage_dtype)
+        _dtype_itemsize(self.embed_storage_dtype)
 
         raw_base = (
             base_db_path
@@ -617,12 +610,27 @@ class MemoryStore:
 
         base_sql, user_sql = load_schema_parts()
 
-        # Initialize user_memory.db standalone first; validate schema_meta before any DDL/PRAGMA mutation.
-        user_init_conn = sqlite3.connect(_path_to_sqlite_uri(self.user_db_path, mode="rwc"), uri=True)
+        # Initialize user_memory.db standalone first; validate schema_meta before any DDL mutation.
+        user_init_conn = sqlite3.connect(
+            _path_to_sqlite_uri(self.user_db_path, mode="rwc"), uri=True
+        )
         try:
-            _validate_existing_schema_meta(user_init_conn, "main", "user_memory")
+            _validate_existing_schema_meta(
+                user_init_conn,
+                "main",
+                "user_memory",
+                expected_dim=self.concept_vec_dim,
+                expected_dtype=self.embed_storage_dtype,
+            )
             _apply_wal_pragmas(user_init_conn)
             user_init_conn.executescript(user_sql)
+            _stamp_schema_meta(
+                user_init_conn,
+                "main",
+                "user_memory",
+                self.concept_vec_dim,
+                self.embed_storage_dtype,
+            )
             user_init_conn.commit()
         finally:
             user_init_conn.close()
@@ -636,13 +644,28 @@ class MemoryStore:
         self._attached_packs: dict[str, pathlib.Path] = {}
         self._pack_tables: dict[str, frozenset[str]] = {}
         self._graph_version: int = 0
+        self._knowledge_version: int = 0
+        self._savepoint_seq: int = 0
         self._graph_cache: dict[tuple[bool, bool, bool], _GraphCache] = {}
 
         try:
             self.conn.row_factory = sqlite3.Row
-            _validate_existing_schema_meta(self.conn, "main", "base_knowledge")
+            _validate_existing_schema_meta(
+                self.conn,
+                "main",
+                "base_knowledge",
+                expected_dim=self.concept_vec_dim,
+                expected_dtype=self.embed_storage_dtype,
+            )
             _apply_wal_pragmas(self.conn)
             self.conn.executescript(base_sql)
+            _stamp_schema_meta(
+                self.conn,
+                "main",
+                "base_knowledge",
+                self.concept_vec_dim,
+                self.embed_storage_dtype,
+            )
             self.conn.commit()
 
             self.conn.execute(
@@ -652,6 +675,8 @@ class MemoryStore:
             self.conn.execute("PRAGMA user_mem.journal_mode = WAL")
             self.conn.execute("PRAGMA user_mem.synchronous = NORMAL")
             self.conn.execute("PRAGMA foreign_keys = ON")
+
+            _install_epoch_triggers(self.conn)
 
             if isinstance(read_only_packs, Mapping):
                 for alias, pack_path in read_only_packs.items():
@@ -667,7 +692,7 @@ class MemoryStore:
             self.close()
             raise
 
-    # -- Lifecycle & introspection ------------------------------------------
+    # -- Lifecycle, transactions & epoch introspection ----------------------
 
     def __enter__(self) -> MemoryStore:
         self._ensure_open()
@@ -692,13 +717,71 @@ class MemoryStore:
         if self._closed:
             raise RuntimeError("MemoryStore connection is closed")
 
+    @contextlib.contextmanager
+    def transaction(self) -> Iterator[None]:
+        """Reentrant transaction context manager using `SAVEPOINT` when nested.
+
+        - Outer call: starts a SQLite transaction (`BEGIN`), commits on clean exit,
+          or rolls back on exception.
+        - Nested call (when `self.conn.in_transaction` is already `True`): uses a
+          named `SAVEPOINT` so inner writes NEVER prematurely commit an outer
+          transaction, and inner exceptions roll back only to the savepoint.
+        """
+        self._ensure_open()
+        if self.conn.in_transaction:
+            self._savepoint_seq += 1
+            sp = f"_bin_sp_{self._savepoint_seq}"
+            self.conn.execute(f'SAVEPOINT "{sp}"')
+            try:
+                yield
+            except BaseException:
+                if not self._closed and self.conn.in_transaction:
+                    self.conn.execute(f'ROLLBACK TO SAVEPOINT "{sp}"')
+                    self.conn.execute(f'RELEASE SAVEPOINT "{sp}"')
+                raise
+            if not self._closed and self.conn.in_transaction:
+                self.conn.execute(f'RELEASE SAVEPOINT "{sp}"')
+        else:
+            self.conn.execute("BEGIN")
+            try:
+                yield
+            except BaseException:
+                if not self._closed and self.conn.in_transaction:
+                    self.conn.rollback()
+                raise
+            if not self._closed and self.conn.in_transaction:
+                self.conn.commit()
+
     def _bump_graph_version(self) -> None:
         self._graph_version += 1
         self._graph_cache.clear()
 
+    def _bump_knowledge_version(self) -> None:
+        self._knowledge_version += 1
+
     def invalidate_graph_cache(self) -> None:
         """Evict cached graph/embedding matrices used by `hybrid_retrieve()`."""
         self._bump_graph_version()
+
+    @property
+    def knowledge_epoch(self) -> tuple[Any, ...]:
+        """Hashable epoch stamp for Semantic & Procedural lookup tables + attached packs.
+
+        Changes on mutations to `concepts`, `concept_relations`, `lexicon_en`,
+        `lexicon_vi`, `morphology_irregular`, `constructions` (excluding pure
+        `usage_count` increments), `pragmatic_wrappers`, `collocations`, external
+        WAL commits, or pack attach/detach. Never bumped by `user_mem` writes.
+        """
+        self._ensure_open()
+        ep_row = self.conn.execute(
+            "SELECT knowledge_epoch FROM temp._bin_epoch_state WHERE id = 1"
+        ).fetchone()
+        trig_epoch = int(ep_row[0]) if ep_row is not None else 0
+        parts: list[Any] = [self._knowledge_version, trig_epoch]
+        for db in ("main", *self._attached_packs.keys()):
+            row = self.conn.execute(f'PRAGMA "{db}".data_version').fetchone()
+            parts.append((db, int(row[0]) if row is not None else 0))
+        return tuple(parts)
 
     @property
     def attached_packs(self) -> dict[str, pathlib.Path]:
@@ -712,7 +795,9 @@ class MemoryStore:
             return "user_mem"
         if which in self._attached_packs:
             return which
-        raise ValueError(f"Unknown database selector {which!r}; expected 'base', 'user', or pack alias")
+        raise ValueError(
+            f"Unknown database selector {which!r}; expected 'base', 'user', or pack alias"
+        )
 
     def get_schema_version(self, which: str = "base") -> int:
         """Return the highest applied schema version for `'base'`, `'user'`, or a pack alias."""
@@ -722,6 +807,18 @@ class MemoryStore:
         if row is None or row["v"] is None:
             raise RuntimeError(f"schema_meta is empty in database {schema!r}")
         return int(row["v"])
+
+    def get_embed_spec(self, which: str = "base") -> tuple[int, str]:
+        """Return persisted `(concept_vec_dim, embed_storage_dtype)` from `schema_meta`."""
+        self._ensure_open()
+        schema = self._resolve_db_schema(which)
+        row = self.conn.execute(
+            f'SELECT concept_vec_dim, embed_storage_dtype FROM "{schema}".schema_meta '
+            "ORDER BY version DESC LIMIT 1"
+        ).fetchone()
+        if row is None or row["concept_vec_dim"] is None or row["embed_storage_dtype"] is None:
+            raise RuntimeError(f"schema_meta embed spec missing in database {schema!r}")
+        return int(row["concept_vec_dim"]), str(row["embed_storage_dtype"])
 
     def get_journal_mode(self, which: str = "base") -> str:
         """Return the active SQLite journal_mode (lowercased) for `'base'` or `'user'`."""
@@ -745,13 +842,7 @@ class MemoryStore:
             "collocations",
             "induction_candidates",
         )
-        user_tables = (
-            "sessions",
-            "working_turns",
-            "episodes",
-            "corrections",
-            "replay_buffer",
-        )
+        user_tables = ("sessions", "working_turns", "episodes", "corrections", "replay_buffer")
         counts: dict[str, int] = {}
         for table in base_tables:
             total = 0
@@ -767,7 +858,11 @@ class MemoryStore:
     # -- Read-only Knowledge Packs ------------------------------------------
 
     def attach_pack(self, pack_path: str | pathlib.Path, alias: str | None = None) -> str:
-        """Attach an external SQLite Knowledge Pack strictly read-only (`?mode=ro`)."""
+        """Attach an external SQLite Knowledge Pack strictly read-only (`?mode=ro`).
+
+        Requires a valid `schema_meta` table with `db_role='base_knowledge'`, matching
+        `SCHEMA_VERSION`, and matching `(concept_vec_dim, embed_storage_dtype)`.
+        """
         self._ensure_open()
         resolved = pathlib.Path(pack_path).expanduser().resolve()
         if not resolved.is_file():
@@ -802,14 +897,22 @@ class MemoryStore:
                 ("table",),
             ).fetchall()
             tables = frozenset(str(r[0]) for r in rows)
-            if "schema_meta" in tables:
-                _validate_existing_schema_meta(self.conn, chosen, "base_knowledge")
+            _validate_existing_schema_meta(
+                self.conn,
+                chosen,
+                "base_knowledge",
+                expected_dim=self.concept_vec_dim,
+                expected_dtype=self.embed_storage_dtype,
+                require_table=True,
+                require_embed_spec=True,
+            )
         except Exception:
             self.conn.execute(f'DETACH DATABASE "{chosen}"')
             raise
         self._attached_packs[chosen] = resolved
         self._pack_tables[chosen] = tables
         self._bump_graph_version()
+        self._bump_knowledge_version()
         return chosen
 
     def detach_pack(self, alias: str) -> None:
@@ -824,6 +927,7 @@ class MemoryStore:
         del self._attached_packs[alias]
         del self._pack_tables[alias]
         self._bump_graph_version()
+        self._bump_knowledge_version()
 
     def _iter_knowledge_dbs(self, table: str, include_packs: bool) -> list[str]:
         dbs = ["main"]
@@ -907,11 +1011,12 @@ class MemoryStore:
             out_dtype=out_dtype,
         )
 
-    def _coerce_embed(self, embed: npt.ArrayLike | bytes | bytearray | memoryview | None) -> bytes | None:
+    def _coerce_embed(
+        self, embed: npt.ArrayLike | bytes | bytearray | memoryview | None
+    ) -> bytes | None:
         if embed is None:
             return None
         if isinstance(embed, (bytes, bytearray, memoryview)):
-            # Validate byte length, dtype & finiteness before writing to SQLite.
             self.unpack_embed(embed)
             return bytes(embed)
         return self.pack_embed(embed)
@@ -941,11 +1046,7 @@ class MemoryStore:
         coref_table: Mapping[str, Any] | None = None,
         metadata: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Create or partially update a working-memory session in `user_memory.db`.
-
-        Omitted (`None`) optional fields preserve their existing values on conflict.
-        `state_dtype` is updated only when `state_dtype` or `state_blob` is provided.
-        """
+        """Create or partially update a working-memory session in `user_memory.db`."""
         self._ensure_open()
         if not session_id:
             raise ValueError("session_id must be non-empty")
@@ -958,8 +1059,8 @@ class MemoryStore:
 
         ins_tick = 0 if current_tick is None else int(current_tick)
         upd_tick = None if current_tick is None else int(current_tick)
-        ins_lang = "EN" if active_lang is None else str(active_lang).upper()
-        upd_lang = None if active_lang is None else str(active_lang).upper()
+        ins_lang = "EN" if active_lang is None else _validate_lang(active_lang)
+        upd_lang = None if active_lang is None else ins_lang
         blob_bytes = bytes(state_blob) if state_blob is not None else None
         ins_dtype = default_state_dtype if state_dtype is None else str(state_dtype)
         upd_dtype = (
@@ -967,12 +1068,12 @@ class MemoryStore:
             if state_dtype is not None
             else (default_state_dtype if state_blob is not None else None)
         )
-        ins_coref = "{}" if coref_table is None else _json_dumps(dict(coref_table))
-        upd_coref = None if coref_table is None else _json_dumps(dict(coref_table))
-        ins_meta = "{}" if metadata is None else _json_dumps(dict(metadata))
-        upd_meta = None if metadata is None else _json_dumps(dict(metadata))
+        ins_coref = "{}" if coref_table is None else json_dumps(dict(coref_table))
+        upd_coref = None if coref_table is None else ins_coref
+        ins_meta = "{}" if metadata is None else json_dumps(dict(metadata))
+        upd_meta = None if metadata is None else ins_meta
 
-        with self.conn:
+        with self.transaction():
             self.conn.execute(
                 """
                 INSERT INTO user_mem.sessions (
@@ -1008,7 +1109,8 @@ class MemoryStore:
                 ),
             )
         session = self.get_session(session_id)
-        assert session is not None
+        if session is None:
+            raise RuntimeError(f"Failed to read back session {session_id!r} after upsert")
         return session
 
     def get_session(self, session_id: str) -> dict[str, Any] | None:
@@ -1036,14 +1138,14 @@ class MemoryStore:
         self._ensure_open()
         if role not in VALID_ROLES:
             raise ValueError(f"Invalid role {role!r}; expected one of {sorted(VALID_ROLES)}")
+        lang_up = _validate_lang(lang)
         now = _utc_now_iso()
-        norm_text = normalize_vi_nfc(raw_text)
-        lang_up = str(lang).upper()
-        tg_json = _json_dumps(dict(turn_graph)) if turn_graph is not None else "{}"
-        cm_json = _json_dumps(dict(coref_map)) if coref_map is not None else "{}"
+        norm_text = normalize_nfc(raw_text)
+        tg_json = json_dumps(dict(turn_graph)) if turn_graph is not None else "{}"
+        cm_json = json_dumps(dict(coref_map)) if coref_map is not None else "{}"
         default_state_dtype = self.model_config.runtime.state_snapshot_dtype
 
-        with self.conn:
+        with self.transaction():
             self.conn.execute(
                 """
                 INSERT OR IGNORE INTO user_mem.sessions (
@@ -1129,33 +1231,17 @@ class MemoryStore:
         self._ensure_open()
         _validate_status(status)
         embed_blob = self._coerce_embed(embed)
-        props_json = _json_dumps([str(p) for p in default_props])
-        norm_gloss_vi = normalize_vi_nfc(gloss_vi)
-        norm_cls = normalize_vi_nfc(vi_classifier) if vi_classifier is not None else None
-        with self.conn:
+        props_json = json_dumps([str(p) for p in default_props])
+        norm_cls = normalize_nfc(vi_classifier) if vi_classifier is not None else None
+        with self.transaction():
             self.conn.execute(
-                """
-                INSERT INTO main.concepts (
-                    concept_id, onto_type, parent_id, gloss_en, gloss_vi,
-                    vi_classifier, default_props_json, embed, status, created_tick
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(concept_id) DO UPDATE SET
-                    onto_type = excluded.onto_type,
-                    parent_id = excluded.parent_id,
-                    gloss_en = excluded.gloss_en,
-                    gloss_vi = excluded.gloss_vi,
-                    vi_classifier = excluded.vi_classifier,
-                    default_props_json = excluded.default_props_json,
-                    embed = COALESCE(excluded.embed, main.concepts.embed),
-                    status = excluded.status
-                """,
+                UPSERT_CONCEPT_SQL,
                 (
                     concept_id,
                     onto_type,
                     parent_id,
                     gloss_en,
-                    norm_gloss_vi,
+                    normalize_nfc(gloss_vi),
                     norm_cls,
                     props_json,
                     embed_blob,
@@ -1163,7 +1249,6 @@ class MemoryStore:
                     int(created_tick),
                 ),
             )
-        self._bump_graph_version()
 
     def get_concept(
         self,
@@ -1200,10 +1285,9 @@ class MemoryStore:
         if st_clause:
             clauses.append(st_clause)
             params.extend(st_params)
-        where = " AND ".join(clauses)
         return self._query_knowledge_dbs(
             "concepts",
-            where=where,
+            where=" AND ".join(clauses),
             params=params,
             row_fn=_row_to_concept,
             dedup_key=lambda d: d["concept_id"],
@@ -1227,16 +1311,9 @@ class MemoryStore:
         w = float(weight)
         if not math.isfinite(w):
             raise ValueError(f"weight must be finite, got {weight}")
-        with self.conn:
+        with self.transaction():
             cur = self.conn.execute(
-                """
-                INSERT INTO main.concept_relations (src_id, rel_type, dst_id, weight, status)
-                VALUES (?, ?, ?, ?, ?)
-                ON CONFLICT(src_id, rel_type, dst_id) DO UPDATE SET
-                    weight = excluded.weight,
-                    status = excluded.status
-                RETURNING id
-                """,
+                UPSERT_CONCEPT_REL_SQL + " RETURNING id",
                 (src_id, rel_type, dst_id, w, status),
             )
             rel_id = int(cur.fetchone()[0])
@@ -1269,10 +1346,9 @@ class MemoryStore:
         if st_clause:
             clauses.append(st_clause)
             params.extend(st_params)
-        where = " AND ".join(clauses)
         return self._query_knowledge_dbs(
             "concept_relations",
-            where=where,
+            where=" AND ".join(clauses),
             params=params,
             row_fn=lambda r, db: {**dict(r), "source_db": db},
             dedup_key=lambda d: (d["src_id"], d["rel_type"], d["dst_id"]),
@@ -1302,28 +1378,13 @@ class MemoryStore:
         """Idempotently upsert an English lexicon sense."""
         self._ensure_open()
         _validate_status(status)
-        norm_surf = normalize_vi_nfc(surface).strip().lower()
-        norm_lemma = normalize_vi_nfc(lemma).strip().lower()
-        mf_json = _json_dumps(dict(morph_features)) if morph_features is not None else "{}"
-        with self.conn:
+        mf_json = json_dumps(dict(morph_features)) if morph_features is not None else "{}"
+        with self.transaction():
             cur = self.conn.execute(
-                """
-                INSERT INTO main.lexicon_en (
-                    surface, lemma, pos, concept_id, sense_rank, prior_prob,
-                    morph_features_json, status
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(surface, pos, concept_id) DO UPDATE SET
-                    lemma = excluded.lemma,
-                    sense_rank = excluded.sense_rank,
-                    prior_prob = excluded.prior_prob,
-                    morph_features_json = excluded.morph_features_json,
-                    status = excluded.status
-                RETURNING id
-                """,
+                UPSERT_LEXICON_EN_SQL + " RETURNING id",
                 (
-                    norm_surf,
-                    norm_lemma,
+                    normalize_nfc(surface).strip().lower(),
+                    normalize_nfc(lemma).strip().lower(),
                     pos,
                     concept_id,
                     int(sense_rank),
@@ -1352,7 +1413,7 @@ class MemoryStore:
         """Idempotently upsert a Vietnamese lexicon sense (auto NFC + accent stripping)."""
         self._ensure_open()
         _validate_status(status)
-        norm_surf = normalize_vi_nfc(surface).strip().lower()
+        norm_surf = normalize_nfc(surface).strip().lower()
         no_acc = (
             strip_vi_accents(norm_surf).lower()
             if surface_no_accent is None
@@ -1361,28 +1422,11 @@ class MemoryStore:
         syllables = [tok for tok in norm_surf.split() if tok]
         syl_cnt = max(1, len(syllables)) if syllable_count is None else int(syllable_count)
         compound = (1 if syl_cnt > 1 else 0) if is_compound is None else int(bool(is_compound))
-        norm_cls = normalize_vi_nfc(classifier) if classifier is not None else None
-        feat_json = _json_dumps(_nfc_recursive(dict(features))) if features is not None else "{}"
-        with self.conn:
+        norm_cls = normalize_nfc(classifier) if classifier is not None else None
+        feat_json = json_dumps(nfc_recursive(dict(features))) if features is not None else "{}"
+        with self.transaction():
             cur = self.conn.execute(
-                """
-                INSERT INTO main.lexicon_vi (
-                    surface, surface_no_accent, pos, concept_id, classifier,
-                    sense_rank, prior_prob, is_compound, syllable_count,
-                    features_json, status
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(surface, pos, concept_id) DO UPDATE SET
-                    surface_no_accent = excluded.surface_no_accent,
-                    classifier = excluded.classifier,
-                    sense_rank = excluded.sense_rank,
-                    prior_prob = excluded.prior_prob,
-                    is_compound = excluded.is_compound,
-                    syllable_count = excluded.syllable_count,
-                    features_json = excluded.features_json,
-                    status = excluded.status
-                RETURNING id
-                """,
+                UPSERT_LEXICON_VI_SQL + " RETURNING id",
                 (
                     norm_surf,
                     no_acc,
@@ -1410,18 +1454,20 @@ class MemoryStore:
     ) -> list[dict[str, Any]]:
         """Look up English candidate senses across `main` and attached read-only packs."""
         self._ensure_open()
-        norm = normalize_vi_nfc(surface).strip().lower()
+        norm = normalize_nfc(surface).strip().lower()
         if not norm:
             return []
-        clauses = ["(surface = ? OR lemma = ?)" if by_lemma else "surface = ?", "status != 'REJECTED'"]
+        clauses = [
+            "(surface = ? OR lemma = ?)" if by_lemma else "surface = ?",
+            "status != 'REJECTED'",
+        ]
         params: list[Any] = [norm, norm] if by_lemma else [norm]
         if pos is not None:
             clauses.append("pos = ?")
             params.append(pos)
-        where = " AND ".join(clauses)
         return self._query_knowledge_dbs(
             "lexicon_en",
-            where=where,
+            where=" AND ".join(clauses),
             params=params,
             row_fn=_row_to_lexicon_en,
             dedup_key=lambda d: (d["surface"], d["pos"], d["concept_id"]),
@@ -1448,10 +1494,9 @@ class MemoryStore:
     ) -> list[dict[str, Any]]:
         """Look up Vietnamese candidate senses (NFC exact, optional unaccented fallback)."""
         self._ensure_open()
-        norm = normalize_vi_nfc(surface).strip().lower()
+        norm = normalize_nfc(surface).strip().lower()
         if not norm:
             return []
-
         lim = _normalize_limit(limit)
         if lim == 0:
             return []
@@ -1531,18 +1576,11 @@ class MemoryStore:
     ) -> int:
         """Idempotently upsert an irregular morphological form."""
         self._ensure_open()
-        lang_up = str(lang).upper()
-        with self.conn:
+        with self.transaction():
             cur = self.conn.execute(
-                """
-                INSERT INTO main.morphology_irregular (lang, lemma, pos, form_tag, inflected)
-                VALUES (?, ?, ?, ?, ?)
-                ON CONFLICT(lang, lemma, pos, form_tag) DO UPDATE SET
-                    inflected = excluded.inflected
-                RETURNING id
-                """,
+                UPSERT_MORPHOLOGY_SQL + " RETURNING id",
                 (
-                    lang_up,
+                    str(lang).upper(),
                     lemma.strip().lower(),
                     pos,
                     form_tag,
@@ -1608,11 +1646,7 @@ class MemoryStore:
     ) -> list[dict[str, Any]]:
         """Return irregular inflected forms for `lemma`."""
         return self.get_morphology_irregular(
-            lang=lang,
-            lemma=lemma,
-            pos=pos,
-            form_tag=form_tag,
-            include_packs=include_packs,
+            lang=lang, lemma=lemma, pos=pos, form_tag=form_tag, include_packs=include_packs
         )
 
     def lookup_irregular_lemma(
@@ -1625,11 +1659,10 @@ class MemoryStore:
     ) -> list[dict[str, Any]]:
         """Reverse lookup from irregular `inflected` surface form to lemma rows."""
         return self.get_morphology_irregular(
-            lang=lang,
-            inflected=inflected,
-            pos=pos,
-            include_packs=include_packs,
+            lang=lang, inflected=inflected, pos=pos, include_packs=include_packs
         )
+
+    # -- Semantic facts (delegated to `src.memory.facts`) -------------------
 
     def add_semantic_fact(
         self,
@@ -1647,366 +1680,27 @@ class MemoryStore:
         metadata: Mapping[str, Any] | None = None,
         exclusive: bool | None = None,
     ) -> FactWriteResult:
-        """Write a semantic fact with `TRANSIENT` superseding vs `DEFINITIONAL` conflict flagging.
-
-        - `TRANSIENT` and `DEFINITIONAL` are isolated (never supersede or flag cross-kind).
-        - Only `status IN ('SEED', 'VERIFIED')` participates in supersede/conflict logic;
-          `CANDIDATE` and `REJECTED` rows never mutate active verified facts.
-        - Re-inserting an identical active `CANDIDATE` as `SEED`/`VERIFIED` promotes it
-          (`action='promoted'`).
-        - Out-of-order `TRANSIENT` facts (`valid_from_tick < active.valid_from_tick`) are
-          inserted as already-expired (`action='inserted_historical'`).
-        - When `exclusive is None`, defaults to `False` for `MULTI_VALUED_REL_TYPES` and
-          `True` otherwise. Exclusivity (`dst_id != existing.dst_id`) applies only when
-          both rows have `polarity == 1`.
-        - For `DEFINITIONAL` facts, attached read-only packs are also checked for conflicts
-          (only writable `main` rows are flagged).
-        """
-        self._ensure_open()
-        if fact_kind not in VALID_FACT_KINDS:
-            raise ValueError(
-                f"Invalid fact_kind {fact_kind!r}; expected one of {sorted(VALID_FACT_KINDS)}"
-            )
-        pol = int(polarity)
-        if pol not in (-1, 1):
-            raise ValueError(f"polarity must be -1 or 1, got {polarity}")
-        conf = float(confidence)
-        if not math.isfinite(conf) or conf < 0.0:
-            raise ValueError(f"confidence must be finite and >= 0, got {confidence}")
-        _validate_status(status)
-        tick = int(valid_from_tick)
-        embed_blob = self._coerce_embed(embed)
-        meta_json = _json_dumps(dict(metadata)) if metadata is not None else "{}"
-        is_exclusive = (
-            (rel_type not in MULTI_VALUED_REL_TYPES) if exclusive is None else bool(exclusive)
+        """Write a semantic fact with `TRANSIENT` superseding vs `DEFINITIONAL` conflict flagging."""
+        return add_semantic_fact_impl(
+            self,
+            src_id,
+            rel_type,
+            dst_id,
+            fact_kind=fact_kind,
+            polarity=polarity,
+            confidence=confidence,
+            valid_from_tick=valid_from_tick,
+            source=source,
+            status=status,
+            embed=embed,
+            metadata=metadata,
+            exclusive=exclusive,
+            validate_status=_validate_status,
         )
-
-        def _is_competing(row_dst: str, row_pol: int) -> bool:
-            if row_dst == dst_id and row_pol != pol:
-                return True
-            return is_exclusive and pol == 1 and row_pol == 1 and row_dst != dst_id
-
-        def _insert_row(
-            *,
-            valid_to: int | None,
-            conflict_flag: int,
-            conflict_group: str | None,
-        ) -> int:
-            cur = self.conn.execute(
-                """
-                INSERT INTO main.semantic_facts (
-                    src_id, rel_type, dst_id, fact_kind, polarity, confidence,
-                    valid_from_tick, valid_to_tick, conflict_flag, conflict_group,
-                    source, status, embed, metadata_json
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                RETURNING fact_id
-                """,
-                (
-                    src_id,
-                    rel_type,
-                    dst_id,
-                    fact_kind,
-                    pol,
-                    conf,
-                    tick,
-                    valid_to,
-                    conflict_flag,
-                    conflict_group,
-                    source,
-                    status,
-                    embed_blob,
-                    meta_json,
-                ),
-            )
-            return int(cur.fetchone()[0])
-
-        def _field_updates(row: sqlite3.Row) -> tuple[list[str], list[Any]]:
-            updates: list[str] = []
-            upd_params: list[Any] = []
-            if embed_blob is not None and row["embed"] != embed_blob:
-                updates.append("embed = ?")
-                upd_params.append(embed_blob)
-            if not math.isclose(float(row["confidence"]), conf, rel_tol=0.0, abs_tol=1e-12):
-                updates.append("confidence = ?")
-                upd_params.append(conf)
-            if metadata is not None and row["metadata_json"] != meta_json:
-                updates.append("metadata_json = ?")
-                upd_params.append(meta_json)
-            return updates, upd_params
-
-        def _has_pack_definitional_conflict() -> bool:
-            for db in self._iter_knowledge_dbs("semantic_facts", include_packs=True):
-                if db == "main":
-                    continue
-                pack_rows = self.conn.execute(
-                    f'SELECT dst_id, polarity FROM "{db}".semantic_facts '
-                    "WHERE src_id = ? AND rel_type = ? AND fact_kind = 'DEFINITIONAL' "
-                    "AND valid_to_tick IS NULL AND status IN ('SEED', 'VERIFIED')",
-                    (src_id, rel_type),
-                ).fetchall()
-                for pr in pack_rows:
-                    if _is_competing(str(pr["dst_id"]), int(pr["polarity"])):
-                        return True
-            return False
-
-        mutated = False
-        with self.conn:
-            if status == "REJECTED":
-                new_id = _insert_row(valid_to=None, conflict_flag=0, conflict_group=None)
-                mutated = True
-                result = FactWriteResult(fact_id=new_id, action="inserted")
-            elif status == "CANDIDATE":
-                existing_verified = self.conn.execute(
-                    """
-                    SELECT fact_id, conflict_group
-                    FROM main.semantic_facts
-                    WHERE src_id = ? AND rel_type = ? AND dst_id = ? AND polarity = ?
-                      AND fact_kind = ? AND valid_to_tick IS NULL
-                      AND status IN ('SEED', 'VERIFIED')
-                    ORDER BY fact_id ASC LIMIT 1
-                    """,
-                    (src_id, rel_type, dst_id, pol, fact_kind),
-                ).fetchone()
-                if existing_verified is not None:
-                    result = FactWriteResult(
-                        fact_id=int(existing_verified["fact_id"]),
-                        action="unchanged",
-                        conflict_group=existing_verified["conflict_group"],
-                    )
-                else:
-                    existing_cand = self.conn.execute(
-                        """
-                        SELECT fact_id, confidence, conflict_group, embed, metadata_json
-                        FROM main.semantic_facts
-                        WHERE src_id = ? AND rel_type = ? AND dst_id = ? AND polarity = ?
-                          AND fact_kind = ? AND valid_to_tick IS NULL
-                          AND status = 'CANDIDATE'
-                        ORDER BY fact_id ASC LIMIT 1
-                        """,
-                        (src_id, rel_type, dst_id, pol, fact_kind),
-                    ).fetchone()
-                    if existing_cand is not None:
-                        cand_id = int(existing_cand["fact_id"])
-                        updates, upd_params = _field_updates(existing_cand)
-                        if updates:
-                            upd_params.append(cand_id)
-                            self.conn.execute(
-                                f"UPDATE main.semantic_facts SET {', '.join(updates)} "
-                                "WHERE fact_id = ?",
-                                upd_params,
-                            )
-                            mutated = True
-                        result = FactWriteResult(
-                            fact_id=cand_id,
-                            action="updated" if updates else "unchanged",
-                            conflict_group=existing_cand["conflict_group"],
-                        )
-                    else:
-                        new_id = _insert_row(valid_to=None, conflict_flag=0, conflict_group=None)
-                        mutated = True
-                        result = FactWriteResult(fact_id=new_id, action="inserted")
-            else:
-                # Incoming status is SEED or VERIFIED.
-                active_rows = self.conn.execute(
-                    """
-                    SELECT fact_id, dst_id, fact_kind, polarity, confidence,
-                           valid_from_tick, conflict_flag, conflict_group, embed, metadata_json
-                    FROM main.semantic_facts
-                    WHERE src_id = ? AND rel_type = ? AND fact_kind = ?
-                      AND valid_to_tick IS NULL
-                      AND status IN ('SEED', 'VERIFIED')
-                    ORDER BY fact_id ASC
-                    """,
-                    (src_id, rel_type, fact_kind),
-                ).fetchall()
-
-                identical = next(
-                    (r for r in active_rows if r["dst_id"] == dst_id and int(r["polarity"]) == pol),
-                    None,
-                )
-                if identical is not None:
-                    existing_id = int(identical["fact_id"])
-                    updates, upd_params = _field_updates(identical)
-                    if updates:
-                        upd_params.append(existing_id)
-                        self.conn.execute(
-                            f"UPDATE main.semantic_facts SET {', '.join(updates)} WHERE fact_id = ?",
-                            upd_params,
-                        )
-                        mutated = True
-                    result = FactWriteResult(
-                        fact_id=existing_id,
-                        action="updated" if updates else "unchanged",
-                        conflict_group=identical["conflict_group"],
-                    )
-                else:
-                    cand_row = self.conn.execute(
-                        """
-                        SELECT fact_id, confidence, embed, metadata_json
-                        FROM main.semantic_facts
-                        WHERE src_id = ? AND rel_type = ? AND dst_id = ? AND polarity = ?
-                          AND fact_kind = ? AND valid_to_tick IS NULL
-                          AND status = 'CANDIDATE'
-                        ORDER BY fact_id ASC LIMIT 1
-                        """,
-                        (src_id, rel_type, dst_id, pol, fact_kind),
-                    ).fetchone()
-                    competing = [
-                        r for r in active_rows if _is_competing(str(r["dst_id"]), int(r["polarity"]))
-                    ]
-
-                    if fact_kind == "TRANSIENT":
-                        newer = [r for r in competing if int(r["valid_from_tick"]) > tick]
-                        if newer:
-                            expire_tick = min(int(r["valid_from_tick"]) for r in newer)
-                            if cand_row is not None:
-                                cand_id = int(cand_row["fact_id"])
-                                updates, upd_params = _field_updates(cand_row)
-                                updates.extend(
-                                    [
-                                        "status = ?",
-                                        "valid_from_tick = ?",
-                                        "valid_to_tick = ?",
-                                        "source = ?",
-                                    ]
-                                )
-                                upd_params.extend([status, tick, expire_tick, source, cand_id])
-                                self.conn.execute(
-                                    f"UPDATE main.semantic_facts SET {', '.join(updates)} "
-                                    "WHERE fact_id = ?",
-                                    upd_params,
-                                )
-                                mutated = True
-                                result = FactWriteResult(fact_id=cand_id, action="promoted")
-                            else:
-                                new_id = _insert_row(
-                                    valid_to=expire_tick, conflict_flag=0, conflict_group=None
-                                )
-                                mutated = True
-                                result = FactWriteResult(
-                                    fact_id=new_id, action="inserted_historical"
-                                )
-                        else:
-                            superseded = [int(r["fact_id"]) for r in competing]
-                            if superseded:
-                                placeholders = ", ".join("?" for _ in superseded)
-                                self.conn.execute(
-                                    "UPDATE main.semantic_facts SET valid_to_tick = ? "
-                                    f"WHERE fact_id IN ({placeholders})",
-                                    [tick, *superseded],
-                                )
-                            if cand_row is not None:
-                                cand_id = int(cand_row["fact_id"])
-                                updates, upd_params = _field_updates(cand_row)
-                                updates.extend(
-                                    [
-                                        "status = ?",
-                                        "valid_from_tick = ?",
-                                        "valid_to_tick = NULL",
-                                        "conflict_flag = 0",
-                                        "conflict_group = NULL",
-                                        "source = ?",
-                                    ]
-                                )
-                                upd_params.extend([status, tick, source, cand_id])
-                                self.conn.execute(
-                                    f"UPDATE main.semantic_facts SET {', '.join(updates)} "
-                                    "WHERE fact_id = ?",
-                                    upd_params,
-                                )
-                                mutated = True
-                                result = FactWriteResult(
-                                    fact_id=cand_id,
-                                    action="promoted",
-                                    superseded_ids=tuple(superseded),
-                                )
-                            else:
-                                new_id = _insert_row(
-                                    valid_to=None, conflict_flag=0, conflict_group=None
-                                )
-                                mutated = True
-                                result = FactWriteResult(
-                                    fact_id=new_id,
-                                    action="superseded" if superseded else "inserted",
-                                    superseded_ids=tuple(superseded),
-                                )
-                    else:
-                        # DEFINITIONAL: check both main and attached RO packs; mutate main only.
-                        main_conflicts = [int(r["fact_id"]) for r in competing]
-                        has_pack_conflict = _has_pack_definitional_conflict()
-                        has_conflict = bool(main_conflicts) or has_pack_conflict
-                        group = (
-                            (f"{src_id}|{rel_type}" if is_exclusive else f"{src_id}|{rel_type}|{dst_id}")
-                            if has_conflict
-                            else None
-                        )
-                        if main_conflicts:
-                            placeholders = ", ".join("?" for _ in main_conflicts)
-                            self.conn.execute(
-                                "UPDATE main.semantic_facts "
-                                "SET conflict_flag = 1, conflict_group = ? "
-                                f"WHERE fact_id IN ({placeholders})",
-                                [group, *main_conflicts],
-                            )
-                        if cand_row is not None:
-                            cand_id = int(cand_row["fact_id"])
-                            updates, upd_params = _field_updates(cand_row)
-                            updates.extend(
-                                [
-                                    "status = ?",
-                                    "valid_from_tick = ?",
-                                    "conflict_flag = ?",
-                                    "conflict_group = ?",
-                                    "source = ?",
-                                ]
-                            )
-                            upd_params.extend(
-                                [status, tick, 1 if has_conflict else 0, group, source, cand_id]
-                            )
-                            self.conn.execute(
-                                f"UPDATE main.semantic_facts SET {', '.join(updates)} "
-                                "WHERE fact_id = ?",
-                                upd_params,
-                            )
-                            mutated = True
-                            result = FactWriteResult(
-                                fact_id=cand_id,
-                                action="promoted",
-                                conflict_ids=tuple(main_conflicts),
-                                conflict_group=group,
-                            )
-                        else:
-                            new_id = _insert_row(
-                                valid_to=None,
-                                conflict_flag=1 if has_conflict else 0,
-                                conflict_group=group,
-                            )
-                            mutated = True
-                            result = FactWriteResult(
-                                fact_id=new_id,
-                                action="conflict" if has_conflict else "inserted",
-                                conflict_ids=tuple(main_conflicts),
-                                conflict_group=group,
-                            )
-
-        if mutated:
-            self._bump_graph_version()
-        return result
 
     def get_fact(self, fact_id: int, *, source_db: str = "main") -> dict[str, Any] | None:
         """Fetch a single semantic fact by `fact_id` from `main` or an attached pack."""
-        self._ensure_open()
-        schema = "main" if source_db in {"main", "base"} else source_db
-        if schema != "main" and schema not in self._attached_packs:
-            raise ValueError(f"Unknown source_db {source_db!r}")
-        if schema != "main" and "semantic_facts" not in self._pack_tables[schema]:
-            return None
-        row = self.conn.execute(
-            f'SELECT * FROM "{schema}".semantic_facts WHERE fact_id = ?',
-            (int(fact_id),),
-        ).fetchone()
-        return _row_to_fact(row, schema) if row is not None else None
+        return get_fact_impl(self, fact_id, source_db=source_db)
 
     def get_active_facts(
         self,
@@ -2020,36 +1714,15 @@ class MemoryStore:
         limit: int | None = None,
     ) -> list[dict[str, Any]]:
         """Query semantic facts (by default active `valid_to_tick IS NULL` only)."""
-        self._ensure_open()
-        clauses = ["status != 'REJECTED'"]
-        params: list[Any] = []
-        if active_only:
-            clauses.append("valid_to_tick IS NULL")
-        if src_id is not None:
-            clauses.append("src_id = ?")
-            params.append(src_id)
-        if rel_type is not None:
-            clauses.append("rel_type = ?")
-            params.append(rel_type)
-        if dst_id is not None:
-            clauses.append("dst_id = ?")
-            params.append(dst_id)
-        if fact_kind is not None:
-            if fact_kind not in VALID_FACT_KINDS:
-                raise ValueError(f"Invalid fact_kind {fact_kind!r}")
-            clauses.append("fact_kind = ?")
-            params.append(fact_kind)
-        return self._query_knowledge_dbs(
-            "semantic_facts",
-            where=" AND ".join(clauses),
-            params=params,
-            row_fn=_row_to_fact,
-            dedup_key=lambda d: _fact_dedup_key(d, active_only=active_only),
-            sort_key=lambda d, db_order: (-int(d["valid_from_tick"]), db_order, int(d["fact_id"])),
+        return get_active_facts_impl(
+            self,
+            src_id=src_id,
+            rel_type=rel_type,
+            dst_id=dst_id,
+            fact_kind=fact_kind,
+            active_only=active_only,
             include_packs=include_packs,
             limit=limit,
-            order_sql="valid_from_tick DESC, fact_id ASC",
-            cross_db_only_dedup=True,
         )
 
     def get_conflicting_facts(
@@ -2060,31 +1733,44 @@ class MemoryStore:
         include_packs: bool = True,
     ) -> list[dict[str, Any]]:
         """Return semantic facts flagged with `conflict_flag = 1`."""
-        self._ensure_open()
-        clauses = ["conflict_flag = 1", "status != 'REJECTED'"]
-        params: list[Any] = []
-        if active_only:
-            clauses.append("valid_to_tick IS NULL")
-        if conflict_group is not None:
-            clauses.append("conflict_group = ?")
-            params.append(conflict_group)
-        return self._query_knowledge_dbs(
-            "semantic_facts",
-            where=" AND ".join(clauses),
-            params=params,
-            row_fn=_row_to_fact,
-            dedup_key=lambda d: _fact_dedup_key(d, active_only=active_only),
-            sort_key=lambda d, db_order: (
-                str(d["conflict_group"] or ""),
-                db_order,
-                int(d["fact_id"]),
-            ),
+        return get_conflicting_facts_impl(
+            self,
+            conflict_group=conflict_group,
+            active_only=active_only,
             include_packs=include_packs,
-            order_sql="conflict_group ASC, fact_id ASC",
-            cross_db_only_dedup=True,
         )
 
-    # -- Tier 3: Episodic Memory (user_mem) ---------------------------------
+    # -- Tier 3: Episodic Memory & M3 Sleep / DER++ APIs (user_mem) ---------
+
+    def smooth_surprise(
+        self,
+        raw_surprise: float,
+        prev_surprise: float | None = None,
+        *,
+        momentum: float | None = None,
+    ) -> float:
+        """Apply Titans momentum smoothing: `m * prev + (1 - m) * raw`."""
+        raw = float(raw_surprise)
+        if not math.isfinite(raw) or raw < 0.0:
+            raise ValueError(f"raw_surprise must be finite and >= 0, got {raw_surprise}")
+        if prev_surprise is None:
+            return raw
+        prev = float(prev_surprise)
+        if not math.isfinite(prev) or prev < 0.0:
+            raise ValueError(f"prev_surprise must be finite and >= 0, got {prev_surprise}")
+        m = float(self.memory_config.surprise_momentum if momentum is None else momentum)
+        if not math.isfinite(m) or not (0.0 <= m <= 1.0):
+            raise ValueError(f"surprise_momentum must be in [0.0, 1.0], got {m}")
+        return m * prev + (1.0 - m) * raw
+
+    def _compute_replay_priority(self, bucket: str, surprise_score: float | None) -> float:
+        if surprise_score is None:
+            base = 1.0
+        else:
+            base = (surprise_score + 1e-6) ** float(self.memory_config.replay_priority_alpha)
+        if bucket == "correction":
+            base *= float(self.memory_config.correction_priority_boost)
+        return base
 
     def add_episode(
         self,
@@ -2101,12 +1787,13 @@ class MemoryStore:
     ) -> int:
         """Record an interaction episode in `user_memory.db`."""
         self._ensure_open()
+        lang_up = _validate_lang(lang)
         embed_blob = self._coerce_embed(embed)
-        trace_json = _json_dumps(dict(trace)) if trace is not None else "{}"
+        trace_json = json_dumps(dict(trace)) if trace is not None else "{}"
         rew = float(reward) if reward is not None else None
         if rew is not None and not math.isfinite(rew):
             raise ValueError(f"reward must be finite, got {reward}")
-        with self.conn:
+        with self.transaction():
             cur = self.conn.execute(
                 """
                 INSERT INTO user_mem.episodes (
@@ -2119,9 +1806,9 @@ class MemoryStore:
                 (
                     session_id,
                     int(tick),
-                    str(lang).upper(),
-                    normalize_vi_nfc(input_text),
-                    normalize_vi_nfc(output_text),
+                    lang_up,
+                    normalize_nfc(input_text),
+                    normalize_nfc(output_text),
                     rew,
                     trace_json,
                     embed_blob,
@@ -2149,7 +1836,7 @@ class MemoryStore:
             params.append(session_id)
         if lang is not None:
             clauses.append("lang = ?")
-            params.append(str(lang).upper())
+            params.append(_validate_lang(lang))
         lim = _normalize_limit(limit)
         if lim == 0:
             return []
@@ -2163,6 +1850,40 @@ class MemoryStore:
             params,
         ).fetchall()
         return [_row_to_episode(r) for r in rows]
+
+    def archive_episodes(
+        self,
+        episode_ids: Sequence[int] | None = None,
+        *,
+        session_id: str | None = None,
+        max_tick: int | None = None,
+        archived: bool = True,
+    ) -> int:
+        """Mark matching `user_mem.episodes` rows as archived (or unarchived); returns count."""
+        self._ensure_open()
+        clauses: list[str] = []
+        params: list[Any] = [int(bool(archived))]
+        if episode_ids is not None:
+            ids = [int(x) for x in episode_ids]
+            if not ids:
+                return 0
+            ph = ", ".join("?" for _ in ids)
+            clauses.append(f"episode_id IN ({ph})")
+            params.extend(ids)
+        if session_id is not None:
+            clauses.append("session_id = ?")
+            params.append(session_id)
+        if max_tick is not None:
+            clauses.append("tick <= ?")
+            params.append(int(max_tick))
+        if not clauses:
+            raise ValueError("archive_episodes requires episode_ids, session_id, or max_tick")
+        with self.transaction():
+            cur = self.conn.execute(
+                f"UPDATE user_mem.episodes SET archived = ? WHERE {' AND '.join(clauses)}",
+                params,
+            )
+            return int(cur.rowcount)
 
     def add_correction(
         self,
@@ -2179,7 +1900,7 @@ class MemoryStore:
         """Record a `/fix` user correction in `user_memory.db`."""
         self._ensure_open()
         lang_up = _validate_lang(lang)
-        with self.conn:
+        with self.transaction():
             cur = self.conn.execute(
                 """
                 INSERT INTO user_mem.corrections (
@@ -2192,9 +1913,9 @@ class MemoryStore:
                     session_id,
                     episode_id,
                     lang_up,
-                    normalize_vi_nfc(bad_text),
-                    normalize_vi_nfc(fixed_text),
-                    normalize_vi_nfc(note),
+                    normalize_nfc(bad_text),
+                    normalize_nfc(fixed_text),
+                    normalize_nfc(note),
                     int(tick),
                     int(bool(applied)),
                 ),
@@ -2237,6 +1958,29 @@ class MemoryStore:
         ).fetchall()
         return [dict(r) for r in rows]
 
+    def mark_correction_applied(
+        self,
+        correction_ids: int | Sequence[int],
+        *,
+        applied: bool = True,
+    ) -> int:
+        """Mark one or more `/fix` corrections as applied (or pending); returns updated count."""
+        self._ensure_open()
+        ids = (
+            [int(correction_ids)]
+            if is_strict_int(correction_ids)
+            else [int(x) for x in correction_ids]
+        )
+        if not ids:
+            return 0
+        ph = ", ".join("?" for _ in ids)
+        with self.transaction():
+            cur = self.conn.execute(
+                f"UPDATE user_mem.corrections SET applied = ? WHERE correction_id IN ({ph})",
+                [int(bool(applied)), *ids],
+            )
+            return int(cur.rowcount)
+
     def add_replay_item(
         self,
         payload: Mapping[str, Any],
@@ -2245,19 +1989,22 @@ class MemoryStore:
         bucket: str = "new",
         level: int = 0,
         surprise_score: float | None = None,
+        prev_surprise: float | None = None,
         teacher_logits: (
             npt.ArrayLike | tuple[bytes | bytearray | memoryview, str, str] | None
         ) = None,
-        teacher_logits_dtype: str = "float16",
+        teacher_logits_dtype: str | None = None,
         priority: float | None = None,
         archived: bool | int = 0,
         created_tick: int = 0,
     ) -> int:
         """Insert a Wake/DER++ replay item into `user_mem.replay_buffer`.
 
+        When `prev_surprise` is provided alongside `surprise_score`, applies Titans
+        momentum smoothing via `self.memory_config.surprise_momentum`.
         When `priority is None`:
-        - If `surprise_score is None`: base priority defaults to `1.0` (stored `surprise_score=0.0`).
-        - Otherwise: monotonic `(surprise_score + 1e-6) ** replay_priority_alpha`.
+        - If `surprise_score is None`: base priority defaults to `1.0` (`surprise_score=0.0`).
+        - Otherwise: monotonic `(smoothed_surprise + 1e-6) ** replay_priority_alpha`.
         In both cases `bucket == 'correction'` multiplies by `correction_priority_boost`.
         """
         self._ensure_open()
@@ -2265,21 +2012,20 @@ class MemoryStore:
             raise ValueError(
                 f"Invalid bucket {bucket!r}; expected one of {sorted(VALID_REPLAY_BUCKETS)}"
             )
+        resolved_dtype = (
+            self.embed_storage_dtype
+            if teacher_logits_dtype is None
+            else str(teacher_logits_dtype)
+        )
         if surprise_score is None:
             surp = 0.0
+            surp_for_prio: float | None = None
         else:
-            surp = float(surprise_score)
-            if not math.isfinite(surp) or surp < 0.0:
-                raise ValueError(f"surprise_score must be finite and >= 0, got {surprise_score}")
+            surp = self.smooth_surprise(surprise_score, prev_surprise)
+            surp_for_prio = surp
 
         if priority is None:
-            if surprise_score is None:
-                base_prio = 1.0
-            else:
-                base_prio = (surp + 1e-6) ** float(self.memory_config.replay_priority_alpha)
-            if bucket == "correction":
-                base_prio *= float(self.memory_config.correction_priority_boost)
-            resolved_prio = base_prio
+            resolved_prio = self._compute_replay_priority(bucket, surp_for_prio)
         else:
             resolved_prio = float(priority)
             if not math.isfinite(resolved_prio) or resolved_prio < 0.0:
@@ -2288,7 +2034,7 @@ class MemoryStore:
         if teacher_logits is None:
             logits_blob: bytes | None = None
             logits_shape = ""
-            logits_dtype = str(teacher_logits_dtype)
+            logits_dtype = resolved_dtype
             _dtype_itemsize(logits_dtype)
         elif (
             isinstance(teacher_logits, tuple)
@@ -2300,11 +2046,11 @@ class MemoryStore:
             logits_blob = bytes(raw_b)
         else:
             logits_blob, logits_shape, logits_dtype = pack_logits(
-                teacher_logits, dtype=teacher_logits_dtype
+                teacher_logits, dtype=resolved_dtype
             )
 
-        payload_json = _json_dumps(_nfc_recursive(dict(payload)))
-        with self.conn:
+        payload_json = json_dumps(nfc_recursive(dict(payload)))
+        with self.transaction():
             cur = self.conn.execute(
                 """
                 INSERT INTO user_mem.replay_buffer (
@@ -2368,6 +2114,153 @@ class MemoryStore:
         ).fetchall()
         return [_row_to_replay(r) for r in rows]
 
+    def sample_replay_mix(
+        self,
+        batch_size: int,
+        *,
+        current_level: int | None = None,
+        seed: int | None = None,
+        rng: random.Random | None = None,
+        include_archived: bool = False,
+        prioritized: bool = True,
+    ) -> list[dict[str, Any]]:
+        """Sample a Sleep DER++ replay batch respecting `memory_config.replay_mix` (40/40/20).
+
+        Uses deterministic top-priority selection when both `seed` and `rng` are `None`,
+        or deterministic private-RNG sampling without replacement otherwise (never mutates
+        global RNG state). Shortfalls in any quota backfill from remaining unpicked items.
+        """
+        self._ensure_open()
+        k = int(batch_size)
+        if k <= 0:
+            return []
+        mix = self.memory_config.replay_mix
+        q_new, q_mw, q_rev = _allocate_quotas(
+            k,
+            (
+                float(mix.new_and_corrections),
+                float(mix.mini_world_current),
+                float(mix.older_levels_review),
+            ),
+        )
+        local_rng = rng if rng is not None else (random.Random(seed) if seed is not None else None)
+        arch_sql = "" if include_archived else "WHERE archived = 0"
+        all_items = [
+            _row_to_replay(r)
+            for r in self.conn.execute(
+                f"SELECT * FROM user_mem.replay_buffer {arch_sql} "
+                "ORDER BY priority DESC, item_id DESC"
+            ).fetchall()
+        ]
+        if not all_items:
+            return []
+
+        pool_new = [it for it in all_items if it["bucket"] in {"new", "correction"}]
+        if current_level is None:
+            pool_mw = [it for it in all_items if it["bucket"] == "mini_world"]
+            pool_rev = [it for it in all_items if it["bucket"] == "review"]
+        else:
+            lvl = int(current_level)
+            pool_mw = [
+                it for it in all_items if it["bucket"] == "mini_world" and int(it["level"]) == lvl
+            ]
+            pool_rev = [
+                it
+                for it in all_items
+                if it["bucket"] == "review"
+                or (it["bucket"] == "mini_world" and int(it["level"]) < lvl)
+            ]
+
+        picked: list[dict[str, Any]] = []
+        picked_ids: set[int] = set()
+        for pool, quota in ((pool_new, q_new), (pool_mw, q_mw), (pool_rev, q_rev)):
+            avail = [it for it in pool if int(it["item_id"]) not in picked_ids]
+            chosen = _sample_without_replacement(avail, quota, rng=local_rng, prioritized=prioritized)
+            for it in chosen:
+                picked_ids.add(int(it["item_id"]))
+                picked.append(it)
+
+        if len(picked) < k:
+            rem_pool = [it for it in all_items if int(it["item_id"]) not in picked_ids]
+            extra = _sample_without_replacement(
+                rem_pool, k - len(picked), rng=local_rng, prioritized=prioritized
+            )
+            picked.extend(extra)
+        return picked
+
+    def archive_replay_items(
+        self,
+        item_ids: Sequence[int] | None = None,
+        *,
+        max_created_tick: int | None = None,
+        bucket: str | None = None,
+        archived: bool = True,
+    ) -> int:
+        """Mark matching `user_mem.replay_buffer` rows as archived (or active); returns count."""
+        self._ensure_open()
+        clauses: list[str] = []
+        params: list[Any] = [int(bool(archived))]
+        if item_ids is not None:
+            ids = [int(x) for x in item_ids]
+            if not ids:
+                return 0
+            ph = ", ".join("?" for _ in ids)
+            clauses.append(f"item_id IN ({ph})")
+            params.extend(ids)
+        if max_created_tick is not None:
+            clauses.append("created_tick <= ?")
+            params.append(int(max_created_tick))
+        if bucket is not None:
+            if bucket not in VALID_REPLAY_BUCKETS:
+                raise ValueError(f"Invalid bucket {bucket!r}")
+            clauses.append("bucket = ?")
+            params.append(bucket)
+        if not clauses:
+            raise ValueError("archive_replay_items requires item_ids, max_created_tick, or bucket")
+        with self.transaction():
+            cur = self.conn.execute(
+                f"UPDATE user_mem.replay_buffer SET archived = ? WHERE {' AND '.join(clauses)}",
+                params,
+            )
+            return int(cur.rowcount)
+
+    def update_replay_priority(
+        self,
+        item_id: int,
+        *,
+        priority: float | None = None,
+        surprise_score: float | None = None,
+        use_momentum: bool = True,
+    ) -> float:
+        """Update `priority` (and optionally Titans-smoothed `surprise_score`) for a replay item."""
+        self._ensure_open()
+        if priority is None and surprise_score is None:
+            raise ValueError("update_replay_priority requires priority and/or surprise_score")
+        with self.transaction():
+            row = self.conn.execute(
+                "SELECT bucket, surprise_score FROM user_mem.replay_buffer WHERE item_id = ?",
+                (int(item_id),),
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"Replay item {item_id} not found")
+            bucket = str(row["bucket"])
+            new_surp = float(row["surprise_score"])
+            if surprise_score is not None:
+                prev = new_surp if use_momentum else None
+                new_surp = self.smooth_surprise(surprise_score, prev)
+            if priority is not None:
+                new_prio = float(priority)
+                if not math.isfinite(new_prio) or new_prio < 0.0:
+                    raise ValueError(f"priority must be finite and >= 0, got {priority}")
+            else:
+                new_prio = self._compute_replay_priority(bucket, new_surp)
+            self.conn.execute(
+                "UPDATE user_mem.replay_buffer SET surprise_score = ?, priority = ? "
+                "WHERE item_id = ?",
+                (new_surp, new_prio, int(item_id)),
+            )
+        return new_prio
+
     # -- Tier 4: Procedural Memory (main + read-only packs) -----------------
 
     def upsert_construction(
@@ -2388,39 +2281,39 @@ class MemoryStore:
         self._ensure_open()
         lang_up = _validate_lang(lang)
         _validate_status(status)
-        pat_json = _json_dumps(_nfc_recursive(list(pattern)))
-        tmpl_json = _json_dumps(_nfc_recursive(dict(frame_template)))
-        with self.conn:
+        with self.transaction():
             self.conn.execute(
-                """
-                INSERT INTO main.constructions (
-                    construction_id, lang, intent, name, pattern_json,
-                    frame_template_json, priority, status, mdl_gain, usage_count
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(construction_id) DO UPDATE SET
-                    lang = excluded.lang,
-                    intent = excluded.intent,
-                    name = excluded.name,
-                    pattern_json = excluded.pattern_json,
-                    frame_template_json = excluded.frame_template_json,
-                    priority = excluded.priority,
-                    status = excluded.status,
-                    mdl_gain = excluded.mdl_gain
-                """,
+                UPSERT_CONSTRUCTION_SQL,
                 (
                     construction_id,
                     lang_up,
                     intent,
-                    normalize_vi_nfc(name),
-                    pat_json,
-                    tmpl_json,
+                    normalize_nfc(name),
+                    json_dumps(nfc_recursive(list(pattern))),
+                    json_dumps(nfc_recursive(dict(frame_template))),
                     float(priority),
                     status,
                     float(mdl_gain),
                     int(usage_count),
                 ),
             )
+
+    def increment_construction_usage(self, construction_id: str, delta: int = 1) -> int:
+        """Atomically increment `main.constructions.usage_count`; returns the new count."""
+        self._ensure_open()
+        step = int(delta)
+        if step < 0:
+            raise ValueError(f"delta must be >= 0, got {delta}")
+        with self.transaction():
+            cur = self.conn.execute(
+                "UPDATE main.constructions SET usage_count = usage_count + ? "
+                "WHERE construction_id = ? RETURNING usage_count",
+                (step, construction_id),
+            )
+            row = cur.fetchone()
+            if row is None:
+                raise KeyError(f"Construction {construction_id!r} not found in main")
+            return int(row[0])
 
     def get_construction(
         self,
@@ -2495,35 +2388,18 @@ class MemoryStore:
                 f"Invalid position {position!r}; expected one of {sorted(VALID_WRAPPER_POSITIONS)}"
             )
         _validate_status(status)
-        intents_json = _json_dumps([str(i) for i in allowed_intents])
-        with self.conn:
+        with self.transaction():
             self.conn.execute(
-                """
-                INSERT INTO main.pragmatic_wrappers (
-                    wrapper_id, lang, position, prefix_text, suffix_text,
-                    nuance_tag, nuance_vec_ref, allowed_intents_json, priority, status
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(wrapper_id) DO UPDATE SET
-                    lang = excluded.lang,
-                    position = excluded.position,
-                    prefix_text = excluded.prefix_text,
-                    suffix_text = excluded.suffix_text,
-                    nuance_tag = excluded.nuance_tag,
-                    nuance_vec_ref = excluded.nuance_vec_ref,
-                    allowed_intents_json = excluded.allowed_intents_json,
-                    priority = excluded.priority,
-                    status = excluded.status
-                """,
+                UPSERT_WRAPPER_SQL,
                 (
                     wrapper_id,
                     lang_up,
                     pos_up,
-                    normalize_vi_nfc(prefix_text),
-                    normalize_vi_nfc(suffix_text),
+                    normalize_nfc(prefix_text),
+                    normalize_nfc(suffix_text),
                     nuance_tag,
                     int(nuance_vec_ref),
-                    intents_json,
+                    json_dumps([str(i) for i in allowed_intents]),
                     float(priority),
                     status,
                 ),
@@ -2587,20 +2463,10 @@ class MemoryStore:
         sc = float(score)
         if not math.isfinite(sc):
             raise ValueError(f"score must be finite, got {score}")
-        with self.conn:
+        with self.transaction():
             cur = self.conn.execute(
-                """
-                INSERT INTO main.collocations (
-                    lang, head_id, dep_id, rel_type, surface_hint, score, status
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(lang, head_id, dep_id, rel_type) DO UPDATE SET
-                    surface_hint = excluded.surface_hint,
-                    score = excluded.score,
-                    status = excluded.status
-                RETURNING id
-                """,
-                (lang_up, head_id, dep_id, rel_type, normalize_vi_nfc(surface_hint), sc, status),
+                UPSERT_COLLOCATION_SQL + " RETURNING id",
+                (lang_up, head_id, dep_id, rel_type, normalize_nfc(surface_hint), sc, status),
             )
             return int(cur.fetchone()[0])
 
@@ -2681,10 +2547,7 @@ class MemoryStore:
             raise ValueError(f"roundtrip_samples must be >= 0, got {roundtrip_samples}")
         c_tick = int(created_tick)
         u_tick = c_tick if updated_tick is None else int(updated_tick)
-        pat_json = _json_dumps(_nfc_recursive(list(pattern)))
-        tmpl_json = _json_dumps(_nfc_recursive(dict(frame_template))) if frame_template else "{}"
-        samples_json = _json_dumps([normalize_vi_nfc(str(s)) for s in sample_sentences])
-        with self.conn:
+        with self.transaction():
             cur = self.conn.execute(
                 """
                 INSERT INTO main.induction_candidates (
@@ -2699,14 +2562,14 @@ class MemoryStore:
                 (
                     lang_up,
                     intent,
-                    pat_json,
-                    tmpl_json,
+                    json_dumps(nfc_recursive(list(pattern))),
+                    json_dumps(nfc_recursive(dict(frame_template))) if frame_template else "{}",
                     int(match_count),
                     int(conflicts),
                     gain,
                     rt_acc,
                     rt_samples,
-                    samples_json,
+                    json_dumps([normalize_nfc(str(s)) for s in sample_sentences]),
                     status,
                     c_tick,
                     u_tick,
@@ -2752,27 +2615,20 @@ class MemoryStore:
         force: bool = False,
         updated_tick: int = 0,
     ) -> str:
-        """Promote a candidate to `VERIFIED` and atomically insert it into `constructions`.
-
-        When `force=False`, enforces `match_count >= formula_induction_min_count`,
-        `mdl_gain > 0`, `conflicts == 0`, `roundtrip_acc >= formula_auto_verify_accuracy`,
-        and `roundtrip_samples >= formula_auto_verify_samples` from `self.memory_config`.
-        """
+        """Promote a candidate to `VERIFIED` and atomically insert it into `constructions`."""
         self._ensure_open()
-        with self.conn:
+        with self.transaction():
             row = self.conn.execute(
                 "SELECT * FROM main.induction_candidates WHERE candidate_id = ?",
                 (int(candidate_id),),
             ).fetchone()
             if row is None:
                 raise KeyError(f"Induction candidate {candidate_id} not found")
-
             if row["status"] == "VERIFIED":
                 raise ValueError(
                     f"Induction candidate {candidate_id} is already VERIFIED "
                     f"(construction_id={row['promoted_construction_id']!r})"
                 )
-
             if not force:
                 if row["status"] == "REJECTED":
                     raise ValueError(
@@ -2806,7 +2662,6 @@ class MemoryStore:
             intent = str(row["intent"])
             cid = construction_id or f"CX_{lang}_IND_{int(candidate_id)}"
             cname = name or f"induced_{lang.lower()}_{intent.lower()}_{int(candidate_id)}"
-
             self.conn.execute(
                 """
                 INSERT INTO main.constructions (
@@ -2819,7 +2674,7 @@ class MemoryStore:
                     cid,
                     lang,
                     intent,
-                    normalize_vi_nfc(cname),
+                    normalize_nfc(cname),
                     row["pattern_json"],
                     row["frame_template_json"],
                     float(row["mdl_gain"]),
@@ -2828,9 +2683,7 @@ class MemoryStore:
             self.conn.execute(
                 """
                 UPDATE main.induction_candidates
-                SET status = 'VERIFIED',
-                    promoted_construction_id = ?,
-                    updated_tick = ?
+                SET status = 'VERIFIED', promoted_construction_id = ?, updated_tick = ?
                 WHERE candidate_id = ?
                 """,
                 (cid, int(updated_tick), int(candidate_id)),
@@ -2845,7 +2698,7 @@ class MemoryStore:
     ) -> None:
         """Mark an unverified induction candidate as `REJECTED`."""
         self._ensure_open()
-        with self.conn:
+        with self.transaction():
             row = self.conn.execute(
                 "SELECT status, promoted_construction_id "
                 "FROM main.induction_candidates WHERE candidate_id = ?",
@@ -2859,15 +2712,12 @@ class MemoryStore:
                     f"(construction_id={row['promoted_construction_id']!r})"
                 )
             self.conn.execute(
-                """
-                UPDATE main.induction_candidates
-                SET status = 'REJECTED', updated_tick = ?
-                WHERE candidate_id = ?
-                """,
+                "UPDATE main.induction_candidates SET status = 'REJECTED', updated_tick = ? "
+                "WHERE candidate_id = ?",
                 (int(updated_tick), int(candidate_id)),
             )
 
-    # -- Graph hop queries & Tier-1 Hybrid Vector + Sparse PPR Retrieval ----
+    # -- Graph hop queries & Tier-1 Hybrid Retrieval (delegated) ------------
 
     def query_hop(
         self,
@@ -2881,134 +2731,19 @@ class MemoryStore:
         include_ontology: bool = False,
     ) -> list[dict[str, Any]]:
         """Query 1-hop facts (and optionally ontology edges) incident to `entity_id`."""
-        self._ensure_open()
-        if direction not in VALID_DIRECTIONS:
-            raise ValueError(
-                f"Invalid direction {direction!r}; expected one of {sorted(VALID_DIRECTIONS)}"
-            )
-        lim = _normalize_limit(limit)
-        if lim == 0:
-            return []
+        return query_hop_impl(
+            self,
+            entity_id,
+            rel_type,
+            direction=direction,
+            active_only=active_only,
+            limit=limit,
+            include_packs=include_packs,
+            include_ontology=include_ontology,
+        )
 
-        extra_clauses = ["status != 'REJECTED'"]
-        extra_params: list[Any] = []
-        if active_only:
-            extra_clauses.append("valid_to_tick IS NULL")
-        if rel_type is not None:
-            extra_clauses.append("rel_type = ?")
-            extra_params.append(rel_type)
-        extra_sql = " AND ".join(extra_clauses)
-
-        ranked: list[tuple[tuple[float, int, int, int], dict[str, Any]]] = []
-        seen_facts_prev: set[tuple[Any, ...]] = set()
-        for db_order, db in enumerate(self._iter_knowledge_dbs("semantic_facts", include_packs)):
-            if direction == "out":
-                sql = f'SELECT * FROM "{db}".semantic_facts WHERE src_id = ? AND {extra_sql}'
-                q_params: list[Any] = [entity_id, *extra_params]
-            elif direction == "in":
-                sql = f'SELECT * FROM "{db}".semantic_facts WHERE dst_id = ? AND {extra_sql}'
-                q_params = [entity_id, *extra_params]
-            else:
-                sql = (
-                    f'SELECT * FROM "{db}".semantic_facts WHERE src_id = ? AND {extra_sql} '
-                    "UNION "
-                    f'SELECT * FROM "{db}".semantic_facts WHERE dst_id = ? AND {extra_sql}'
-                )
-                q_params = [entity_id, *extra_params, entity_id, *extra_params]
-            rows = self.conn.execute(sql, q_params).fetchall()
-            db_keys: set[tuple[Any, ...]] = set()
-            for r in rows:
-                d = _row_to_fact(r, db)
-                key = _fact_dedup_key(d, active_only=active_only)
-                if key in seen_facts_prev:
-                    continue
-                db_keys.add(key)
-                ranked.append(
-                    (
-                        (-float(d["confidence"]), -int(d["valid_from_tick"]), db_order, int(d["fact_id"])),
-                        d,
-                    )
-                )
-            seen_facts_prev.update(db_keys)
-
-        if include_ontology:
-            ont_extra_clauses = ["status != 'REJECTED'"]
-            ont_extra_params: list[Any] = []
-            if rel_type is not None:
-                ont_extra_clauses.append("rel_type = ?")
-                ont_extra_params.append(rel_type)
-            ont_extra_sql = " AND ".join(ont_extra_clauses)
-            seen_ont_prev: set[tuple[str, str, str]] = set()
-            for db_order, db in enumerate(
-                self._iter_knowledge_dbs("concept_relations", include_packs)
-            ):
-                if direction == "out":
-                    ont_sql = (
-                        f'SELECT * FROM "{db}".concept_relations '
-                        f"WHERE src_id = ? AND {ont_extra_sql}"
-                    )
-                    o_params: list[Any] = [entity_id, *ont_extra_params]
-                elif direction == "in":
-                    ont_sql = (
-                        f'SELECT * FROM "{db}".concept_relations '
-                        f"WHERE dst_id = ? AND {ont_extra_sql}"
-                    )
-                    o_params = [entity_id, *ont_extra_params]
-                else:
-                    ont_sql = (
-                        f'SELECT * FROM "{db}".concept_relations '
-                        f"WHERE src_id = ? AND {ont_extra_sql} "
-                        "UNION "
-                        f'SELECT * FROM "{db}".concept_relations '
-                        f"WHERE dst_id = ? AND {ont_extra_sql}"
-                    )
-                    o_params = [entity_id, *ont_extra_params, entity_id, *ont_extra_params]
-                rows = self.conn.execute(ont_sql, o_params).fetchall()
-                db_ont_keys: set[tuple[str, str, str]] = set()
-                for r in rows:
-                    okey = (str(r["src_id"]), str(r["rel_type"]), str(r["dst_id"]))
-                    if okey in seen_ont_prev:
-                        continue
-                    db_ont_keys.add(okey)
-                    conf_val = float(r["weight"])
-                    fid = -int(r["id"])
-                    d = {
-                        "fact_id": fid,
-                        "src_id": okey[0],
-                        "rel_type": okey[1],
-                        "dst_id": okey[2],
-                        "fact_kind": "DEFINITIONAL",
-                        "polarity": 1,
-                        "confidence": conf_val,
-                        "valid_from_tick": 0,
-                        "valid_to_tick": None,
-                        "conflict_flag": 0,
-                        "conflict_group": None,
-                        "source": "ontology",
-                        "status": str(r["status"]),
-                        "embed": None,
-                        "metadata_json": "{}",
-                        "metadata": {},
-                        "source_db": db,
-                        "is_ontology": True,
-                    }
-                    ranked.append(((-conf_val, 0, db_order, fid), d))
-                seen_ont_prev.update(db_ont_keys)
-
-        ranked.sort(key=lambda item: item[0])
-        out = [d for _, d in ranked]
-        return out[:lim] if lim is not None else out
-
-    def _cache_stamp(self, *, include_packs: bool) -> tuple[int, ...]:
-        """Compute freshness stamp catching direct `self.conn` and external WAL mutations."""
-        parts = [self._graph_version, int(self.conn.total_changes)]
-        dbs = ["main"]
-        if include_packs:
-            dbs.extend(self._attached_packs.keys())
-        for db in dbs:
-            row = self.conn.execute(f'PRAGMA "{db}".data_version').fetchone()
-            parts.append(int(row[0]) if row is not None else 0)
-        return tuple(parts)
+    def _cache_stamp(self, *, include_packs: bool) -> tuple[Any, ...]:
+        return cache_stamp_impl(self, include_packs=include_packs)
 
     def _get_graph_cache(
         self,
@@ -3017,218 +2752,12 @@ class MemoryStore:
         include_packs: bool,
         include_ontology: bool,
     ) -> _GraphCache:
-        key = (active_only, include_packs, include_ontology)
-        stamp = self._cache_stamp(include_packs=include_packs)
-        cached = self._graph_cache.get(key)
-        if cached is not None and cached.stamp == stamp:
-            return cached
-
-        fact_ids: list[int] = []
-        src_ids: list[str] = []
-        rel_types: list[str] = []
-        dst_ids: list[str] = []
-        fact_kinds: list[str] = []
-        polarities: list[int] = []
-        confidences: list[float] = []
-        db_orders: list[int] = []
-        source_dbs: list[str] = []
-        valid_from_ticks: list[int] = []
-        valid_to_ticks: list[int | None] = []
-        conflict_flags: list[int] = []
-        embed_indices: list[int] = []
-        embed_blobs: list[bytes] = []
-
-        node_to_idx: dict[str, int] = {}
-        src_idx_list: list[int] = []
-        dst_idx_list: list[int] = []
-
-        def _node_idx(nid: str) -> int:
-            idx = node_to_idx.get(nid)
-            if idx is None:
-                idx = len(node_to_idx)
-                node_to_idx[nid] = idx
-            return idx
-
-        expected_nbytes = self.concept_vec_dim * _dtype_itemsize(self.embed_storage_dtype)
-        where_sql = (
-            "WHERE status != 'REJECTED' AND valid_to_tick IS NULL"
-            if active_only
-            else "WHERE status != 'REJECTED'"
+        return get_graph_cache_impl(
+            self,
+            active_only=active_only,
+            include_packs=include_packs,
+            include_ontology=include_ontology,
         )
-        select_sql = (
-            "SELECT fact_id, src_id, rel_type, dst_id, fact_kind, polarity, "
-            "confidence, valid_from_tick, valid_to_tick, conflict_flag, embed "
-            'FROM "{db}".semantic_facts ' + where_sql
-        )
-
-        # Temporarily bypass sqlite3.Row dict wrapping via plain tuple cursor for fast bulk scan.
-        cur = self.conn.cursor()
-        cur.row_factory = None
-        seen_facts_prev: set[tuple[Any, ...]] = set()
-        fact_dbs = self._iter_knowledge_dbs("semantic_facts", include_packs)
-        dedup_facts = len(fact_dbs) > 1
-        for db_order, db in enumerate(fact_dbs):
-            db_keys: set[tuple[Any, ...]] = set()
-            for (
-                fid,
-                sid,
-                rtype,
-                did,
-                fkind,
-                pol,
-                conf,
-                vfrom,
-                vto,
-                cflag,
-                blob,
-            ) in cur.execute(select_sql.format(db=db)):
-                pol_i = int(pol)
-                vfrom_i = int(vfrom)
-                vto_i = int(vto) if vto is not None else None
-                if dedup_facts:
-                    fkey: tuple[Any, ...] = (
-                        (sid, rtype, did, pol_i, fkind)
-                        if active_only
-                        else (sid, rtype, did, pol_i, fkind, vfrom_i, vto_i)
-                    )
-                    if fkey in seen_facts_prev:
-                        continue
-                    db_keys.add(fkey)
-                row_pos = len(fact_ids)
-                fact_ids.append(int(fid))
-                src_ids.append(sid)
-                rel_types.append(rtype)
-                dst_ids.append(did)
-                fact_kinds.append(fkind)
-                polarities.append(pol_i)
-                confidences.append(float(conf))
-                db_orders.append(db_order)
-                source_dbs.append(db)
-                valid_from_ticks.append(vfrom_i)
-                valid_to_ticks.append(vto_i)
-                conflict_flags.append(int(cflag))
-                src_idx_list.append(_node_idx(sid))
-                dst_idx_list.append(_node_idx(did))
-                if blob is not None:
-                    b = bytes(blob) if not isinstance(blob, bytes) else blob
-                    if len(b) != expected_nbytes:
-                        raise ValueError(
-                            f"Corrupted embed BLOB for fact_id={fid} in {db!r}: "
-                            f"expected {expected_nbytes} bytes, got {len(b)}"
-                        )
-                    embed_indices.append(row_pos)
-                    embed_blobs.append(b)
-            if dedup_facts:
-                seen_facts_prev.update(db_keys)
-
-        if include_ontology:
-            ont_sql = (
-                "SELECT id, src_id, rel_type, dst_id, weight "
-                'FROM "{db}".concept_relations WHERE status != \'REJECTED\''
-            )
-            seen_ont_prev: set[tuple[str, str, str]] = set()
-            ont_dbs = self._iter_knowledge_dbs("concept_relations", include_packs)
-            dedup_ont = len(ont_dbs) > 1
-            for db_order, db in enumerate(ont_dbs):
-                db_ont_keys: set[tuple[str, str, str]] = set()
-                for rid, sid, rtype, did, weight in cur.execute(ont_sql.format(db=db)):
-                    if dedup_ont:
-                        okey = (sid, rtype, did)
-                        if okey in seen_ont_prev:
-                            continue
-                        db_ont_keys.add(okey)
-                    fact_ids.append(-int(rid))
-                    src_ids.append(sid)
-                    rel_types.append(rtype)
-                    dst_ids.append(did)
-                    fact_kinds.append("DEFINITIONAL")
-                    polarities.append(1)
-                    confidences.append(max(0.0, float(weight)))
-                    db_orders.append(db_order)
-                    source_dbs.append(db)
-                    valid_from_ticks.append(0)
-                    valid_to_ticks.append(None)
-                    conflict_flags.append(0)
-                    src_idx_list.append(_node_idx(sid))
-                    dst_idx_list.append(_node_idx(did))
-                if dedup_ont:
-                    seen_ont_prev.update(db_ont_keys)
-        cur.close()
-
-        n_facts = len(fact_ids)
-        n_nodes = len(node_to_idx)
-        src_idx = np.asarray(src_idx_list, dtype=np.int32)
-        dst_idx = np.asarray(dst_idx_list, dtype=np.int32)
-        conf_arr = np.asarray(confidences, dtype=np.float64)
-        pos_w = np.maximum(conf_arr, 0.0)
-        conf_weight_arr = np.clip(pos_w, 0.0, 1.0)
-        db_order_arr = np.asarray(db_orders, dtype=np.int32)
-        fact_ids_arr = np.asarray(fact_ids, dtype=np.int64)
-
-        if n_facts > 0:
-            non_self = src_idx != dst_idx
-            edge_src = np.concatenate((src_idx, dst_idx[non_self]))
-            edge_dst = np.concatenate((dst_idx, src_idx[non_self]))
-            edge_w = np.concatenate((pos_w, pos_w[non_self]))
-            out_deg = np.bincount(edge_src, weights=edge_w, minlength=n_nodes)
-            nonzero = out_deg > 0.0
-            dangling_idx = np.flatnonzero(~nonzero).astype(np.int32)
-            safe_deg = np.where(nonzero, out_deg, 1.0)
-            trans_w = edge_w / safe_deg[edge_src]
-        else:
-            edge_src = np.empty((0,), dtype=np.int32)
-            edge_dst = np.empty((0,), dtype=np.int32)
-            trans_w = np.empty((0,), dtype=np.float64)
-            dangling_idx = np.empty((0,), dtype=np.int32)
-
-        if embed_blobs:
-            n_emb = len(embed_blobs)
-            joined = b"".join(embed_blobs)
-            flat = _decode_bytes_to_float32(
-                joined,
-                n_emb * self.concept_vec_dim,
-                self.embed_storage_dtype,
-                label="semantic_facts.embed",
-            )
-            mat = flat.reshape(n_emb, self.concept_vec_dim)
-            norms = np.linalg.norm(mat, axis=1, keepdims=True)
-            np.divide(mat, norms, out=mat, where=norms > 0.0)
-            embed_normed = np.ascontiguousarray(mat, dtype=np.float32)
-            has_embed_idx = np.asarray(embed_indices, dtype=np.int32)
-        else:
-            embed_normed = np.empty((0, self.concept_vec_dim), dtype=np.float32)
-            has_embed_idx = np.empty((0,), dtype=np.int32)
-
-        cache = _GraphCache(
-            n_facts=n_facts,
-            n_nodes=n_nodes,
-            node_to_idx=node_to_idx,
-            fact_ids=tuple(fact_ids),
-            fact_ids_arr=fact_ids_arr,
-            src_ids=tuple(src_ids),
-            rel_types=tuple(rel_types),
-            dst_ids=tuple(dst_ids),
-            fact_kinds=tuple(fact_kinds),
-            polarities=tuple(polarities),
-            confidences=tuple(confidences),
-            conf_weight_arr=conf_weight_arr,
-            db_order_arr=db_order_arr,
-            source_dbs=tuple(source_dbs),
-            valid_from_ticks=tuple(valid_from_ticks),
-            valid_to_ticks=tuple(valid_to_ticks),
-            conflict_flags=tuple(conflict_flags),
-            src_idx=src_idx,
-            dst_idx=dst_idx,
-            edge_src=edge_src,
-            edge_dst=edge_dst,
-            trans_w=trans_w,
-            dangling_idx=dangling_idx,
-            has_embed_idx=has_embed_idx,
-            embed_normed=embed_normed,
-            stamp=stamp,
-        )
-        self._graph_cache[key] = cache
-        return cache
 
     def hybrid_retrieve(
         self,
@@ -3240,136 +2769,20 @@ class MemoryStore:
         include_packs: bool = True,
         include_ontology: bool = False,
     ) -> list[RetrievedFact]:
-        """Tier-1 HippoRAG-style hybrid retrieval: `w_vec * cos(q, e_f) + w_ppr * ppr_norm(f)`.
-
-        All weights, damping, iteration counts, and default `top_k` come from `self.retrieval_config`.
-        """
-        self._ensure_open()
-        ret = self.retrieval_config
-        k = int(ret.initial_topk if top_k is None else top_k)
-        if k <= 0:
-            return []
-
-        q_vec: np.ndarray | None = None
-        if query_embed is not None:
-            # Always validate query_embed shape/finiteness even when graph is empty.
-            q_vec = self._coerce_query_embed(query_embed)
-
-        cache = self._get_graph_cache(
+        """Tier-1 HippoRAG-style hybrid retrieval: `w_vec * cos(q, e_f) + w_ppr * ppr_norm(f)`."""
+        return hybrid_retrieve_impl(
+            self,
+            seed_entities=seed_entities,
+            query_embed=query_embed,
+            top_k=top_k,
             active_only=active_only,
             include_packs=include_packs,
             include_ontology=include_ontology,
         )
-        n_facts = cache.n_facts
-        if n_facts == 0:
-            return []
-
-        w_vec = float(ret.vector_weight) if ret.use_vector_search else 0.0
-        w_ppr = float(ret.ppr_weight) if ret.use_ppr else 0.0
-
-        vec_scores = np.zeros(n_facts, dtype=np.float32)
-        if ret.use_vector_search and q_vec is not None and cache.has_embed_idx.size > 0:
-            q_norm = float(np.linalg.norm(q_vec))
-            if q_norm > 0.0:
-                q_unit = (q_vec / q_norm).astype(np.float32, copy=False)
-                vec_scores[cache.has_embed_idx] = cache.embed_normed @ q_unit
-
-        ppr_norm = np.zeros(n_facts, dtype=np.float32)
-        if ret.use_ppr and seed_entities and cache.n_nodes > 0:
-            valid_seed_indices: list[int] = []
-            seen: set[int] = set()
-            node_map = cache.node_to_idx
-            for ent in seed_entities:
-                idx = node_map.get(ent)
-                if idx is not None and idx not in seen:
-                    seen.add(idx)
-                    valid_seed_indices.append(idx)
-
-            if valid_seed_indices:
-                damping = float(ret.ppr_damping)
-                iters = int(ret.ppr_iters)
-                n_nodes = cache.n_nodes
-                s = np.zeros(n_nodes, dtype=np.float64)
-                s[valid_seed_indices] = 1.0 / len(valid_seed_indices)
-                p = s.copy()
-                teleport = (1.0 - damping) * s
-                edge_src = cache.edge_src
-                edge_dst = cache.edge_dst
-                trans_w = cache.trans_w
-                has_dangling = cache.dangling_idx.size > 0
-                dangling_idx = cache.dangling_idx
-                for _ in range(iters):
-                    propagated = np.bincount(
-                        edge_dst,
-                        weights=p[edge_src] * trans_w,
-                        minlength=n_nodes,
-                    )
-                    if has_dangling:
-                        dangling_mass = float(p[dangling_idx].sum())
-                        p = teleport + damping * (propagated + dangling_mass * s)
-                    else:
-                        p = teleport + damping * propagated
-
-                raw_ppr = 0.5 * (p[cache.src_idx] + p[cache.dst_idx]) * cache.conf_weight_arr
-                max_ppr = float(raw_ppr.max())
-                if max_ppr > 0.0:
-                    ppr_norm = (raw_ppr / max_ppr).astype(np.float32)
-
-        scores = w_vec * vec_scores.astype(np.float64) + w_ppr * ppr_norm.astype(np.float64)
-        k_eff = min(k, n_facts)
-        if n_facts > 20_000 and k_eff < n_facts:
-            cand = np.argpartition(-scores, k_eff - 1)[:k_eff]
-            order = cand[
-                np.lexsort(
-                    (
-                        cache.fact_ids_arr[cand],
-                        cache.db_order_arr[cand],
-                        -vec_scores[cand],
-                        -ppr_norm[cand],
-                        -scores[cand],
-                    )
-                )
-            ]
-        else:
-            order = np.lexsort(
-                (cache.fact_ids_arr, cache.db_order_arr, -vec_scores, -ppr_norm, -scores)
-            )[:k_eff]
-
-        return [
-            RetrievedFact(
-                fact_id=cache.fact_ids[i],
-                src_id=cache.src_ids[i],
-                rel_type=cache.rel_types[i],
-                dst_id=cache.dst_ids[i],
-                fact_kind=cache.fact_kinds[i],
-                polarity=cache.polarities[i],
-                confidence=cache.confidences[i],
-                score=float(scores[i]),
-                vector_score=float(vec_scores[i]),
-                ppr_score=float(ppr_norm[i]),
-                source_db=cache.source_dbs[i],
-                valid_from_tick=cache.valid_from_ticks[i],
-                valid_to_tick=cache.valid_to_ticks[i],
-                conflict_flag=cache.conflict_flags[i],
-            )
-            for i in order.tolist()
-        ]
 
     def should_use_ann(self, fact_count: int | None = None) -> bool:
         """Return `True` when `fact_count` exceeds `retrieval.ann_switch_threshold`."""
-        if fact_count is None:
-            self._ensure_open()
-            total = 0
-            for db in self._iter_knowledge_dbs("semantic_facts", include_packs=True):
-                row = self.conn.execute(
-                    f'SELECT COUNT(*) FROM "{db}".semantic_facts '
-                    "WHERE valid_to_tick IS NULL AND status != 'REJECTED'"
-                ).fetchone()
-                total += int(row[0])
-            count = total
-        else:
-            count = int(fact_count)
-        return count > int(self.retrieval_config.ann_switch_threshold)
+        return should_use_ann_impl(self, fact_count=fact_count)
 
     # -- Crash-safe WAL snapshot --------------------------------------------
 
@@ -3381,13 +2794,7 @@ class MemoryStore:
         vacuum: bool = False,
         strict_checkpoint: bool = False,
     ) -> pathlib.Path:
-        """Create a standalone, WAL-checkpointed snapshot via `sqlite3.Connection.backup()`.
-
-        Uses `self.conn.backup(dst_conn, name=...)` for both `'base'` (`main`) and `'user'`
-        (`user_mem`), checkpoints before switching to `journal_mode=DELETE` so zero
-        `-wal`/`-shm` sidecars linger, rejects destination paths aliasing live/attached DBs,
-        and installs the file atomically via `os.replace()`.
-        """
+        """Create a standalone, WAL-checkpointed snapshot via `sqlite3.Connection.backup()`."""
         self._ensure_open()
         if which not in {"base", "user"}:
             raise ValueError(f"which must be 'base' or 'user', got {which!r}")
@@ -3410,22 +2817,15 @@ class MemoryStore:
             ckpt_row = self.conn.execute(
                 f'PRAGMA "{schema_name}".wal_checkpoint(TRUNCATE)'
             ).fetchone()
-            if ckpt_row is not None:
-                busy, log_frames, ckpt_frames = (
-                    int(ckpt_row[0]),
-                    int(ckpt_row[1]),
-                    int(ckpt_row[2]),
+            if ckpt_row is not None and strict_checkpoint and int(ckpt_row[0]) != 0:
+                raise RuntimeError(
+                    f"WAL checkpoint on {schema_name!r} was blocked "
+                    f"(busy={ckpt_row[0]}, log={ckpt_row[1]}, checkpointed={ckpt_row[2]})"
                 )
-                if strict_checkpoint and busy != 0:
-                    raise RuntimeError(
-                        f"WAL checkpoint on {schema_name!r} was blocked "
-                        f"(busy={busy}, log={log_frames}, checkpointed={ckpt_frames})"
-                    )
 
             dst_conn = sqlite3.connect(str(tmp))
             self.conn.backup(dst_conn, name=schema_name)
 
-            # Checkpoint BEFORE switching to DELETE journal mode, then verify DELETE mode.
             dst_ckpt = dst_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
             if strict_checkpoint and dst_ckpt is not None and int(dst_ckpt[0]) != 0:
                 raise RuntimeError(
@@ -3446,7 +2846,6 @@ class MemoryStore:
 
             for sidecar in (f"{tmp}-wal", f"{tmp}-shm"):
                 pathlib.Path(sidecar).unlink(missing_ok=True)
-
             os.replace(tmp, dest)
             for sidecar in (f"{dest}-wal", f"{dest}-shm"):
                 pathlib.Path(sidecar).unlink(missing_ok=True)
@@ -3458,334 +2857,14 @@ class MemoryStore:
             raise
         return dest
 
-    # -- Idempotent seed loader ---------------------------------------------
+    # -- Idempotent seed loader (delegated to `src.memory.seed_loader`) -----
 
     def load_seed_dir(self, seed_dir: str | pathlib.Path | None = None) -> dict[str, int]:
         """Idempotently load all 8 seed JSON arrays from `data/seed/` into `base_knowledge.db`."""
-        self._ensure_open()
-        root = pathlib.Path(
-            seed_dir if seed_dir is not None else self.paths_config.storage["seed_dir"]
-        ).expanduser().resolve()
-
-        def _read_array(filename: str) -> list[dict[str, Any]]:
-            fp = root / filename
-            if not fp.is_file():
-                raise FileNotFoundError(f"Required seed file not found: {fp}")
-            data = json.loads(fp.read_text(encoding="utf-8"))
-            if not isinstance(data, list):
-                raise ValueError(f"Seed file {fp} must contain a top-level JSON array")
-            return data
-
-        concepts = _read_array("concepts.json")
-        lex_en = _read_array("lexicon_en.json")
-        lex_vi = _read_array("lexicon_vi.json")
-        morph_en = _read_array("morphology_en.json")
-        cx_en = _read_array("constructions_en.json")
-        cx_vi = _read_array("constructions_vi.json")
-        wrappers = _read_array("pragmatic_wrappers.json")
-        collocs = _read_array("collocations.json")
-
-        seen_relations: set[tuple[str, str, str]] = set()
-
-        with self.conn:
-            for item in concepts:
-                cid = str(item["concept_id"])
-                onto_type = str(item["onto_type"])
-                parent_id = str(item["parent_id"]) if item.get("parent_id") is not None else None
-                gloss_en = str(item.get("gloss_en", ""))
-                gloss_vi = normalize_vi_nfc(str(item.get("gloss_vi", "")))
-                raw_cls = item.get("vi_classifier")
-                vi_cls = normalize_vi_nfc(str(raw_cls)) if raw_cls is not None else None
-                raw_props = item.get("default_props", ())
-                if isinstance(raw_props, str):
-                    raw_props = json.loads(raw_props)
-                props = [str(p) for p in raw_props]
-                status = _validate_status(str(item.get("status", "SEED")))
-                created_tick = int(item.get("created_tick", 0))
-                embed_blob = self._coerce_embed(item.get("embed"))
-
-                self.conn.execute(
-                    """
-                    INSERT INTO main.concepts (
-                        concept_id, onto_type, parent_id, gloss_en, gloss_vi,
-                        vi_classifier, default_props_json, embed, status, created_tick
-                    )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(concept_id) DO UPDATE SET
-                        onto_type = excluded.onto_type,
-                        parent_id = excluded.parent_id,
-                        gloss_en = excluded.gloss_en,
-                        gloss_vi = excluded.gloss_vi,
-                        vi_classifier = excluded.vi_classifier,
-                        default_props_json = excluded.default_props_json,
-                        embed = COALESCE(excluded.embed, main.concepts.embed),
-                        status = excluded.status
-                    """,
-                    (
-                        cid,
-                        onto_type,
-                        parent_id,
-                        gloss_en,
-                        gloss_vi,
-                        vi_cls,
-                        _json_dumps(props),
-                        embed_blob,
-                        status,
-                        created_tick,
-                    ),
-                )
-
-                if parent_id is not None:
-                    rel_key = (cid, "IS_A", parent_id)
-                    seen_relations.add(rel_key)
-                    self.conn.execute(
-                        """
-                        INSERT INTO main.concept_relations (src_id, rel_type, dst_id, weight, status)
-                        VALUES (?, 'IS_A', ?, 1.0, 'SEED')
-                        ON CONFLICT(src_id, rel_type, dst_id) DO UPDATE SET
-                            weight = excluded.weight,
-                            status = excluded.status
-                        """,
-                        (cid, parent_id),
-                    )
-                for prop_id in props:
-                    rel_key = (cid, "HAS_PROP", prop_id)
-                    seen_relations.add(rel_key)
-                    self.conn.execute(
-                        """
-                        INSERT INTO main.concept_relations (src_id, rel_type, dst_id, weight, status)
-                        VALUES (?, 'HAS_PROP', ?, 1.0, 'SEED')
-                        ON CONFLICT(src_id, rel_type, dst_id) DO UPDATE SET
-                            weight = excluded.weight,
-                            status = excluded.status
-                        """,
-                        (cid, prop_id),
-                    )
-
-            for item in lex_en:
-                status = _validate_status(str(item.get("status", "SEED")))
-                mf = item.get("morph_features", {})
-                if isinstance(mf, str):
-                    mf = json.loads(mf)
-                self.conn.execute(
-                    """
-                    INSERT INTO main.lexicon_en (
-                        surface, lemma, pos, concept_id, sense_rank, prior_prob,
-                        morph_features_json, status
-                    )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(surface, pos, concept_id) DO UPDATE SET
-                        lemma = excluded.lemma,
-                        sense_rank = excluded.sense_rank,
-                        prior_prob = excluded.prior_prob,
-                        morph_features_json = excluded.morph_features_json,
-                        status = excluded.status
-                    """,
-                    (
-                        normalize_vi_nfc(str(item["surface"])).strip().lower(),
-                        normalize_vi_nfc(str(item["lemma"])).strip().lower(),
-                        str(item["pos"]),
-                        str(item["concept_id"]),
-                        int(item.get("sense_rank", 1)),
-                        float(item.get("prior_prob", 1.0)),
-                        _json_dumps(dict(mf)),
-                        status,
-                    ),
-                )
-
-            for item in lex_vi:
-                status = _validate_status(str(item.get("status", "SEED")))
-                surf = normalize_vi_nfc(str(item["surface"])).strip().lower()
-                raw_no_acc = item.get("surface_no_accent")
-                no_acc = (
-                    strip_vi_accents(surf).lower()
-                    if raw_no_acc is None
-                    else strip_vi_accents(str(raw_no_acc)).strip().lower()
-                )
-                syllables = [tok for tok in surf.split() if tok]
-                syl_cnt = (
-                    max(1, len(syllables))
-                    if item.get("syllable_count") is None
-                    else int(item["syllable_count"])
-                )
-                is_comp = (
-                    (1 if syl_cnt > 1 else 0)
-                    if item.get("is_compound") is None
-                    else int(bool(item["is_compound"]))
-                )
-                raw_cls = item.get("classifier")
-                vi_cls = normalize_vi_nfc(str(raw_cls)) if raw_cls is not None else None
-                feats = item.get("features", {})
-                if isinstance(feats, str):
-                    feats = json.loads(feats)
-                self.conn.execute(
-                    """
-                    INSERT INTO main.lexicon_vi (
-                        surface, surface_no_accent, pos, concept_id, classifier,
-                        sense_rank, prior_prob, is_compound, syllable_count,
-                        features_json, status
-                    )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(surface, pos, concept_id) DO UPDATE SET
-                        surface_no_accent = excluded.surface_no_accent,
-                        classifier = excluded.classifier,
-                        sense_rank = excluded.sense_rank,
-                        prior_prob = excluded.prior_prob,
-                        is_compound = excluded.is_compound,
-                        syllable_count = excluded.syllable_count,
-                        features_json = excluded.features_json,
-                        status = excluded.status
-                    """,
-                    (
-                        surf,
-                        no_acc,
-                        str(item["pos"]),
-                        str(item["concept_id"]),
-                        vi_cls,
-                        int(item.get("sense_rank", 1)),
-                        float(item.get("prior_prob", 1.0)),
-                        is_comp,
-                        syl_cnt,
-                        _json_dumps(_nfc_recursive(dict(feats))),
-                        status,
-                    ),
-                )
-
-            for item in morph_en:
-                self.conn.execute(
-                    """
-                    INSERT INTO main.morphology_irregular (lang, lemma, pos, form_tag, inflected)
-                    VALUES (?, ?, ?, ?, ?)
-                    ON CONFLICT(lang, lemma, pos, form_tag) DO UPDATE SET
-                        inflected = excluded.inflected
-                    """,
-                    (
-                        str(item.get("lang", "EN")).upper(),
-                        str(item["lemma"]).strip().lower(),
-                        str(item["pos"]),
-                        str(item["form_tag"]),
-                        str(item["inflected"]).strip().lower(),
-                    ),
-                )
-
-            for item in (*cx_en, *cx_vi):
-                lang_up = _validate_lang(str(item["lang"]))
-                status = _validate_status(str(item.get("status", "SEED")))
-                pat = item["pattern"] if "pattern" in item else json.loads(item["pattern_json"])
-                tmpl = (
-                    item["frame_template"]
-                    if "frame_template" in item
-                    else json.loads(item["frame_template_json"])
-                )
-                self.conn.execute(
-                    """
-                    INSERT INTO main.constructions (
-                        construction_id, lang, intent, name, pattern_json,
-                        frame_template_json, priority, status, mdl_gain, usage_count
-                    )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(construction_id) DO UPDATE SET
-                        lang = excluded.lang,
-                        intent = excluded.intent,
-                        name = excluded.name,
-                        pattern_json = excluded.pattern_json,
-                        frame_template_json = excluded.frame_template_json,
-                        priority = excluded.priority,
-                        status = excluded.status,
-                        mdl_gain = excluded.mdl_gain
-                    """,
-                    (
-                        str(item["construction_id"]),
-                        lang_up,
-                        str(item["intent"]),
-                        normalize_vi_nfc(str(item["name"])),
-                        _json_dumps(_nfc_recursive(list(pat))),
-                        _json_dumps(_nfc_recursive(dict(tmpl))),
-                        float(item.get("priority", 1.0)),
-                        status,
-                        float(item.get("mdl_gain", 0.0)),
-                        int(item.get("usage_count", 0)),
-                    ),
-                )
-
-            for item in wrappers:
-                lang_up = _validate_lang(str(item["lang"]))
-                pos_up = str(item["position"]).upper()
-                if pos_up not in VALID_WRAPPER_POSITIONS:
-                    raise ValueError(f"Invalid wrapper position {pos_up!r}")
-                status = _validate_status(str(item.get("status", "SEED")))
-                intents = (
-                    item.get("allowed_intents", ())
-                    if "allowed_intents" in item
-                    else json.loads(item.get("allowed_intents_json", "[]"))
-                )
-                self.conn.execute(
-                    """
-                    INSERT INTO main.pragmatic_wrappers (
-                        wrapper_id, lang, position, prefix_text, suffix_text,
-                        nuance_tag, nuance_vec_ref, allowed_intents_json, priority, status
-                    )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(wrapper_id) DO UPDATE SET
-                        lang = excluded.lang,
-                        position = excluded.position,
-                        prefix_text = excluded.prefix_text,
-                        suffix_text = excluded.suffix_text,
-                        nuance_tag = excluded.nuance_tag,
-                        nuance_vec_ref = excluded.nuance_vec_ref,
-                        allowed_intents_json = excluded.allowed_intents_json,
-                        priority = excluded.priority,
-                        status = excluded.status
-                    """,
-                    (
-                        str(item["wrapper_id"]),
-                        lang_up,
-                        pos_up,
-                        normalize_vi_nfc(str(item.get("prefix_text", ""))),
-                        normalize_vi_nfc(str(item.get("suffix_text", ""))),
-                        str(item["nuance_tag"]),
-                        int(item.get("nuance_vec_ref", 0)),
-                        _json_dumps([str(i) for i in intents]),
-                        float(item.get("priority", 1.0)),
-                        status,
-                    ),
-                )
-
-            for item in collocs:
-                lang_up = _validate_lang(str(item["lang"]))
-                status = _validate_status(str(item.get("status", "SEED")))
-                self.conn.execute(
-                    """
-                    INSERT INTO main.collocations (
-                        lang, head_id, dep_id, rel_type, surface_hint, score, status
-                    )
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(lang, head_id, dep_id, rel_type) DO UPDATE SET
-                        surface_hint = excluded.surface_hint,
-                        score = excluded.score,
-                        status = excluded.status
-                    """,
-                    (
-                        lang_up,
-                        str(item["head_id"]),
-                        str(item["dep_id"]),
-                        str(item.get("rel_type", "COLLOC")),
-                        normalize_vi_nfc(str(item.get("surface_hint", ""))),
-                        float(item.get("score", 1.0)),
-                        status,
-                    ),
-                )
-
-        self._bump_graph_version()
-        return {
-            "concepts": len(concepts),
-            "concept_relations": len(seen_relations),
-            "lexicon_en": len(lex_en),
-            "lexicon_vi": len(lex_vi),
-            "morphology_irregular": len(morph_en),
-            "constructions_en": len(cx_en),
-            "constructions_vi": len(cx_vi),
-            "constructions": len(cx_en) + len(cx_vi),
-            "pragmatic_wrappers": len(wrappers),
-            "collocations": len(collocs),
-        }
+        return load_seed_dir_impl(
+            self,
+            seed_dir,
+            validate_status=_validate_status,
+            validate_lang=_validate_lang,
+            valid_wrapper_positions=VALID_WRAPPER_POSITIONS,
+        )

@@ -7,7 +7,6 @@ serialization, slot permutation, and exact graph isomorphism.
 
 from __future__ import annotations
 
-import functools
 import re
 from collections import Counter, defaultdict
 from collections.abc import Callable, Mapping, Sequence
@@ -17,24 +16,20 @@ from typing import Any
 
 import numpy as np
 
-from src.config import ModelConfig, load_model_config
+from src.config import get_default_model_config
+from src.utils import is_strict_int, parse_enum, parse_metadata
 
 # ---------------------------------------------------------------------------
 # Cached defaults derived from configs/model.yaml via src/config.py
 # ---------------------------------------------------------------------------
 
 
-@functools.lru_cache(maxsize=1)
-def _default_model_config() -> ModelConfig:
-    return load_model_config()
-
-
 def _default_max_entity_slots() -> int:
-    return _default_model_config().structure.max_entity_slots
+    return get_default_model_config().structure.max_entity_slots
 
 
 def _default_concept_vec_dim() -> int:
-    cfg = _default_model_config()
+    cfg = get_default_model_config()
     return cfg.presets[cfg.active.preset].concept_vec_dim
 
 
@@ -181,10 +176,14 @@ class EdgeType(IntEnum):
     ARG_2 = 59
     ARG_3 = 60
 
+    # NL / World container lock relation (appended at 61 to preserve enum IDs 0..60)
+    LOCKED_BY = 61
 
-if len(EdgeType) > 63:
+
+if max(int(edge) for edge in EdgeType) >= 63:
     raise RuntimeError(
-        f"EdgeType count {len(EdgeType)} exceeds 63-bit signed int64 E_mask capacity"
+        f"Max EdgeType value {max(int(edge) for edge in EdgeType)} exceeds "
+        "63-bit signed int64 E_mask capacity"
     )
 
 
@@ -344,26 +343,8 @@ def is_arbitrary_var_name(name: str) -> bool:
 # ---------------------------------------------------------------------------
 
 
-def _is_strict_int(val: Any) -> bool:
-    return isinstance(val, int) and not isinstance(val, bool)
-
-
-def _parse_enum[E: IntEnum](enum_cls: type[E], raw: Any, field_name: str) -> E:
-    if isinstance(raw, enum_cls):
-        return raw
-    if isinstance(raw, str):
-        try:
-            return enum_cls[raw]
-        except KeyError as exc:
-            raise ValueError(f"Unknown {enum_cls.__name__} name for {field_name}: {raw!r}") from exc
-    if _is_strict_int(raw):
-        try:
-            return enum_cls(raw)
-        except ValueError as exc:
-            raise ValueError(
-                f"Unknown {enum_cls.__name__} value for {field_name}: {raw!r}"
-            ) from exc
-    raise ValueError(f"Invalid {enum_cls.__name__} for {field_name}: {raw!r}")
+_is_strict_int = is_strict_int
+_parse_enum = parse_enum
 
 
 def _to_numpy(arr: Any) -> np.ndarray:
@@ -506,22 +487,7 @@ class BinGraph:
         for idx, item in enumerate(nodes_raw):
             if not isinstance(item, Mapping):
                 raise ValueError(f"nodes[{idx}] must be a mapping")
-            meta_raw = item.get("metadata", ())
-            if isinstance(meta_raw, Mapping):
-                meta = tuple((str(k), str(v)) for k, v in meta_raw.items())
-            elif isinstance(meta_raw, Sequence) and not isinstance(meta_raw, (str, bytes)):
-                pairs: list[tuple[str, str]] = []
-                for p_idx, pair in enumerate(meta_raw):
-                    if (
-                        not isinstance(pair, Sequence)
-                        or isinstance(pair, (str, bytes))
-                        or len(pair) != 2
-                    ):
-                        raise ValueError(f"nodes[{idx}].metadata[{p_idx}] must be a 2-item pair")
-                    pairs.append((pair[0], pair[1]))
-                meta = tuple(pairs)
-            else:
-                raise ValueError(f"nodes[{idx}].metadata must be a sequence of [key, value] pairs")
+            meta = parse_metadata(item.get("metadata", ()), f"nodes[{idx}].metadata")
             if "slot_id" not in item:
                 raise ValueError(f"nodes[{idx}] missing required key 'slot_id'")
             nodes.append(
@@ -1148,6 +1114,152 @@ def _component_signature(
     return (len(comp), edge_total, node_hist, tuple(sorted(edge_hist_cnt.items())))
 
 
+def _ego_refine_pair(
+    nodes1: Sequence[int],
+    nodes2: Sequence[int],
+    rc1: dict[int, int],
+    rc2: dict[int, int],
+    adj1_out: dict[int, dict[int, _EdgeMultiset]],
+    adj1_in: dict[int, dict[int, _EdgeMultiset]],
+    adj2_out: dict[int, dict[int, _EdgeMultiset]],
+    adj2_in: dict[int, dict[int, _EdgeMultiset]],
+) -> tuple[dict[int, int], dict[int, int], bool] | None:
+    """Exact isomorphism-invariant 1-hop ego-graph WCC refinement for 1-WL-regular stalling.
+
+    Returns ``(new_c1, new_c2, did_split)`` or ``None`` if vertex ego invariants prove
+    the two colored induced subgraphs are non-isomorphic (e.g. Rook(4,4) vs Shrikhande).
+    """
+    set1 = set(nodes1)
+    set2 = set(nodes2)
+
+    def _nbr_wcc_sig(
+        nbrs: list[int],
+        colors: dict[int, int],
+        a_out: dict[int, dict[int, _EdgeMultiset]],
+        a_in: dict[int, dict[int, _EdgeMultiset]],
+    ) -> tuple[Any, ...]:
+        if len(nbrs) <= 1:
+            return (len(nbrs),)
+        comps = _weakly_connected_components(nbrs, a_out, a_in)
+        comp_sigs = sorted(_component_signature(c, colors, a_out) for c in comps)
+        return (len(nbrs), tuple(comp_sigs))
+
+    def _ego_key(
+        u: int,
+        vset: set[int],
+        colors: dict[int, int],
+        a_out: dict[int, dict[int, _EdgeMultiset]],
+        a_in: dict[int, dict[int, _EdgeMultiset]],
+    ) -> tuple[Any, ...]:
+        out_nbrs = [w for w in a_out[u] if w != u and w in vset]
+        in_nbrs = [w for w in a_in[u] if w != u and w in vset]
+        return (
+            colors[u],
+            _nbr_wcc_sig(out_nbrs, colors, a_out, a_in),
+            _nbr_wcc_sig(in_nbrs, colors, a_out, a_in),
+        )
+
+    old_count = len(set(rc1.values()))
+    palette: dict[Any, int] = {}
+    new1: dict[int, int] = {}
+    for u in nodes1:
+        k = _ego_key(u, set1, rc1, adj1_out, adj1_in)
+        col = palette.get(k)
+        if col is None:
+            col = len(palette)
+            palette[k] = col
+        new1[u] = col
+
+    new2: dict[int, int] = {}
+    for v in nodes2:
+        k = _ego_key(v, set2, rc2, adj2_out, adj2_in)
+        col = palette.get(k)
+        if col is None:
+            return None
+        new2[v] = col
+
+    if Counter(new1.values()) != Counter(new2.values()):
+        return None
+    return new1, new2, len(palette) > old_count
+
+
+def _try_complement_dense_pair(
+    nodes1: Sequence[int],
+    nodes2: Sequence[int],
+    adj1_out: dict[int, dict[int, _EdgeMultiset]],
+    adj2_out: dict[int, dict[int, _EdgeMultiset]],
+) -> (
+    tuple[
+        dict[int, dict[int, _EdgeMultiset]],
+        dict[int, dict[int, _EdgeMultiset]],
+        dict[int, dict[int, _EdgeMultiset]],
+        dict[int, dict[int, _EdgeMultiset]],
+    ]
+    | bool
+    | None
+):
+    """If one off-diagonal edge multiset exceeds 50% of ordered pairs, swap it with ``()``.
+
+    This bijection on off-diagonal edge labels preserves exact isomorphism while strictly
+    reducing edge count and disconnecting dense graph joins (e.g. ``K_32``, ``join(R, S)``).
+    Returns ``False`` on immediate count mismatch, ``None`` if not dense, or complemented
+    ``(c1_out, c1_in, c2_out, c2_in)``.
+    """
+    n = len(nodes1)
+    total_pairs = n * (n - 1)
+    if n < 4 or total_pairs == 0:
+        return None
+
+    set1 = set(nodes1)
+    label_counts1: Counter[_EdgeMultiset] = Counter()
+    for u in nodes1:
+        for v, et in adj1_out[u].items():
+            if v != u and v in set1:
+                label_counts1[et] += 1
+    if not label_counts1:
+        return None
+    dom_et, dom_cnt1 = label_counts1.most_common(1)[0]
+    if dom_cnt1 * 2 <= total_pairs:
+        return None
+
+    set2 = set(nodes2)
+    dom_cnt2 = 0
+    for u in nodes2:
+        for v, et in adj2_out[u].items():
+            if v != u and v in set2 and et == dom_et:
+                dom_cnt2 += 1
+    if dom_cnt2 != dom_cnt1:
+        return False
+
+    def _build_comp(
+        nodes: Sequence[int],
+        a_out: dict[int, dict[int, _EdgeMultiset]],
+    ) -> tuple[dict[int, dict[int, _EdgeMultiset]], dict[int, dict[int, _EdgeMultiset]]]:
+        c_out: dict[int, dict[int, _EdgeMultiset]] = {u: {} for u in nodes}
+        c_in: dict[int, dict[int, _EdgeMultiset]] = {u: {} for u in nodes}
+        for u in nodes:
+            src_map = a_out[u]
+            loop = src_map.get(u)
+            if loop:
+                c_out[u][u] = loop
+                c_in[u][u] = loop
+            for v in nodes:
+                if v == u:
+                    continue
+                et = src_map.get(v)
+                if et is None:
+                    c_out[u][v] = dom_et
+                    c_in[v][u] = dom_et
+                elif et != dom_et:
+                    c_out[u][v] = et
+                    c_in[v][u] = et
+        return c_out, c_in
+
+    c1_out, c1_in = _build_comp(nodes1, adj1_out)
+    c2_out, c2_in = _build_comp(nodes2, adj2_out)
+    return c1_out, c1_in, c2_out, c2_in
+
+
 def _subgraphs_isomorphic(
     nodes1: Sequence[int],
     nodes2: Sequence[int],
@@ -1266,8 +1378,29 @@ def _subgraphs_isomorphic(
                     counts[matched_idx] -= 1
         return True
 
-    # Single connected remaining component: individualize one vertex from smallest non-singleton
-    # color class (MRV, tie-broken by highest induced degree) with exact twin/orbit pruning.
+    # Single connected remaining component:
+    # (a) Complement-switch dense components (strictly decreases off-diagonal edge count
+    #     and exposes disconnected components in graph joins like K_32 / join(Rook, Shrikhande)).
+    comp_res = _try_complement_dense_pair(rem1, rem2, adj1_out, adj2_out)
+    if comp_res is False:
+        return False
+    if comp_res is not None:
+        c1_out, c1_in, c2_out, c2_in = comp_res
+        return _subgraphs_isomorphic(rem1, rem2, rc1, rc2, c1_out, c1_in, c2_out, c2_in)
+
+    # (b) Exact 1-hop ego-graph WCC refinement breaks strongly regular 1-WL ties immediately.
+    if len(rem1) >= 6:
+        ego = _ego_refine_pair(rem1, rem2, rc1, rc2, adj1_out, adj1_in, adj2_out, adj2_in)
+        if ego is None:
+            return False
+        ec1, ec2, did_split = ego
+        if did_split:
+            return _subgraphs_isomorphic(
+                rem1, rem2, ec1, ec2, adj1_out, adj1_in, adj2_out, adj2_in
+            )
+
+    # (c) Individualize one vertex from smallest non-singleton color class (MRV, tie-broken
+    #     by highest induced degree) with exact twin/orbit pruning.
     rem1_set = set(rem1)
     rem2_set = set(rem2)
     rem_buckets1: dict[int, list[int]] = defaultdict(list)

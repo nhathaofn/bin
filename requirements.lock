@@ -1,4 +1,4 @@
-﻿# Verified exact package versions for bin on NHATHAO (Windows 11, CPython 3.13.18, CUDA 12.6).
+# Verified exact package versions for bin on NHATHAO (Windows 11, CPython 3.13.18, CUDA 12.6).
 # Generated via: uv pip freeze --python .\.venv\Scripts\python.exe (excluding editable bin).
 # PyTorch CUDA wheels come from: https://download.pytorch.org/whl/cu126
 

@@ -1803,3 +1803,324 @@ def test_m3_m4_m5_m6_replay_monotonic_ppr_math_query_plans_and_cache_freshness(
         assert store.get_replay_items(limit=-1) == []
         assert store.query_hop("A", limit=-1) == []
         assert store.hybrid_retrieve(seed_entities=("A",), top_k=-3) == []
+
+
+# ---------------------------------------------------------------------------
+# 16. Audit P0/P1/P2 regressions: embed spec, savepoints, epochs, ties, M3 Sleep
+# ---------------------------------------------------------------------------
+
+
+def test_p0_schema_meta_embed_spec_and_pack_validation(tmp_path: pathlib.Path) -> None:
+    cfg = _base_model_config()
+    bf16_cfg = dataclasses.replace(
+        cfg,
+        memory=dataclasses.replace(
+            cfg.memory,
+            retrieval=dataclasses.replace(cfg.memory.retrieval, embed_storage_dtype="bfloat16"),
+        ),
+    )
+    dim_128_preset = dataclasses.replace(cfg.presets["bin-base"], concept_vec_dim=128)
+    dim_128_cfg = dataclasses.replace(
+        cfg, presets={**cfg.presets, "bin-base": dim_128_preset}
+    )
+
+    sub = tmp_path / "p0_main"
+    base_p = sub / "base.db"
+    user_p = sub / "user.db"
+    with MemoryStore(base_p, user_p, model_config=cfg, preset_name="bin-base") as store:
+        assert store.get_embed_spec("base") == (64, "float16")
+        assert store.get_embed_spec("user") == (64, "float16")
+        pack_ok = store.safe_snapshot(tmp_path / "pack_ok.db", which="base")
+
+    # Same byte-width float16 -> bfloat16 mismatch MUST be rejected immediately on reopen.
+    with pytest.raises(ValueError, match="embed_storage_dtype"):
+        MemoryStore(base_p, user_p, model_config=bf16_cfg, preset_name="bin-base")
+    # Dimension mismatch MUST be rejected immediately on reopen (both base & user).
+    with pytest.raises(ValueError, match="concept_vec_dim"):
+        MemoryStore(base_p, user_p, model_config=dim_128_cfg, preset_name="bin-base")
+    with pytest.raises(ValueError, match="embed_storage_dtype"):
+        MemoryStore(tmp_path / "fresh_b.db", user_p, model_config=bf16_cfg, preset_name="bin-base")
+
+    # attach_pack rejects dtype mismatch, dim mismatch, missing schema_meta, and NULL embed spec.
+    with _make_store(tmp_path, "bf16_host", model_config=bf16_cfg, preset_name="bin-base") as s_bf:
+        with pytest.raises(ValueError, match="embed_storage_dtype"):
+            s_bf.attach_pack(pack_ok, alias="bad_dtype")
+
+    with _make_store(tmp_path, "d128_host", model_config=dim_128_cfg, preset_name="bin-base") as s_d:
+        with pytest.raises(ValueError, match="concept_vec_dim"):
+            s_d.attach_pack(pack_ok, alias="bad_dim")
+
+    no_meta_pack = tmp_path / "no_meta.db"
+    c_nm = sqlite3.connect(str(no_meta_pack))
+    try:
+        c_nm.execute("CREATE TABLE concepts (concept_id TEXT PRIMARY KEY)")
+        c_nm.commit()
+    finally:
+        c_nm.close()
+
+    null_spec_pack = tmp_path / "null_spec.db"
+    shutil.copy2(pack_ok, null_spec_pack)
+    c_ns = sqlite3.connect(str(null_spec_pack))
+    try:
+        c_ns.execute("UPDATE schema_meta SET embed_storage_dtype = NULL")
+        c_ns.commit()
+    finally:
+        c_ns.close()
+
+    with _make_store(tmp_path, "host_ok", model_config=cfg, preset_name="bin-base") as host:
+        with pytest.raises(ValueError, match="schema_meta"):
+            host.attach_pack(no_meta_pack, alias="no_meta")
+        with pytest.raises(ValueError, match="concept_vec_dim|embed_storage_dtype"):
+            host.attach_pack(null_spec_pack, alias="null_spec")
+        assert host.attached_packs == {}
+
+
+def test_p1_reentrant_transaction_and_epoch_cache_isolation(tmp_path: pathlib.Path) -> None:
+    cfg = _base_model_config()
+    d_c = cfg.presets["bin-base"].concept_vec_dim
+    qv = _unit_vec(d_c, 0)
+
+    with _make_store(tmp_path, "tx_epoch", model_config=cfg, preset_name="bin-base") as store:
+        # 1. Nested add_semantic_fact inside outer transaction MUST NOT prematurely commit.
+        with pytest.raises(RuntimeError, match="abort_outer"):
+            with store.transaction():
+                store.upsert_concept("CONCEPT:tx_outer", "ENTITY")
+                store.add_semantic_fact("CONCEPT:tx_outer", "AT_IN", "CONCEPT:room_a")
+                assert store.conn.in_transaction
+                raise RuntimeError("abort_outer")
+        assert store.get_concept("CONCEPT:tx_outer") is None
+        assert store.get_active_facts(src_id="CONCEPT:tx_outer") == []
+
+        # 2. Inner SAVEPOINT rollback preserves outer transaction work.
+        with store.transaction():
+            store.upsert_concept("CONCEPT:tx_keep", "ENTITY")
+            with pytest.raises(ValueError, match="abort_inner"):
+                with store.transaction():
+                    store.upsert_concept("CONCEPT:tx_drop", "ENTITY")
+                    raise ValueError("abort_inner")
+            assert store.conn.in_transaction
+        assert store.get_concept("CONCEPT:tx_keep") is not None
+        assert store.get_concept("CONCEPT:tx_drop") is None
+
+        # 3. _GraphCache stays intact across user_mem, lexicon, concept, and usage_count writes.
+        store.add_semantic_fact("ENTITY:a", "AT_IN", "ENTITY:b", embed=qv)
+        store.upsert_construction(
+            "CX_TEST_1", "EN", "ASSERT", "test", [{"kind": "literal", "text": "ok"}], {}
+        )
+        _ = store.hybrid_retrieve(seed_entities=("ENTITY:a",), query_embed=qv, top_k=5)
+        cache_before = store._get_graph_cache(
+            active_only=True, include_packs=True, include_ontology=False
+        )
+        ke_before = store.knowledge_epoch
+
+        store.upsert_session("sess_iso", active_lang="EN")
+        store.append_working_turn("sess_iso", "user", "EN", "hello", tick=1)
+        ep_id = store.add_episode("EN", "hello", output_text="hi", session_id="sess_iso", tick=1)
+        store.add_correction("EN", "bad", "good", session_id="sess_iso", episode_id=ep_id, tick=2)
+        store.add_replay_item({"x": 1}, episode_id=ep_id, bucket="new", surprise_score=0.4)
+        assert store.increment_construction_usage("CX_TEST_1", delta=3) == 3
+
+        # Neither _GraphCache nor knowledge_epoch changed for user_mem / usage_count writes!
+        assert store.knowledge_epoch == ke_before
+        cache_after_user = store._get_graph_cache(
+            active_only=True, include_packs=True, include_ontology=False
+        )
+        assert cache_after_user is cache_before
+
+        # Concept & lexicon writes bump knowledge_epoch, NOT _GraphCache!
+        store.upsert_concept("CONCEPT:iso_c", "ENTITY")
+        ke_after_c = store.knowledge_epoch
+        assert ke_after_c != ke_before
+        store.upsert_lexicon_en("isoword", "isoword", "NOUN", "CONCEPT:iso_c")
+        assert store.knowledge_epoch != ke_after_c
+        assert (
+            store._get_graph_cache(active_only=True, include_packs=True, include_ontology=False)
+            is cache_before
+        )
+
+        # Semantic fact write invalidates _GraphCache, NOT knowledge_epoch!
+        ke_before_fact = store.knowledge_epoch
+        store.add_semantic_fact("ENTITY:c", "AT_IN", "ENTITY:d", embed=qv)
+        assert store.knowledge_epoch == ke_before_fact
+        assert (
+            store._get_graph_cache(active_only=True, include_packs=True, include_ontology=False)
+            is not cache_before
+        )
+
+        # Raw SQL write to lexicon_vi still bumps knowledge_epoch via TEMP trigger.
+        ke_raw = store.knowledge_epoch
+        store.conn.execute(
+            "INSERT INTO main.lexicon_vi (surface, surface_no_accent, pos, concept_id) "
+            "VALUES ('thử', 'thu', 'VERB', 'CONCEPT:iso_c')"
+        )
+        store.conn.commit()
+        assert store.knowledge_epoch != ke_raw
+
+
+def test_p1_deterministic_tie_break_over_20k_and_ppr_parity(tmp_path: pathlib.Path) -> None:
+    cfg = _base_model_config()
+    d_c = cfg.presets["bin-base"].concept_vec_dim
+    with _make_store(tmp_path, "ties_20k", model_config=cfg, preset_name="bin-base") as store:
+        with store.transaction():
+            store.conn.executemany(
+                "INSERT INTO main.semantic_facts "
+                "(src_id, rel_type, dst_id, fact_kind, polarity, confidence, "
+                "valid_from_tick, valid_to_tick, conflict_flag, status, source) "
+                "VALUES (?, 'AT_IN', ?, 'TRANSIENT', 1, 1.0, 0, NULL, 0, 'VERIFIED', 'tie')",
+                [(f"ENTITY:src_{i:05d}", f"ENTITY:dst_{i:05d}") for i in range(20_005)],
+            )
+        # All 20,005 tied at score=0.0 -> deterministic fact_id 1..12.
+        zero_hits = store.hybrid_retrieve(seed_entities=("ENTITY:missing",), top_k=12)
+        assert [h.fact_id for h in zero_hits] == list(range(1, 13))
+
+        # 50-way identical non-zero vector tie (fact_ids 100..149) -> exact 100..111.
+        v_same = np.ones(d_c, dtype=np.float32) / math.sqrt(d_c)
+        b_same = pack_embed(v_same, dim=d_c, dtype="float16")
+        with store.transaction():
+            store.conn.executemany(
+                "UPDATE main.semantic_facts SET embed = ? WHERE fact_id = ?",
+                [(b_same, fid) for fid in range(100, 150)],
+            )
+        vec_hits = store.hybrid_retrieve(seed_entities=(), query_embed=v_same, top_k=12)
+        assert [h.fact_id for h in vec_hits] == list(range(100, 112))
+
+    # Sparse-frontier PPR matches brute-force dense bincount PPR within tolerance (incl. dangling).
+    with _make_store(tmp_path, "ppr_ref", model_config=cfg, preset_name="bin-base") as store:
+        edges = [("S", "A", 1.0), ("A", "B", 0.8), ("B", "C", 0.5), ("A", "D", 0.0)]
+        for s_id, d_id, conf in edges:
+            store.add_semantic_fact(s_id, "LINK", d_id, confidence=conf, exclusive=False)
+        # Add disconnected noise components so active frontier stays sparse.
+        with store.transaction():
+            store.conn.executemany(
+                "INSERT INTO main.semantic_facts "
+                "(src_id, rel_type, dst_id, fact_kind, confidence, status, source) "
+                "VALUES (?, 'LINK', ?, 'DEFINITIONAL', 1.0, 'VERIFIED', 'noise')",
+                [(f"N_{i}", f"M_{i}") for i in range(300)],
+            )
+        hits = store.hybrid_retrieve(seed_entities=("S",), top_k=10)
+        cache = store._get_graph_cache(active_only=True, include_packs=True, include_ontology=False)
+        damping = float(store.retrieval_config.ppr_damping)
+        s_vec = np.zeros(cache.n_nodes, dtype=np.float64)
+        s_vec[cache.node_to_idx["S"]] = 1.0
+        p = s_vec.copy()
+        for _ in range(int(store.retrieval_config.ppr_iters)):
+            prop = np.bincount(cache.edge_dst, weights=p[cache.edge_src] * cache.trans_w, minlength=cache.n_nodes)
+            dm = float(p[cache.dangling_idx].sum()) if cache.dangling_idx.size else 0.0
+            p = (1.0 - damping) * s_vec + damping * (prop + dm * s_vec)
+        raw_ref = 0.5 * (p[cache.src_idx] + p[cache.dst_idx]) * cache.conf_weight_arr
+        norm_ref = (raw_ref / float(raw_ref.max())).astype(np.float32)
+        ref_by_id = {cache.fact_ids[i]: float(norm_ref[i]) for i in range(cache.n_facts)}
+        for h in hits:
+            assert h.ppr_score == pytest.approx(ref_by_id[h.fact_id], abs=1e-5)
+
+
+def test_p1_m3_sleep_apis_indexes_lang_guards_and_seed_polish(tmp_path: pathlib.Path) -> None:
+    import src.memory as mem_pkg
+    import src.memory.store as store_mod
+
+    # Gói 3 backward-compatible re-export parity.
+    assert set(mem_pkg.__all__).issubset(set(store_mod.__all__))
+    for sym in store_mod.__all__:
+        assert hasattr(store_mod, sym)
+
+    # pack_logits / unpack_logits default dtype from config when dtype=None.
+    arr = np.linspace(-2.0, 2.0, 8, dtype=np.float32).reshape(2, 4)
+    blob, shp, dt_used = pack_logits(arr)
+    assert dt_used == "float16"
+    assert np.allclose(unpack_logits(blob, shp), arr, atol=1e-2)
+
+    cfg = _base_model_config()
+    with _make_store(tmp_path, "m3_sleep", model_config=cfg, preset_name="bin-base") as store:
+        # Titans surprise_momentum EMA smoothing.
+        assert store.smooth_surprise(1.0, 0.2) == pytest.approx(
+            cfg.memory.surprise_momentum * 0.2 + (1.0 - cfg.memory.surprise_momentum) * 1.0
+        )
+
+        # Populate buckets for 40/40/20 sample_replay_mix (batch_size=10 -> 4, 4, 2).
+        new_ids = [
+            store.add_replay_item(
+                {"b": "new", "i": i}, bucket="new", level=2, surprise_score=0.5 + 0.1 * i, created_tick=i
+            )
+            for i in range(4)
+        ]
+        corr_id = store.add_replay_item(
+            {"b": "corr"}, bucket="correction", level=2, surprise_score=1.0, prev_surprise=0.2, created_tick=5
+        )
+        for i in range(6):
+            store.add_replay_item(
+                {"b": "mw2", "i": i}, bucket="mini_world", level=2, surprise_score=0.3 + 0.05 * i, created_tick=i
+            )
+        for i in range(4):
+            store.add_replay_item(
+                {"b": "rev", "i": i}, bucket="review", level=0, surprise_score=0.4, created_tick=i
+            )
+        batch_a = store.sample_replay_mix(10, current_level=2, seed=42)
+        batch_b = store.sample_replay_mix(10, current_level=2, seed=42)
+        assert [x["item_id"] for x in batch_a] == [x["item_id"] for x in batch_b]
+        assert len({x["item_id"] for x in batch_a}) == 10
+        assert sum(1 for x in batch_a if x["bucket"] in {"new", "correction"}) == 4
+        assert sum(1 for x in batch_a if x["bucket"] == "mini_world" and x["level"] == 2) == 4
+        assert sum(1 for x in batch_a if x["bucket"] == "review") == 2
+
+        # update_replay_priority & archive_replay_items.
+        new_prio = store.update_replay_priority(corr_id, surprise_score=2.0, use_momentum=True)
+        assert new_prio > 0.0
+        assert store.archive_replay_items(new_ids[:2]) == 2
+        assert len(store.get_replay_items(bucket="new")) == 2
+        assert len(store.get_replay_items(bucket="new", include_archived=True)) == 4
+
+        # mark_correction_applied & archive_episodes.
+        ep1 = store.add_episode("EN", "a", session_id="s_m3", tick=1)
+        ep2 = store.add_episode("VI", "b", session_id="s_m3", tick=5)
+        cid1 = store.add_correction("EN", "x", "y", session_id="s_m3", episode_id=ep1, tick=2)
+        assert store.mark_correction_applied(cid1) == 1
+        assert store.get_corrections(applied=True)[0]["correction_id"] == cid1
+        assert store.archive_episodes(session_id="s_m3", max_tick=2) == 1
+        assert [e["episode_id"] for e in store.get_episodes(session_id="s_m3")] == [ep2]
+
+        # P2 lang validation on Tier 1/3 methods.
+        with pytest.raises(ValueError, match="lang"):
+            store.upsert_session("bad_s", active_lang="FR")
+        with pytest.raises(ValueError, match="lang"):
+            store.append_working_turn("s_m3", "user", "DE", "hallo")
+        with pytest.raises(ValueError, match="lang"):
+            store.add_episode("JP", "hi")
+        with pytest.raises(ValueError, match="lang"):
+            store.get_episodes(lang="ES")
+
+        # P1 tuned indexes visible in EXPLAIN QUERY PLAN.
+        src_plan = " | ".join(
+            str(r[3])
+            for r in store.conn.execute(
+                "EXPLAIN QUERY PLAN SELECT * FROM main.semantic_facts WHERE source = 'mini_world'"
+            ).fetchall()
+        )
+        assert "idx_semantic_facts_source" in src_plan
+        dep_plan = " | ".join(
+            str(r[3])
+            for r in store.conn.execute(
+                "EXPLAIN QUERY PLAN SELECT * FROM main.collocations WHERE dep_id = 'CONCEPT:apple'"
+            ).fetchall()
+        )
+        assert "idx_collocations_dep" in dep_plan
+        ep_plan = " | ".join(
+            str(r[3])
+            for r in store.conn.execute(
+                "EXPLAIN QUERY PLAN SELECT * FROM user_mem.episodes "
+                "WHERE archived = 0 AND session_id = 's_m3' ORDER BY tick DESC, episode_id DESC"
+            ).fetchall()
+        )
+        assert "idx_episodes_archived_session_tick" in ep_plan
+        assert "TEMP B-TREE" not in ep_plan
+
+    # P2 lexicon_vi.json: zero duplicate sense_rank per surface & all multi-syllable marked compound.
+    lex_vi = json.loads((SEED_DIR / "lexicon_vi.json").read_text(encoding="utf-8"))
+    ranks_by_surf: dict[str, list[int]] = {}
+    for row in lex_vi:
+        surf = str(row["surface"]).lower()
+        ranks_by_surf.setdefault(surf, []).append(int(row["sense_rank"]))
+        if " " in surf:
+            assert (row.get("features") or {}).get("compound") is True, f"Missing compound flag: {surf!r}"
+    for surf, ranks in ranks_by_surf.items():
+        assert len(ranks) == len(set(ranks)), f"Duplicate sense_rank on VI surface {surf!r}: {ranks}"
+

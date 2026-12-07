@@ -78,8 +78,15 @@ def main() -> int:
 
     cuda_ok = torch.cuda.is_available()
     print(f"CUDA avail   : {cuda_ok}")
-    for env_name in ("UV_CACHE_DIR", "PIP_CACHE_DIR", "TORCH_HOME", "TEMP"):
-        print(f"  {env_name:14s} = {os.environ.get(env_name, '<unset>')}")
+    for env_name in (
+        "UV_CACHE_DIR",
+        "UV_PYTHON_INSTALL_DIR",
+        "UV_TOOL_DIR",
+        "PIP_CACHE_DIR",
+        "TORCH_HOME",
+        "TEMP",
+    ):
+        print(f"  {env_name:22s} = {os.environ.get(env_name, '<unset>')}")
 
     # Verify SQLite WAL mode & Vietnamese UTF-8 NFC
     tmp_dir = pathlib.Path(paths_cfg.cache["tmp"])
@@ -87,11 +94,13 @@ def main() -> int:
     with tempfile.TemporaryDirectory(dir=tmp_dir) as td:
         db_file = pathlib.Path(td) / "wal_check.db"
         conn = sqlite3.connect(db_file)
-        mode = conn.execute("PRAGMA journal_mode=WAL;").fetchone()[0]
-        conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, txt TEXT);")
-        conn.execute("INSERT INTO t (txt) VALUES (?);", ("con mèo tiếng Việt NFC",))
-        val = conn.execute("SELECT txt FROM t;").fetchone()[0]
-        conn.close()
+        try:
+            mode = conn.execute("PRAGMA journal_mode=WAL;").fetchone()[0]
+            conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, txt TEXT);")
+            conn.execute("INSERT INTO t (txt) VALUES (?);", ("con mèo tiếng Việt NFC",))
+            val = conn.execute("SELECT txt FROM t;").fetchone()[0]
+        finally:
+            conn.close()
         if mode.lower() != "wal" or val != "con mèo tiếng Việt NFC":
             raise RuntimeError(f"SQLite WAL/UTF-8 check failed: mode={mode}, val={val!r}")
     print("SQLite WAL   : OK (UTF-8 Vietnamese verified)")
@@ -150,8 +159,14 @@ def main() -> int:
         f"stage={eff.loss_stage_name} sleep={eff.sleep_schedule_name}"
     )
 
+    requested_profile = args.profile or model_cfg.active.hardware_profile
+    explicit_cpu = (
+        requested_profile != "auto"
+        and requested_profile in model_cfg.hardware_profiles
+        and model_cfg.hardware_profiles[requested_profile].device == "cpu"
+    )
     if eff.device_type != "cuda":
-        if args.allow_cpu or hw.device == "cpu":
+        if args.allow_cpu or explicit_cpu:
             print("CPU mode     : OK (skipping CUDA smoke test)")
             return 0
         print("ERROR: CUDA unavailable! Pass --allow-cpu for CPU-only check.", file=sys.stderr)

@@ -10,16 +10,15 @@ Follows the §4.2 Tensor Contract in ``docs/AI_RESEARCH_FOUNDATIONS.md``:
 
 from __future__ import annotations
 
-import functools
-import unicodedata
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal, overload
 
 import numpy as np
 
-from src.config import ModelConfig, auto_select_hardware_profile, load_model_config
+from src.config import auto_select_hardware_profile, get_default_model_config
 from src.representation.graph import Lang, PosTag
+from src.utils import is_strict_int, normalize_nfc, strip_vi_accents
 
 # ---------------------------------------------------------------------------
 # Byte vocabulary & lattice constants (§4.2 Tensor Contract)
@@ -33,31 +32,24 @@ BYTE_VOCAB_SIZE: int = 259
 
 MAX_LATTICE_CANDIDATES: int = 3
 
-_VI_STROKE_TRANSLATE = str.maketrans({"đ": "d", "Đ": "D"})
-
 
 # ---------------------------------------------------------------------------
 # Cached config helpers (always read via src/config.py)
 # ---------------------------------------------------------------------------
 
 
-@functools.lru_cache(maxsize=1)
-def _default_model_config() -> ModelConfig:
-    return load_model_config()
-
-
 def _default_max_oov_bytes() -> int:
-    return _default_model_config().structure.max_oov_bytes
+    return get_default_model_config().structure.max_oov_bytes
 
 
 def _default_concept_vec_dim() -> int:
-    cfg = _default_model_config()
+    cfg = get_default_model_config()
     return cfg.presets[cfg.active.preset].concept_vec_dim
 
 
 def default_max_surface_len(profile_name: str | None = None) -> int:
     """Return ``max_surface_len`` from the requested or default hardware profile in config."""
-    cfg = _default_model_config()
+    cfg = get_default_model_config()
     name = profile_name or cfg.active.hardware_profile
     if name == "auto":
         name = auto_select_hardware_profile(cfg.hardware_profiles, cuda_available=False)
@@ -66,30 +58,39 @@ def default_max_surface_len(profile_name: str | None = None) -> int:
     return cfg.hardware_profiles[name].max_surface_len
 
 
-def _is_strict_int(val: Any) -> bool:
-    return isinstance(val, int) and not isinstance(val, bool)
-
-
-# ---------------------------------------------------------------------------
-# Unicode NFC & Vietnamese accent helpers
-# ---------------------------------------------------------------------------
-
-
-def normalize_nfc(text: str) -> str:
-    """Normalize *text* to Unicode Canonical Composition (NFC)."""
-    return unicodedata.normalize("NFC", text)
-
-
-def strip_vi_accents(text: str) -> str:
-    """Strip Vietnamese tone/diacritic marks while mapping ``đ -> d`` and ``Đ -> D``."""
-    decomposed = unicodedata.normalize("NFD", text)
-    no_marks = "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn")
-    return unicodedata.normalize("NFC", no_marks.translate(_VI_STROKE_TRANSLATE))
+_is_strict_int = is_strict_int
 
 
 # ---------------------------------------------------------------------------
 # UTF-8 byte stream encode / decode
 # ---------------------------------------------------------------------------
+
+
+def _fill_token_bytes(
+    dst: np.ndarray,
+    token: str,
+    c_byte: int,
+    *,
+    add_bos_eos: bool,
+) -> None:
+    """Fill a pre-zeroed ``[c_byte]`` ``int16`` row in place with normalized UTF-8 byte IDs."""
+    raw = normalize_nfc(token).encode("utf-8", errors="replace")
+    mapped = [UNK_ID if b == 0 else b for b in raw]
+    if add_bos_eos:
+        dst[0] = BOS_ID
+        if c_byte == 1:
+            return
+        if c_byte == 2:
+            dst[1] = EOS_ID
+            return
+        payload = mapped[: c_byte - 2]
+        if payload:
+            dst[1 : 1 + len(payload)] = payload
+        dst[1 + len(payload)] = EOS_ID
+    else:
+        payload = mapped[:c_byte]
+        if payload:
+            dst[: len(payload)] = payload
 
 
 def encode_token_bytes(
@@ -104,25 +105,7 @@ def encode_token_bytes(
         raise ValueError(f"max_oov_bytes must be an integer >= 1, got {c_byte!r}")
 
     arr = np.full((c_byte,), PAD_ID, dtype=np.int16)
-    raw = normalize_nfc(token).encode("utf-8", errors="replace")
-    mapped = [UNK_ID if b == 0 else b for b in raw]
-
-    if add_bos_eos:
-        arr[0] = BOS_ID
-        if c_byte == 1:
-            return arr
-        if c_byte == 2:
-            arr[1] = EOS_ID
-            return arr
-        payload = mapped[: c_byte - 2]
-        if payload:
-            arr[1 : 1 + len(payload)] = payload
-        arr[1 + len(payload)] = EOS_ID
-    else:
-        payload = mapped[:c_byte]
-        if payload:
-            arr[: len(payload)] = payload
-
+    _fill_token_bytes(arr, token, c_byte, add_bos_eos=add_bos_eos)
     return arr
 
 
@@ -151,11 +134,7 @@ def encode_sequence_bytes(
 
     n_valid = min(len(tokens), seq_len)
     for i in range(n_valid):
-        surf_bytes[i] = encode_token_bytes(
-            tokens[i],
-            max_oov_bytes=c_byte,
-            add_bos_eos=add_bos_eos,
-        )
+        _fill_token_bytes(surf_bytes[i], tokens[i], c_byte, add_bos_eos=add_bos_eos)
         surf_mask[i] = True
 
     return surf_bytes, surf_mask
@@ -370,6 +349,9 @@ class SurfaceAnalysis:
             raise ValueError(
                 f"surf_mask active count {active_count} must equal len(tokens)={len(self.tokens)}"
             )
+        self.surf_bytes.flags.writeable = False
+        self.surf_mask.flags.writeable = False
+        self.cand_closed_ids.flags.writeable = False
 
     @overload
     def build_cand_concept_vecs(

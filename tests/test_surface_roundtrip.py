@@ -1375,11 +1375,16 @@ def test_neural_first_frontend_static_audit() -> None:
         "to_bin_graph",
     )
 
-    # Build map of module-level functions across en_surface.py and vi_surface.py so we also audit
+    # Build map of module-level functions across all split frontend modules so we audit
     # EVERY module-level helper transitively reachable from either frontend (not just class bodies).
     module_trees = {
         rel: ast.parse((ROOT / rel).read_text(encoding="utf-8"))
-        for rel in ("src/representation/en_surface.py", "src/representation/vi_surface.py")
+        for rel in (
+            "src/representation/en_surface.py",
+            "src/representation/vi_surface.py",
+            "src/representation/surface_common.py",
+            "src/representation/en_morphology.py",
+        )
     }
     all_top_funcs: dict[str, ast.FunctionDef] = {}
     for tree in module_trees.values():
@@ -1621,8 +1626,8 @@ def test_full_roundtrip_over_all_seed_constructions_and_wrappers(seeded_store: M
 
 
 def test_goi_a_graph_frames_oov_regressions() -> None:
-    # M17: Phase-3 CPG positional edges & CODE_INTENTS.
-    assert len(EdgeType) == 61 <= 63
+    # M17: Phase-3 CPG positional edges & CODE_INTENTS (+ EdgeType.LOCKED_BY = 61).
+    assert len(EdgeType) == 62 <= 63
     cpg_new = {
         EdgeType.NEXT_SIBLING,
         EdgeType.ARG_0,
@@ -2556,3 +2561,280 @@ def test_m2_seed_patch_readiness(seeded_store: MemoryStore) -> None:
             ex = str(cx["frame_template"].get(key, ""))
             oovs = [t.text for t in fe.analyze(ex).tokens if t.is_oov]
             assert not oovs, f"{cx['construction_id']} example {ex!r} has OOV tokens: {oovs}"
+
+
+def test_wave1_locked_by_and_dense_isomorphism_speed() -> None:
+    """Verify EdgeType.LOCKED_BY=61 bitmask roundtrip and fast dense 32-node isomorphism."""
+    import time
+
+    assert int(EdgeType.LOCKED_BY) == 61
+    assert len(EdgeType) == 62
+    assert EdgeType.LOCKED_BY not in CODE_EDGE_TYPES
+    assert max(int(e) for e in EdgeType) < 63
+
+    g_lock = BinGraph(
+        domain=Domain.NL,
+        intent=Intent.ASSERT,
+        nodes=(
+            GraphNode(0, NodeKind.ENTITY, "CONCEPT:box"),
+            GraphNode(1, NodeKind.ENTITY, "CONCEPT:key"),
+        ),
+        edges=(GraphEdge(0, 1, EdgeType.LOCKED_BY),),
+    )
+    tensors = g_lock.to_tensors(max_entity_slots=4)
+    assert int(tensors["E_mask"][0, 1]) == (1 << 61)
+    assert int(tensors["E_mask"][0, 1]) > 0
+    g_back = BinGraph.from_tensors(
+        {
+            "node_mask": tensors["node_mask"],
+            "node_kind": tensors["node_kind"],
+            "node_modifier_bits": tensors["node_modifier_bits"],
+            "E_mask": tensors["E_mask"],
+            "query_mask": tensors["query_mask"],
+            "root_meta": tensors["root_meta"],
+        },
+        concept_ids={0: "CONCEPT:box", 1: "CONCEPT:key"},
+    )
+    assert graphs_isomorphic(g_lock, g_back)
+
+    def _mk_undir(n: int, pairs: list[tuple[int, int]]) -> BinGraph:
+        nodes = tuple(GraphNode(i, NodeKind.ENTITY, "CONCEPT:node") for i in range(n))
+        edges: list[GraphEdge] = []
+        for u, v in pairs:
+            edges.append(GraphEdge(u, v, EdgeType.AND))
+            edges.append(GraphEdge(v, u, EdgeType.AND))
+        return BinGraph(Domain.NL, Intent.ASSERT, nodes, tuple(edges))
+
+    rook_pairs = [
+        (i, j)
+        for i in range(16)
+        for j in range(i + 1, 16)
+        if divmod(i, 4)[0] == divmod(j, 4)[0] or divmod(i, 4)[1] == divmod(j, 4)[1]
+    ]
+    shrik_diffs = {(0, 1), (0, 3), (1, 0), (3, 0), (1, 1), (3, 3)}
+    shrik_pairs = [
+        (i, j)
+        for i in range(16)
+        for j in range(i + 1, 16)
+        if ((j // 4 - i // 4) % 4, (j % 4 - i % 4) % 4) in shrik_diffs
+    ]
+    g_rook = _mk_undir(16, rook_pairs)
+    g_shrik = _mk_undir(16, shrik_pairs)
+
+    def _join(a: BinGraph, b: BinGraph) -> BinGraph:
+        off = len(a.nodes)
+        nodes = a.nodes + tuple(
+            GraphNode(nd.slot_id + off, nd.kind, nd.concept_id) for nd in b.nodes
+        )
+        edges = list(a.edges) + [
+            GraphEdge(e.src + off, e.dst + off, e.edge_type) for e in b.edges
+        ]
+        for i in range(off):
+            for j in range(off, off + len(b.nodes)):
+                edges.append(GraphEdge(i, j, EdgeType.AND))
+                edges.append(GraphEdge(j, i, EdgeType.AND))
+        return BinGraph(Domain.NL, Intent.ASSERT, nodes, tuple(edges))
+
+    rr = _join(g_rook, g_rook)
+    rs = _join(g_rook, g_shrik)
+    perm = list(range(32))
+    perm.reverse()
+    rr_perm = permute_slots(rr, dict(enumerate(perm)), max_entity_slots=32)
+    rs_perm = permute_slots(rs, dict(enumerate(perm)), max_entity_slots=32)
+
+    t0 = time.perf_counter()
+    assert not graphs_isomorphic(g_rook, g_shrik)
+    assert not graphs_isomorphic(rr, rs_perm)
+    assert graphs_isomorphic(rr, rr_perm)
+    elapsed_s = time.perf_counter() - t0
+    assert elapsed_s < 1.0, f"Dense 32-node isomorphism regressed to {elapsed_s:.3f}s"
+
+
+def test_wave1_check_frame_hardening() -> None:
+    """Verify cycle guards, strict tuple validation, and connector-role EVENT_PRED rejection."""
+    # 1. Cyclic SemanticFrame must not hit RecursionError
+    f_cyc = SemanticFrame(intent=Intent.ASSERT, predicate="CONCEPT:run")
+    object.__setattr__(f_cyc, "sub_clauses", (SubClause(EdgeType.AND, f_cyc),))
+    viols = check_frame(f_cyc)
+    assert any("cyclic" in v.lower() for v in viols), viols
+    with pytest.raises(ValueError, match="[Cc]yclic"):
+        f_cyc.depth()
+
+    # 2. Strict tuple checks on pragmatic_tags / arguments / sub_clauses
+    f_str_tag = SemanticFrame(
+        intent=Intent.ASSERT,
+        predicate="CONCEPT:run",
+        pragmatic_tags="polite",  # type: ignore[arg-type]
+    )
+    assert any("pragmatic_tags" in v for v in check_frame(f_str_tag))
+    f_bad_args = SemanticFrame(
+        intent=Intent.ASSERT,
+        arguments=123,  # type: ignore[arg-type]
+    )
+    assert any("arguments" in v for v in check_frame(f_bad_args))
+    f_bad_subs = SemanticFrame(
+        intent=Intent.ASSERT,
+        sub_clauses=123,  # type: ignore[arg-type]
+    )
+    assert any("sub_clauses" in v for v in check_frame(f_bad_subs))
+
+    # 3. Clause-connector role targeting EVENT_PRED / CLAUSE must use sub_clauses
+    for kind in (NodeKind.EVENT_PRED, NodeKind.CLAUSE):
+        f_bad_conn = SemanticFrame(
+            intent=Intent.ASSERT,
+            predicate="CONCEPT:eat",
+            arguments=(FrameArgument(EdgeType.AND, FrameEntity("CONCEPT:sleep", kind=kind)),),
+        )
+        conn_viols = check_frame(f_bad_conn)
+        assert any("sub_clauses" in v for v in conn_viols), conn_viols
+
+
+def test_wave1_modals_morphology_numbers_readonly_and_cache(tmp_path: pathlib.Path) -> None:
+    """Verify stacked EN modals, comma numbers, morphology fixes, readonly arrays, and caching."""
+    import collections
+
+    base_db = tmp_path / "base.db"
+    user_db = tmp_path / "user.db"
+    with MemoryStore(base_db, user_db) as store:
+        store.load_seed_dir(SEED_DIR)
+        realizer = SurfaceRealizer(store)
+        en_fe = EnglishSurfaceFrontend(store)
+
+        # 1. Stacked modals (FUT | CAN -> "will be able to", FUT | MUST -> "will have to")
+        base_args = (
+            FrameArgument(EdgeType.AGENT, FrameEntity("CONCEPT:child", modifiers=int(ModifierFlag.DEF))),
+            FrameArgument(EdgeType.PATIENT, FrameEntity("CONCEPT:box", modifiers=int(ModifierFlag.DEF))),
+        )
+        f_fc = SemanticFrame(
+            Intent.ASSERT,
+            predicate="CONCEPT:open",
+            predicate_modifiers=int(ModifierFlag.FUT | ModifierFlag.CAN),
+            arguments=base_args,
+        )
+        assert realizer.realize(f_fc, lang=Lang.EN) == "The child will be able to open the box."
+        assert realizer.realize(f_fc, lang=Lang.VI) == "Đứa trẻ sẽ có thể mở cái hộp."
+
+        f_fc_neg = SemanticFrame(
+            Intent.ASSERT,
+            predicate="CONCEPT:open",
+            predicate_modifiers=int(ModifierFlag.FUT | ModifierFlag.CAN | ModifierFlag.NEG),
+            arguments=base_args,
+        )
+        assert (
+            realizer.realize(f_fc_neg, lang=Lang.EN)
+            == "The child will not be able to open the box."
+        )
+
+        f_fc_yn = SemanticFrame(
+            Intent.ASK_YN,
+            predicate="CONCEPT:open",
+            predicate_modifiers=int(ModifierFlag.FUT | ModifierFlag.CAN),
+            arguments=base_args,
+        )
+        assert realizer.realize(f_fc_yn, lang=Lang.EN) == "Will the child be able to open the box?"
+
+        f_fm = SemanticFrame(
+            Intent.ASSERT,
+            predicate="CONCEPT:open",
+            predicate_modifiers=int(ModifierFlag.FUT | ModifierFlag.MUST),
+            arguments=base_args,
+        )
+        assert realizer.realize(f_fm, lang=Lang.EN) == "The child will have to open the box."
+
+        # 2. Comma-formatted EN numbers tagged as PosTag.NUM (not OOV)
+        sa_num = en_fe.analyze("There are 1,000 cats.")
+        num_tok = next(t for t in sa_num.tokens if t.text == "1,000")
+        assert num_tok.pos_hint == PosTag.NUM
+        assert num_tok.is_oov is False
+
+        # 3. Read-only NumPy arrays on SurfaceAnalysis
+        assert sa_num.surf_bytes.flags.writeable is False
+        assert sa_num.surf_mask.flags.writeable is False
+        assert sa_num.cand_closed_ids.flags.writeable is False
+        with pytest.raises(ValueError):
+            sa_num.surf_bytes[0, 0] = 0
+
+        # 4. Morphology fixes (quizzes -> quiz, no duplicate box when store=None)
+        morph = EnglishMorphology(store=None)
+        assert morph.lemmatize("quizzes")[0][0] == "quiz"
+        box_lemmas = [lem for lem, _ in morph.lemmatize("boxes")]
+        assert box_lemmas == ["box"]
+
+        # 5. Epoch-stamped cache hit & invalidation on knowledge mutation
+        class _CountingEpochProxy:
+            def __init__(self, inner: MemoryStore) -> None:
+                self._inner = inner
+                self.epoch = 1
+                self.calls: collections.Counter[str] = collections.Counter()
+
+            @property
+            def knowledge_epoch(self) -> Any:
+                base_ep = getattr(self._inner, "knowledge_epoch", None)
+                return (self.epoch, base_ep)
+
+            def __getattr__(self, name: str) -> Any:
+                attr = getattr(self._inner, name)
+                if callable(attr):
+
+                    def _wrap(*args: Any, **kwargs: Any) -> Any:
+                        self.calls[name] += 1
+                        return attr(*args, **kwargs)
+
+                    return _wrap
+                return attr
+
+        proxy = _CountingEpochProxy(store)
+        en_fe_p = EnglishSurfaceFrontend(proxy)  # type: ignore[arg-type]
+        rz_p = SurfaceRealizer(proxy)  # type: ignore[arg-type]
+
+        # Cold analyze: at most 1 irregular lookup per unique word (7 unique words here!)
+        en_fe_p.analyze("The small cat is in the red box.")
+        assert proxy.calls["lookup_irregular_lemma"] == 7
+        proxy.calls.clear()
+        # Warm repeat: 0 SQLite lookups!
+        en_fe_p.analyze("The small cat is in the red box.")
+        assert sum(proxy.calls.values()) == 0
+
+        f_plain = SemanticFrame(
+            Intent.ASSERT,
+            predicate="CONCEPT:at_in",
+            arguments=(
+                FrameArgument(EdgeType.THEME, FrameEntity("CONCEPT:cat", modifiers=int(ModifierFlag.DEF))),
+                FrameArgument(EdgeType.LOCATION, FrameEntity("CONCEPT:box", modifiers=int(ModifierFlag.DEF))),
+            ),
+        )
+        rz_p.realize(f_plain, lang=Lang.EN)
+        # Early return skips get_pragmatic_wrappers completely when no wrappers requested
+        assert proxy.calls["get_pragmatic_wrappers"] == 0
+        proxy.calls.clear()
+        # Warm realize: 0 SQLite lookups!
+        rz_p.realize(f_plain, lang=Lang.EN)
+        assert sum(proxy.calls.values()) == 0
+
+        # Mutate knowledge epoch -> cache invalidates immediately and re-queries
+        proxy.epoch = 2
+        rz_p.realize(f_plain, lang=Lang.EN)
+        assert proxy.calls["get_constructions"] == 1
+
+        # Also test live MemoryStore mutation invalidation when store exposes knowledge_epoch
+        if hasattr(store, "knowledge_epoch"):
+            assert en_fe.analyze("quxblor").tokens[0].is_oov is True
+            store.upsert_concept("CONCEPT:quxblor_test", onto_type="OBJECT", gloss_en="quxblor")
+            store.upsert_lexicon_en(
+                surface="quxblor",
+                lemma="quxblor",
+                pos="NOUN",
+                concept_id="CONCEPT:quxblor_test",
+                status="VERIFIED",
+            )
+            after_an = en_fe.analyze("quxblor")
+            assert after_an.tokens[0].is_oov is False
+            assert after_an.tokens[0].candidates[0].concept_id == "CONCEPT:quxblor_test"
+
+    # 6. Module split hygiene: zero imports from en_surface inside vi_surface.py
+    vi_tree = ast.parse((ROOT / "src/representation/vi_surface.py").read_text(encoding="utf-8"))
+    for node in ast.walk(vi_tree):
+        if isinstance(node, ast.ImportFrom) and node.module:
+            assert "en_surface" not in node.module, f"Unexpected import from {node.module}"
+    assert en_surface_mod.SurfaceRealizer is SurfaceRealizer
+    assert vi_surface_mod.SurfaceRealizer is SurfaceRealizer
