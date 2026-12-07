@@ -39,6 +39,8 @@
       {"kind": "neg", "style": "en_do_not", "optional": true},
       {"kind": "pred", "pos": "VERB", "agree_role": "AGENT", "form": "finite", "optional": false},
       {"kind": "slot", "role": "THEME", "pos": "NP", "optional": false, "classifier": "none"},
+      {"kind": "literal", "text": "into", "optional": true, "requires_role": "GOAL"},
+      {"kind": "slot", "role": "GOAL", "pos": "NP", "optional": true, "classifier": "none"},
       {"kind": "literal", "text": "in", "optional": true, "requires_role": "LOCATION"},
       {"kind": "slot", "role": "LOCATION", "pos": "NP", "optional": true, "classifier": "none"},
       {"kind": "literal", "text": "to", "optional": true, "requires_role": "RECIPIENT"},
@@ -46,7 +48,7 @@
     ],
     "frame_template": {
       "required_roles": ["AGENT", "THEME"],
-      "optional_roles": ["LOCATION", "RECIPIENT"],
+      "optional_roles": ["GOAL", "LOCATION", "RECIPIENT"],
       "predicates": ["CONCEPT:put", "CONCEPT:give"],
       "connectors": [],
       "punctuation": ".",
@@ -510,6 +512,68 @@
     }
   },
   {
+    "construction_id": "en_ask_wh_property",
+    "lang": "EN",
+    "intent": "ASK_WH",
+    "name": "English WH predicative property question",
+    "priority": 1.5,
+    "pattern": [
+      {"kind": "wh", "role": "HAS_PROP", "default_text": "how", "optional": false},
+      {"kind": "aux", "aux_type": "be", "agree_role": "THEME", "optional": false},
+      {"kind": "slot", "role": "THEME", "pos": "NP", "optional": false, "classifier": "none"}
+    ],
+    "frame_template": {
+      "required_roles": ["THEME", "HAS_PROP"],
+      "optional_roles": [],
+      "predicates": ["CONCEPT:be"],
+      "connectors": [],
+      "punctuation": "?",
+      "example_en": "How is the box?"
+    }
+  },
+  {
+    "construction_id": "en_ask_wh_isa",
+    "lang": "EN",
+    "intent": "ASK_WH",
+    "name": "English WH taxonomic IS_A question",
+    "priority": 1.55,
+    "pattern": [
+      {"kind": "wh", "role": "IS_A", "default_text": "what", "optional": false},
+      {"kind": "aux", "aux_type": "be", "agree_role": "THEME", "optional": false},
+      {"kind": "slot", "role": "THEME", "pos": "NP", "optional": false, "classifier": "none"}
+    ],
+    "frame_template": {
+      "required_roles": ["THEME", "IS_A"],
+      "optional_roles": [],
+      "predicates": ["CONCEPT:be"],
+      "connectors": [],
+      "punctuation": "?",
+      "example_en": "What is a cat?"
+    }
+  },
+  {
+    "construction_id": "en_ask_wh_possessor",
+    "lang": "EN",
+    "intent": "ASK_WH",
+    "name": "English WH possessor question",
+    "priority": 1.55,
+    "pattern": [
+      {"kind": "wh", "role": "POSSESSOR", "default_text": "who", "optional": false},
+      {"kind": "aux", "aux_type": "modal", "agree_role": "POSSESSOR", "optional": true},
+      {"kind": "neg", "style": "en_do_not", "optional": true},
+      {"kind": "pred", "pos": "VERB", "agree_role": "POSSESSOR", "form": "finite", "optional": false},
+      {"kind": "slot", "role": "THEME", "pos": "NP", "optional": false, "classifier": "none"}
+    ],
+    "frame_template": {
+      "required_roles": ["POSSESSOR", "THEME"],
+      "optional_roles": [],
+      "predicates": ["CONCEPT:have"],
+      "connectors": [],
+      "punctuation": "?",
+      "example_en": "Who has the key?"
+    }
+  },
+  {
     "construction_id": "en_ask_wh_why",
     "lang": "EN",
     "intent": "ASK_WH",
@@ -601,6 +665,51 @@
       "connectors": [],
       "punctuation": "?",
       "example_en": "Does the student read the book?"
+    }
+  },
+  {
+    "construction_id": "en_ask_yn_exist",
+    "lang": "EN",
+    "intent": "ASK_YN",
+    "name": "English yes-no existential there-be question",
+    "priority": 1.55,
+    "pattern": [
+      {"kind": "aux", "aux_type": "be", "agree_role": "THEME", "optional": false},
+      {"kind": "literal", "text": "there", "optional": false},
+      {"kind": "neg", "style": "en_not", "optional": true},
+      {"kind": "slot", "role": "THEME", "pos": "NP", "optional": false, "classifier": "none"},
+      {"kind": "literal", "text": "in", "optional": true, "requires_role": "LOCATION"},
+      {"kind": "slot", "role": "LOCATION", "pos": "NP", "optional": true, "classifier": "none"}
+    ],
+    "frame_template": {
+      "required_roles": ["THEME"],
+      "optional_roles": ["LOCATION"],
+      "predicates": ["CONCEPT:exist"],
+      "connectors": [],
+      "punctuation": "?",
+      "example_en": "Is there an apple in the box?"
+    }
+  },
+  {
+    "construction_id": "en_ask_yn_possession",
+    "lang": "EN",
+    "intent": "ASK_YN",
+    "name": "English yes-no possession question",
+    "priority": 1.55,
+    "pattern": [
+      {"kind": "aux", "aux_type": "do", "agree_role": "POSSESSOR", "optional": false},
+      {"kind": "slot", "role": "POSSESSOR", "pos": "NP", "optional": false, "classifier": "none"},
+      {"kind": "neg", "style": "en_not", "optional": true},
+      {"kind": "pred", "pos": "VERB", "agree_role": null, "form": "base", "optional": false},
+      {"kind": "slot", "role": "THEME", "pos": "NP", "optional": false, "classifier": "none"}
+    ],
+    "frame_template": {
+      "required_roles": ["POSSESSOR", "THEME"],
+      "optional_roles": [],
+      "predicates": ["CONCEPT:have"],
+      "connectors": [],
+      "punctuation": "?",
+      "example_en": "Does the student have the key?"
     }
   },
   {

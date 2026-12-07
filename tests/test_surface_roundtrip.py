@@ -218,11 +218,11 @@ def _build_frame_for_construction(cx: Mapping[str, Any], lang: Lang) -> tuple[Se
         chosen_roles.update({"AGENT", "THEME", "LOCATION"})
     elif cid in {"en_assert_take_source", "vi_assert_take_source"}:
         chosen_roles.update({"AGENT", "THEME", "SOURCE"})
-    elif cid in {"en_assert_exist", "vi_assert_exist"}:
+    elif cid in {"en_assert_exist", "vi_assert_exist", "en_ask_yn_exist", "vi_ask_yn_exist"}:
         chosen_roles.add("LOCATION")
     elif cid == "vi_assert_location":
         chosen_roles.add("THEME")
-    elif cid == "vi_assert_possession":
+    elif cid in {"vi_assert_possession", "vi_ask_yn_possession"}:
         chosen_roles.add("POSSESSOR")
     elif cid in {"en_topic_action", "vi_topic_action"}:
         predicate = "CONCEPT:put"
@@ -2355,3 +2355,204 @@ def test_goi_a_realizer_and_seed_regressions(seeded_store: MemoryStore) -> None:
     # Falsy lang=Lang.UNKNOWN raises ValueError (no silent EN fallback).
     with pytest.raises(ValueError):
         realizer.realize(f_exist, lang=Lang.UNKNOWN)
+
+
+# ---------------------------------------------------------------------------
+# 15. M2-readiness seed patch regressions (numerals 0..10, không thể, QA CxG)
+# ---------------------------------------------------------------------------
+
+
+def test_m2_seed_patch_readiness(seeded_store: MemoryStore) -> None:
+    cfg = load_model_config(ROOT, use_local_override=False)
+    en_fe = EnglishSurfaceFrontend(seeded_store, model_config=cfg)
+    vi_fe = VietnameseSurfaceFrontend(seeded_store, model_config=cfg)
+    realizer = SurfaceRealizer(seeded_store)
+
+    # 1. Full numeral coverage 0..10 in concepts + EN/VI lexicons.
+    numerals = (
+        ("CONCEPT:zero", "zero", "không"),
+        ("CONCEPT:one", "one", "một"),
+        ("CONCEPT:two", "two", "hai"),
+        ("CONCEPT:three", "three", "ba"),
+        ("CONCEPT:four", "four", "bốn"),
+        ("CONCEPT:five", "five", "năm"),
+        ("CONCEPT:six", "six", "sáu"),
+        ("CONCEPT:seven", "seven", "bảy"),
+        ("CONCEPT:eight", "eight", "tám"),
+        ("CONCEPT:nine", "nine", "chín"),
+        ("CONCEPT:ten", "ten", "mười"),
+    )
+    for cid, en_w, vi_w in numerals:
+        c_row = seeded_store.get_concept(cid)
+        assert c_row is not None and c_row["onto_type"] == "QUANTITY"
+        assert cid in _all_lattice_concepts(en_fe.analyze(en_w))
+        assert cid in _all_lattice_concepts(vi_fe.analyze(vi_w))
+
+    # VI "không" keeps FUNC:neg ranked #1 ahead of CONCEPT:zero (#2) and retains NEG hint.
+    an_khong = vi_fe.analyze("không")
+    k_tok = an_khong.tokens[0]
+    assert k_tok.is_oov is False
+    assert k_tok.particle_id == int(ParticleHint.NEG)
+    assert [c.concept_id for c in k_tok.candidates[:2]] == ["FUNC:neg", "CONCEPT:zero"]
+
+    # 2. VI "không thể" round-trips with zero OOV and preserves NEG + MODAL particle hints.
+    f_cant_open = SemanticFrame(
+        Intent.ASSERT,
+        predicate="CONCEPT:open",
+        predicate_modifiers=int(ModifierFlag.CAN | ModifierFlag.NEG),
+        arguments=(
+            FrameArgument(EdgeType.AGENT, FrameEntity("CONCEPT:student", modifiers=int(ModifierFlag.DEF))),
+            FrameArgument(EdgeType.PATIENT, FrameEntity("CONCEPT:box", modifiers=int(ModifierFlag.DEF))),
+        ),
+    )
+    cant_vi = realizer.realize(f_cant_open, lang=Lang.VI)
+    assert cant_vi == "Người học sinh không thể mở cái hộp."
+    an_cant = vi_fe.analyze(cant_vi)
+    assert [t.text for t in an_cant.tokens if t.is_oov] == []
+    assert "FUNC:modal_can_neg" in _all_lattice_concepts(an_cant)
+    the_tok = next(t for t in an_cant.tokens if t.normalized == "thể")
+    assert the_tok.particle_id == int(ParticleHint.MODAL)
+    neg_tok = next(t for t in an_cant.tokens if t.normalized == "không")
+    assert neg_tok.particle_id == int(ParticleHint.NEG)
+
+    # 3a. put_transfer preserves GOAL slot in both EN ("into") and VI ("vào") without dropping it.
+    f_put_goal = SemanticFrame(
+        Intent.ASSERT,
+        predicate="CONCEPT:put",
+        arguments=(
+            FrameArgument(EdgeType.AGENT, FrameEntity("CONCEPT:student", modifiers=int(ModifierFlag.DEF))),
+            FrameArgument(EdgeType.THEME, FrameEntity("CONCEPT:key", modifiers=int(ModifierFlag.DEF))),
+            FrameArgument(EdgeType.GOAL, FrameEntity("CONCEPT:box", modifiers=int(ModifierFlag.DEF))),
+        ),
+    )
+    assert realizer.select_construction(f_put_goal, Lang.EN)["construction_id"] == "en_assert_put_transfer"
+    assert realizer.select_construction(f_put_goal, Lang.VI)["construction_id"] == "vi_assert_put_transfer"
+    put_en = realizer.realize(f_put_goal, lang=Lang.EN)
+    put_vi = realizer.realize(f_put_goal, lang=Lang.VI)
+    assert put_en == "The student puts the key into the box."
+    assert put_vi == "Người học sinh đặt cái chìa khóa vào cái hộp."
+    assert not [t.text for t in en_fe.analyze(put_en).tokens if t.is_oov]
+    assert not [t.text for t in vi_fe.analyze(put_vi).tokens if t.is_oov]
+
+    # 3b. vi_ask_wh_theme realizes spatial preposition dynamically (not hardcoded "trong").
+    for pred, en_prep, vi_prep in (
+        ("CONCEPT:at_in", "in", "Trong"),
+        ("CONCEPT:at_on", "on", "Trên"),
+        ("CONCEPT:at_under", "under", "Dưới"),
+        ("CONCEPT:at_near", "near", "Gần"),
+        ("CONCEPT:at_beside", "beside", "Cạnh"),
+    ):
+        f_wh_theme = SemanticFrame(
+            Intent.ASK_WH,
+            predicate=pred,
+            arguments=(
+                FrameArgument(EdgeType.THEME, FrameEntity(kind=NodeKind.QUERY_VAR, is_query=True)),
+                FrameArgument(EdgeType.LOCATION, FrameEntity("CONCEPT:table", modifiers=int(ModifierFlag.DEF))),
+            ),
+        )
+        assert realizer.realize(f_wh_theme, lang=Lang.EN) == f"What is {en_prep} the table?"
+        assert realizer.realize(f_wh_theme, lang=Lang.VI) == f"{vi_prep} cái bàn có cái gì?"
+
+    f_wh_theme_neg = SemanticFrame(
+        Intent.ASK_WH,
+        predicate="CONCEPT:at_on",
+        predicate_modifiers=int(ModifierFlag.NEG),
+        arguments=(
+            FrameArgument(EdgeType.THEME, FrameEntity(kind=NodeKind.QUERY_VAR, is_query=True)),
+            FrameArgument(EdgeType.LOCATION, FrameEntity("CONCEPT:table", modifiers=int(ModifierFlag.DEF))),
+        ),
+    )
+    assert realizer.realize(f_wh_theme_neg, lang=Lang.VI) == "Trên cái bàn không có cái gì?"
+
+    # 4. Five new ASK_YN / ASK_WH construction pairs auto-select cleanly with zero OOV.
+    qa_cases = (
+        (
+            SemanticFrame(
+                Intent.ASK_YN,
+                predicate="CONCEPT:exist",
+                arguments=(
+                    FrameArgument(EdgeType.THEME, FrameEntity("CONCEPT:apple", modifiers=int(ModifierFlag.INDEF))),
+                    FrameArgument(EdgeType.LOCATION, FrameEntity("CONCEPT:box", modifiers=int(ModifierFlag.DEF))),
+                ),
+            ),
+            "en_ask_yn_exist",
+            "Is there an apple in the box?",
+            "vi_ask_yn_exist",
+            "Trong cái hộp có một quả táo không?",
+        ),
+        (
+            SemanticFrame(
+                Intent.ASK_YN,
+                predicate="CONCEPT:have",
+                arguments=(
+                    FrameArgument(EdgeType.POSSESSOR, FrameEntity("CONCEPT:student", modifiers=int(ModifierFlag.DEF))),
+                    FrameArgument(EdgeType.THEME, FrameEntity("CONCEPT:key", modifiers=int(ModifierFlag.DEF))),
+                ),
+            ),
+            "en_ask_yn_possession",
+            "Does the student have the key?",
+            "vi_ask_yn_possession",
+            "Người học sinh có cái chìa khóa không?",
+        ),
+        (
+            SemanticFrame(
+                Intent.ASK_WH,
+                predicate="CONCEPT:be",
+                arguments=(
+                    FrameArgument(EdgeType.THEME, FrameEntity("CONCEPT:box", modifiers=int(ModifierFlag.DEF))),
+                    FrameArgument(EdgeType.HAS_PROP, FrameEntity(kind=NodeKind.QUERY_VAR, is_query=True)),
+                ),
+            ),
+            "en_ask_wh_property",
+            "How is the box?",
+            "vi_ask_wh_property",
+            "Cái hộp như thế nào?",
+        ),
+        (
+            SemanticFrame(
+                Intent.ASK_WH,
+                predicate="CONCEPT:be",
+                arguments=(
+                    FrameArgument(EdgeType.THEME, FrameEntity("CONCEPT:cat", modifiers=int(ModifierFlag.INDEF))),
+                    FrameArgument(EdgeType.IS_A, FrameEntity(kind=NodeKind.QUERY_VAR, is_query=True)),
+                ),
+            ),
+            "en_ask_wh_isa",
+            "What is a cat?",
+            "vi_ask_wh_isa",
+            "Một con mèo là gì?",
+        ),
+        (
+            SemanticFrame(
+                Intent.ASK_WH,
+                predicate="CONCEPT:have",
+                arguments=(
+                    FrameArgument(EdgeType.POSSESSOR, FrameEntity(kind=NodeKind.QUERY_VAR, is_query=True)),
+                    FrameArgument(EdgeType.THEME, FrameEntity("CONCEPT:key", modifiers=int(ModifierFlag.DEF))),
+                ),
+            ),
+            "en_ask_wh_possessor",
+            "Who has the key?",
+            "vi_ask_wh_possessor",
+            "Ai có cái chìa khóa?",
+        ),
+    )
+    for frame, exp_en_cx, exp_en_txt, exp_vi_cx, exp_vi_txt in qa_cases:
+        assert realizer.select_construction(frame, Lang.EN)["construction_id"] == exp_en_cx
+        assert realizer.select_construction(frame, Lang.VI)["construction_id"] == exp_vi_cx
+        got_en = realizer.realize(frame, lang=Lang.EN)
+        got_vi = realizer.realize(frame, lang=Lang.VI)
+        assert got_en == exp_en_txt
+        assert got_vi == exp_vi_txt
+        assert not [t.text for t in en_fe.analyze(got_en).tokens if t.is_oov], got_en
+        assert not [t.text for t in vi_fe.analyze(got_vi).tokens if t.is_oov], got_vi
+
+    # Zero OOV across all seed construction example sentences (EN & VI).
+    for fname, fe, key in (
+        ("constructions_en.json", en_fe, "example_en"),
+        ("constructions_vi.json", vi_fe, "example_vi"),
+    ):
+        for cx in json.loads((SEED_DIR / fname).read_text(encoding="utf-8")):
+            ex = str(cx["frame_template"].get(key, ""))
+            oovs = [t.text for t in fe.analyze(ex).tokens if t.is_oov]
+            assert not oovs, f"{cx['construction_id']} example {ex!r} has OOV tokens: {oovs}"

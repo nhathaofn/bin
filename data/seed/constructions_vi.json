@@ -41,6 +41,8 @@
       {"kind": "aux", "aux_type": "modal", "agree_role": null, "optional": true},
       {"kind": "pred", "pos": "VERB", "agree_role": null, "form": "bare", "optional": false},
       {"kind": "slot", "role": "THEME", "pos": "NP", "optional": false, "classifier": "auto"},
+      {"kind": "literal", "text": "vào", "optional": true, "requires_role": "GOAL"},
+      {"kind": "slot", "role": "GOAL", "pos": "NP", "optional": true, "classifier": "auto"},
       {"kind": "literal", "text": "vào", "optional": true, "requires_role": "LOCATION"},
       {"kind": "slot", "role": "LOCATION", "pos": "NP", "optional": true, "classifier": "auto"},
       {"kind": "literal", "text": "cho", "optional": true, "requires_role": "RECIPIENT"},
@@ -48,7 +50,7 @@
     ],
     "frame_template": {
       "required_roles": ["THEME"],
-      "optional_roles": ["AGENT", "LOCATION", "RECIPIENT"],
+      "optional_roles": ["AGENT", "GOAL", "LOCATION", "RECIPIENT"],
       "predicates": ["CONCEPT:put", "CONCEPT:give"],
       "connectors": [],
       "punctuation": ".",
@@ -486,9 +488,10 @@
     "name": "Vietnamese WH theme or contents question",
     "priority": 1.5,
     "pattern": [
-      {"kind": "literal", "text": "trong", "optional": true, "requires_role": "LOCATION"},
+      {"kind": "pred", "pos": "PREP", "agree_role": null, "form": "bare", "optional": true},
       {"kind": "slot", "role": "LOCATION", "pos": "NP", "optional": true, "classifier": "auto"},
       {"kind": "aux", "aux_type": "tense_vi", "agree_role": null, "optional": true},
+      {"kind": "neg", "style": "vi_khong", "optional": true},
       {"kind": "literal", "text": "có", "optional": false},
       {"kind": "wh", "role": "THEME", "default_text": "cái gì", "optional": false}
     ],
@@ -522,6 +525,70 @@
       "connectors": [],
       "punctuation": "?",
       "example_vi": "Có bao nhiêu quả táo ở trong cái hộp?"
+    }
+  },
+  {
+    "construction_id": "vi_ask_wh_property",
+    "lang": "VI",
+    "intent": "ASK_WH",
+    "name": "Vietnamese WH predicative property question",
+    "priority": 1.5,
+    "pattern": [
+      {"kind": "slot", "role": "THEME", "pos": "NP", "optional": false, "classifier": "auto"},
+      {"kind": "aux", "aux_type": "tense_vi", "agree_role": null, "optional": true},
+      {"kind": "wh", "role": "HAS_PROP", "default_text": "như thế nào", "optional": false}
+    ],
+    "frame_template": {
+      "required_roles": ["THEME", "HAS_PROP"],
+      "optional_roles": [],
+      "predicates": ["CONCEPT:be"],
+      "connectors": [],
+      "punctuation": "?",
+      "example_vi": "Cái hộp như thế nào?"
+    }
+  },
+  {
+    "construction_id": "vi_ask_wh_isa",
+    "lang": "VI",
+    "intent": "ASK_WH",
+    "name": "Vietnamese WH taxonomic IS_A question",
+    "priority": 1.55,
+    "pattern": [
+      {"kind": "slot", "role": "THEME", "pos": "NP", "optional": false, "classifier": "auto"},
+      {"kind": "aux", "aux_type": "tense_vi", "agree_role": null, "optional": true},
+      {"kind": "literal", "text": "là", "optional": false},
+      {"kind": "wh", "role": "IS_A", "default_text": "gì", "optional": false}
+    ],
+    "frame_template": {
+      "required_roles": ["THEME", "IS_A"],
+      "optional_roles": [],
+      "predicates": ["CONCEPT:be"],
+      "connectors": [],
+      "punctuation": "?",
+      "example_vi": "Con mèo là gì?"
+    }
+  },
+  {
+    "construction_id": "vi_ask_wh_possessor",
+    "lang": "VI",
+    "intent": "ASK_WH",
+    "name": "Vietnamese WH possessor question",
+    "priority": 1.55,
+    "pattern": [
+      {"kind": "wh", "role": "POSSESSOR", "default_text": "ai", "optional": false},
+      {"kind": "aux", "aux_type": "tense_vi", "agree_role": null, "optional": true},
+      {"kind": "neg", "style": "vi_khong", "optional": true},
+      {"kind": "aux", "aux_type": "modal", "agree_role": null, "optional": true},
+      {"kind": "pred", "pos": "VERB", "agree_role": null, "form": "bare", "optional": false},
+      {"kind": "slot", "role": "THEME", "pos": "NP", "optional": false, "classifier": "auto"}
+    ],
+    "frame_template": {
+      "required_roles": ["POSSESSOR", "THEME"],
+      "optional_roles": [],
+      "predicates": ["CONCEPT:have"],
+      "connectors": [],
+      "punctuation": "?",
+      "example_vi": "Ai có cái chìa khóa?"
     }
   },
   {
@@ -629,6 +696,55 @@
       "connectors": [],
       "punctuation": "?",
       "example_vi": "Người học sinh có đọc quyển sách không?"
+    }
+  },
+  {
+    "construction_id": "vi_ask_yn_exist",
+    "lang": "VI",
+    "intent": "ASK_YN",
+    "name": "Vietnamese yes-no existential question (trong LOC có THEME không)",
+    "priority": 1.55,
+    "pattern": [
+      {"kind": "literal", "text": "trong", "optional": true, "requires_role": "LOCATION"},
+      {"kind": "slot", "role": "LOCATION", "pos": "NP", "optional": true, "classifier": "auto"},
+      {"kind": "aux", "aux_type": "tense_vi", "agree_role": null, "optional": true},
+      {"kind": "neg", "style": "vi_khong", "optional": true},
+      {"kind": "aux", "aux_type": "modal", "agree_role": null, "optional": true},
+      {"kind": "literal", "text": "có", "optional": false},
+      {"kind": "slot", "role": "THEME", "pos": "NP", "optional": false, "classifier": "auto"},
+      {"kind": "literal", "text": "không", "optional": false}
+    ],
+    "frame_template": {
+      "required_roles": ["THEME"],
+      "optional_roles": ["LOCATION"],
+      "predicates": ["CONCEPT:exist"],
+      "connectors": [],
+      "punctuation": "?",
+      "example_vi": "Trong cái hộp có một quả táo không?"
+    }
+  },
+  {
+    "construction_id": "vi_ask_yn_possession",
+    "lang": "VI",
+    "intent": "ASK_YN",
+    "name": "Vietnamese yes-no possession question with optional pro-drop",
+    "priority": 1.55,
+    "pattern": [
+      {"kind": "slot", "role": "POSSESSOR", "pos": "NP", "optional": true, "classifier": "auto"},
+      {"kind": "aux", "aux_type": "tense_vi", "agree_role": null, "optional": true},
+      {"kind": "neg", "style": "vi_khong", "optional": true},
+      {"kind": "aux", "aux_type": "modal", "agree_role": null, "optional": true},
+      {"kind": "pred", "pos": "VERB", "agree_role": null, "form": "bare", "optional": false},
+      {"kind": "slot", "role": "THEME", "pos": "NP", "optional": false, "classifier": "auto"},
+      {"kind": "literal", "text": "không", "optional": false}
+    ],
+    "frame_template": {
+      "required_roles": ["THEME"],
+      "optional_roles": ["POSSESSOR"],
+      "predicates": ["CONCEPT:have"],
+      "connectors": [],
+      "punctuation": "?",
+      "example_vi": "Người học sinh có cái chìa khóa không?"
     }
   },
   {

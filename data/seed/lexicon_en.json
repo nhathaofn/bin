@@ -141,10 +141,17 @@
   {"surface": "we", "lemma": "we", "pos": "PRON", "concept_id": "CONCEPT:speaker_pl", "sense_rank": 1, "prior_prob": 0.98, "morph_features": {"person": 1, "number": "pl"}},
   {"surface": "us", "lemma": "we", "pos": "PRON", "concept_id": "CONCEPT:speaker_pl", "sense_rank": 1, "prior_prob": 0.80, "morph_features": {"person": 1, "number": "pl", "case": "obj"}},
 
+  {"surface": "zero", "lemma": "zero", "pos": "NUM", "concept_id": "CONCEPT:zero", "sense_rank": 1, "prior_prob": 0.95, "morph_features": {"value": 0}},
   {"surface": "one", "lemma": "one", "pos": "NUM", "concept_id": "CONCEPT:one", "sense_rank": 1, "prior_prob": 0.95, "morph_features": {"value": 1}},
   {"surface": "two", "lemma": "two", "pos": "NUM", "concept_id": "CONCEPT:two", "sense_rank": 1, "prior_prob": 0.95, "morph_features": {"value": 2}},
   {"surface": "three", "lemma": "three", "pos": "NUM", "concept_id": "CONCEPT:three", "sense_rank": 1, "prior_prob": 0.95, "morph_features": {"value": 3}},
+  {"surface": "four", "lemma": "four", "pos": "NUM", "concept_id": "CONCEPT:four", "sense_rank": 1, "prior_prob": 0.95, "morph_features": {"value": 4}},
+  {"surface": "five", "lemma": "five", "pos": "NUM", "concept_id": "CONCEPT:five", "sense_rank": 1, "prior_prob": 0.95, "morph_features": {"value": 5}},
+  {"surface": "six", "lemma": "six", "pos": "NUM", "concept_id": "CONCEPT:six", "sense_rank": 1, "prior_prob": 0.95, "morph_features": {"value": 6}},
+  {"surface": "seven", "lemma": "seven", "pos": "NUM", "concept_id": "CONCEPT:seven", "sense_rank": 1, "prior_prob": 0.95, "morph_features": {"value": 7}},
+  {"surface": "eight", "lemma": "eight", "pos": "NUM", "concept_id": "CONCEPT:eight", "sense_rank": 1, "prior_prob": 0.95, "morph_features": {"value": 8}},
   {"surface": "nine", "lemma": "nine", "pos": "NUM", "concept_id": "CONCEPT:nine", "sense_rank": 1, "prior_prob": 0.95, "morph_features": {"value": 9}},
+  {"surface": "ten", "lemma": "ten", "pos": "NUM", "concept_id": "CONCEPT:ten", "sense_rank": 1, "prior_prob": 0.95, "morph_features": {"value": 10}},
 
   {"surface": "be", "lemma": "be", "pos": "VERB", "concept_id": "CONCEPT:be", "sense_rank": 1, "prior_prob": 0.95, "morph_features": {"copula": true}},
   {"surface": "have", "lemma": "have", "pos": "VERB", "concept_id": "CONCEPT:have", "sense_rank": 1, "prior_prob": 0.95, "morph_features": {}},
