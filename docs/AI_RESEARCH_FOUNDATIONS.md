@@ -61,16 +61,16 @@ Bất kỳ model AI nghiêm túc nào (dù **không phải LLM**) muốn đi t�
 
 | Lớp | Vai trò bắt buộc | Trạng thái `bin` hiện tại | Cần bổ sung để đạt chuẩn |
 | :-: | :--- | :--- | :--- |
-| **1** | **Biểu diễn & Hình học dữ liệu** | Đã chốt `positional` (`rope` cho text 1D, `none` cho core) trong [configs/model.yaml](../configs/model.yaml) + thiết kế **`BinGraph`** (không đánh số biến kiểu **ReCOGS**) & `embed BLOB` trong `PLAN.md` | **Code M1:** `src/representation/graph.py` (`BinGraph` tương thích Code Property Graph) & `frames.py` |
-| **2** | **Hợp đồng Tensor & Variable Binding** | Đã khóa `structure` (`max_entity_slots=32`, `max_oov_bytes=32`, `max_frame_depth=4`), bảng shape/dtype/mask (**Mục 4.2**), closed-vocab suy từ Enum | **Code M1/M3:** serializer `BinGraph → tensor` + **Pointer-Generator** copy gate |
-| **3** | **Môi trường, Dữ liệu & Meta-Learning** | Đã chốt trong `PLAN.md`: Mini-World + OOD split + **MLC dynamic episodes** + **20–30% câu tự nhiên nhiễu** + **calibration split** + **Dreaming**; `num_workers=0` | **Code M2/M3:** `mini_world.py`, `curriculum_gen.py` và bước *Dreaming* trong `formula_inducer.py` |
-| **4** | **Kiến trúc Backbone (`Prelude → Core → Coda`)** | Đã khóa trong `configs/model.yaml`: RMSNorm, QK-Norm, SwiGLU, `d_head ∈ {32, 64}`, `reasoning_dropout=0`, **`dual_state_zy=true`**, **`slot_attention_iters=3`** | **Code M3:** **Soft Lattice** + **`Slot Attention`** cạnh tranh + **Edge-Biased Graph Attn** + **Residual Scaling Init** |
-| **5** | **Bộ nhớ ngắn hạn & Truy xuất đa bước** | Đã khóa trong `configs/model.yaml`: **Delta-Rule đối xứng trị riêng âm `β ∈ (0, 2)`** (`delta_beta_scale=2.0`, `state=fp32`, snap `bf16`), cửa sổ `W=8`, **Hybrid Vector (`0.4`) + PPR (`0.6`) + Active Hops (`12→24`)** | **Code M1/M3:** cột `embed BLOB`, hàm cosine/PPR (`store.py`, sau này ANN `usearch`/`faiss`), `GatedDeltaMemory` & `ActiveRetrievalHead` |
+| **1** | **Biểu diễn & Hình học dữ liệu** | `[ĐÃ XONG M1]` `positional` (`rope`/text, `none`/core), **`BinGraph`** (`N_E = 62` gồm `LOCKED_BY`, chống biến tùy tiện **ReCOGS**), `SemanticFrame` bijection & `embed BLOB` | Sẵn sàng nối vào `Prelude`/`Core` ở **M3** |
+| **2** | **Hợp đồng Tensor & Variable Binding** | `[ĐÃ XONG M1]` `structure` (`max_entity_slots=32`, `max_oov_bytes=32`, `max_frame_depth=4`), `BinGraph.to_tensors()`/`from_tensors()`, closed-vocab suy từ Enum | **Code M3:** `DynamicConceptEncoder` + **Pointer-Generator** copy gate |
+| **3** | **Môi trường, Dữ liệu & Meta-Learning** | `[ĐÃ XONG M2]` `Environment ↔ Brain` (`NL` & `CODE`), `MiniWorld` (`2–4` hop `HopChain`, `1,000+` distractors), `CurriculumGenerator` (OOD `0%` leak, MLC, `20–30%` nhiễu, calibration split) | **Code M3:** episode `50–200` lượt & bước *Dreaming* trong `formula_inducer.py` |
+| **4** | **Kiến trúc Backbone (`Prelude → Core → Coda`)** | Đã khóa trong `configs/model.yaml`: RMSNorm, QK-Norm, SwiGLU, `d_head ∈ {32, 64}`, `reasoning_dropout=0`, **`dual_state_zy=true`**, **`slot_attention_iters=3`** | **Code M3:** `Prelude` + **`Slot Attention`** cạnh tranh + **Edge-Biased Graph Attn** + **Residual Scaling Init** |
+| **5** | **Bộ nhớ ngắn hạn & Truy xuất đa bước** | `[ĐÃ XONG M1]` Dual-DB SQLite WAL (`embed BLOB` `fp16`), **Hybrid Vector (`0.4`) + sparse PPR (`0.6`)**, reentrant `transaction()`, `knowledge_epoch` + `schema_meta` guard | **Code M3:** `GatedDeltaMemory` (`β ∈ (0, 2)`) & `ActiveRetrievalHead` |
 | **6** | **Hàm mục tiêu & Reward phân pha** | Đã khóa trong `configs/model.yaml`: `loss_stages` 4 pha (`active_ret`, `world_model`), **`dr_grpo`**, **`simpo`** (công thức chi tiết tại **Mục 4.4**) + nền **Active Inference (EFE)** | **Code M3:** cài `src/learning/losses.py` (`Dr. GRPO`, `SimPO`, `JEPA WM`, `Q_head` BCE, `EFE` clarification) |
 | **7** | **Bộ máy tối ưu & Ổn định số** | Đã khóa trong `configs/model.yaml` & `src/experiment.py`: AMP `fp32/bf16`, `fused AdamW`, `betas=[0.9, 0.98]`, `WSD`, **`EMA 0.999`**, **`tbptt_steps=4`**, **`depth_sampling`** | **Code M3:** `sleep_trainer.py` (`no_grad`/`detach`, EMA warmup, tune LR **`µP`** từ `bin-nano → bin-base`; tùy chọn **Muon**) |
-| **8** | **Học liên tục không quên & không chai lì (CLS)** | Đã khóa trong `configs/model.yaml`: Wake–Sleep `40/40/20`, rollback `<= 2%`, **`der_pp`**, **`surprise_momentum`**, **`plasticity` (Continual Backprop + Shrink & Perturb)** | **Code M1/M3:** cột `teacher_logits` + `surprise_score` (`schema.sql`), `ContinualBackprop`, **CxG 3 tầng + MDL/Stitch** (sau này **Babble** E-graph) |
+| **8** | **Học liên tục không quên & không chai lì (CLS)** | `[ĐÃ XONG M1 schema/API]` `teacher_logits` + `surprise_score`, `sample_replay_mix()`, `archive_*()`, `mark_correction_applied()`, cấu hình `40/40/20`, `der_pp`, `plasticity` | **Code M3:** `ContinualBackprop`, **CxG 3 tầng + MDL/Stitch** (sau này **Babble** E-graph) |
 | **9** | **Hiệu chuẩn tự tin & Ràng buộc cấu trúc** | Đã khóa `verifier_thresholds` + **`conformal_alpha=0.05` (Split Conformal Prediction)** trong `configs/model.yaml` | **Code M3/M4:** đo **ECE / Brier / AURC / Conformal coverage** + **XGrammar schema mask** trong `Coda` |
-| **10** | **Kiểm thử, Chẩn đoán, Đóng gói & Runtime** | Đã xanh M0: `test_m0_env.py`, `check_env.py`, **10,000 bước Delta `β ∈ (0, 2)` + parity** trên CUDA, `diagnostics`, `runs/<run_id>/`, `requirements.lock` | **Code M3/M4:** `Rule-Abuse Litmus`, `Overfit-1-Batch`, ablation `B0/B1/B2/M1`, **`export_bundle.py` (`.binpkg` tách `base_knowledge.db` vs `user_memory.db`)**; INT8/INT4 ở Chặng 4 |
+| **10** | **Kiểm thử, Chẩn đoán, Đóng gói & Runtime** | `[ĐÃ XONG M0–M2]` `test_m0_env`, `test_memory_store`, `test_surface_roundtrip`, `test_mini_world`, `check_env.py`, atomic `runs/<run_id>/`, `requirements.lock` | **Code M3/M4:** `Rule-Abuse Litmus`, `Overfit-1-Batch`, ablation `B0/B1/B2/M1`, **`export_bundle.py` (`.binpkg`)**; INT8/INT4 ở Chặng 4 |
 
 ---
 
@@ -248,7 +248,7 @@ flowchart TD
 - $d$: chiều ẩn chính `d_model` (`256`), $H$: `n_heads` (`4`), $d_h = d / H$: `d_head` (`64`), $d_{\text{ff}}$: chiều FFN SwiGLU (`688`)
 - $d_c$: chiều vector prototype khái niệm ngoài SQLite (`concept_vec_dim = 64`), $d_b$: `oov_byte_dim` (`128`)
 - $R$: số vòng suy luận (`r_max_train = 8`, `r_max_eval = 12`), $k_{\text{tbptt}}$: số vòng cuối lan truyền gradient (đề xuất `4–6`)
-- $N_E$: số kiểu cạnh đóng `len(EdgeType)` (ước tính `~48` gồm cả NL và slot mở rộng cho Code)
+- $N_E$: số kiểu cạnh đóng `len(EdgeType)` = **`62`** (`0..61`, gồm `NO_EDGE`, NL, `LOCKED_BY = 61`, và Code CPG; chừa 1 bit `62` trong signed `int64` `E_mask`; ước tính thiết kế ban đầu `~48`)
 
 ### 4.2. Hợp đồng Tensor (`shape`, `dtype`, `mask`)
 
@@ -458,7 +458,7 @@ Mask văn phạm $\mathbf{m}_{\text{cfg}}(t) \in \{0, -\infty\}$ ép đầu ra *
 
 *(Tính trực tiếp bằng Python ngày `2026-12-07` cho bản kiến trúc nâng cấp đầy đủ — sẽ đối chiếu lại bằng `sum(p.numel())` khi code M3.)*
 
-#### Cơ cấu chi tiết **`bin-base`** (`d=256, H=4, d_h=64, d_ff=688, L_enc=2, L_core=2, N_E=48`):
+#### Cơ cấu chi tiết **`bin-base`** (`d=256, H=4, d_h=64, d_ff=688, L_enc=2, L_core=2`; ước tính ở `N_E=48`, enum M1 thực tế `N_E=62` gồm `LOCKED_BY`):
 
 | Module | Tham số | Tỷ trọng | Vai trò |
 | :--- | ---: | ---: | :--- |
@@ -566,7 +566,7 @@ Mask văn phạm $\mathbf{m}_{\text{cfg}}(t) \in \{0, -\infty\}$ ép đầu ra *
 
 ---
 
-## Phần 7. Checklist nâng cấp đề xuất trước khi code M1–M3 `[ĐỀ XUẤT NÂNG CẤP]`
+## Phần 7. Checklist nâng cấp M0–M4 `[ĐÃ ĐỒNG BỘ M0 + M1 + M2]`
 
 Các hạng mục này giúp `bin` vững cả về **lý thuyết tính toán** lẫn **thực chiến huấn luyện** (áp dụng dần theo mốc, **không** code dồn một cục):
 
@@ -578,13 +578,13 @@ Các hạng mục này giúp `bin` vững cả về **lý thuyết tính toán**
   5. [x] `memory.retrieval`: **Hybrid Vector (`use_vector_search: true`, `vector_weight: 0.4`) + PPR (`use_ppr: true`, `ppr_weight: 0.6`, `ppr_damping: 0.6`, `ppr_iters: 15`)** + `initial_topk: 12`, `active_max_hops: 3`, `active_step_k: 4`, `max_total_facts: 24`.
   6. [x] `memory.der_pp`: `logit_mse_weight: 0.5`, `label_ce_weight: 1.0`; `rlvr_algorithm: "dr_grpo"`; `preference_algorithm: "simpo"`.
   7. [x] `training.conformal_alpha: 0.05` *(tính ngưỡng tự động trên calibration split)*.
-- **Gắn vào Mốc M1 (`src/memory/` & `src/representation/`):**
-  - Thêm cột **`embed BLOB`** (`bf16/fp16`, `d_c=64` = `128 bytes`) cho `concepts`, `semantic_facts`, `episodes` (hỗ trợ Hybrid Vector + PPR; tách logic `base_knowledge.db` vs `user_memory.db`), và cột `teacher_logits BLOB` + `surprise_score REAL` vào `replay_buffer` ngay từ đầu.
-  - Cài **PPR sparse** (`<= 40` dòng NumPy/Python) trên đồ thị `semantic_facts` trong `store.py`.
-  - Thiết kế **`BinGraph`** (`Node`, `TypedEdge`, `attr_flags`) theo chuẩn **không đánh số biến chuỗi tùy tiện** (bài học **ReCOGS**), tương thích **Code Property Graph (AST+CFG+PDG)** ở Chặng 3; `SemanticFrame` là view sạch trên `BinGraph`.
-  - Để `en_surface.py` & `vi_surface.py` trả về **Soft Lexicon Lattice** + byte stream và **tách Pragmatic Wrapper tiếng Việt** (`à/ạ/nhé/nhỉ/đấy/chứ/thôi`).
-- **Gắn vào Mốc M2 (`src/env/`):**
-  - Thêm **MLC dynamic episode mode** + **20–30% câu tự nhiên nhiễu** (tỉnh lược, đảo ngữ, đa nghĩa, thiếu dấu) + tách sẵn **calibration split** cho Conformal Prediction.
+- **Mốc M1 (`src/memory/` & `src/representation/`) `[ĐÃ HOÀN TẤT]`:**
+  - [x] Cột **`embed BLOB`** (`fp16`, `d_c=64` = `128 bytes`) cho `concepts`, `semantic_facts`, `episodes`, tách `base_knowledge.db` vs `user_memory.db`, kiểm tra `schema_meta` dtype/dim, cùng `teacher_logits BLOB` + `surprise_score REAL` trong `replay_buffer`.
+  - [x] **PPR sparse** + cosine vector (`hybrid_retrieve()`), reentrant `transaction()`, `knowledge_epoch` trong `src/memory/`.
+  - [x] **`BinGraph`** (`EdgeType` `N_E = 62` gồm `LOCKED_BY`) chuẩn **không đánh số biến tùy tiện (ReCOGS)**, tương thích **Code Property Graph (AST+CFG+PDG)**; `SemanticFrame` là view lossless trên `BinGraph`.
+  - [x] `en_surface.py` & `vi_surface.py` (+ `surface_common.py`, `en_morphology.py`, `realizer.py`) trả về **Soft Lexicon Lattice** + byte stream và tách **Pragmatic Wrapper** tiếng Việt.
+- **Mốc M2 (`src/env/`) `[ĐÃ HOÀN TẤT]`:**
+  - [x] **MLC dynamic episode mode** + **20–30% câu tự nhiên nhiễu** (5 loại: tỉnh lược, đảo ngữ, đa nghĩa, thiếu dấu, tiểu từ) + **OOD split `0%` rò rỉ** + **calibration split** độc lập (`15–20%` `UNKNOWN`) + `MiniWorld` `2–4` hop `HopChain` trên `1,000+` distractors.
 - **Gắn vào Mốc M3–M4 (`src/core/`, `src/learning/`, `scripts/`):**
   - Tune LR nhanh trên `bin-nano` rồi chuyển thang **µP** (`1/fan_in`) sang `bin-base`.
   - Triển khai đúng **5 chặng `G0 → G4`** (Overfit-1-batch trước; không early-stop quá sớm khi chờ *grokking* ở Cấp 2–3).

@@ -3,7 +3,7 @@
 - **Ngày tạo / cập nhật:** 2026-12-07
 - **Tên dự án & model:** **`bin`** (package `bin==0.1.0`)
 - **Thư mục dự án:** `D:\nhathao\Projects\bin` (máy chính: `NHATHAO`)
-- **Trạng thái tổng thể:** Đã chốt thiết kế **Chặng 0** và **hoàn thành + tối ưu Mốc M0**, đồng bộ hoàn toàn để **train + chạy cục bộ trên máy `NHATHAO`** (`.venv` Python `3.13.18` + `torch==2.14.1+cu126`, đã kiểm chứng AMP FP32/BF16, `fused AdamW`, SDPA trên **RTX 3050 6 GB Laptop GPU**). Nếu về sau thiếu VRAM sẽ tính phương án scale sau. Sẵn sàng sang **Mốc M1** trong `docs/PLAN.md`.
+- **Trạng thái tổng thể:** Đã chốt thiết kế **Chặng 0** và **hoàn thành Mốc M0 + M1 + M2**, đồng bộ hoàn toàn để **train + chạy cục bộ trên máy `NHATHAO`** (`.venv` Python `3.13.18` + `torch==2.14.1+cu126`, đã kiểm chứng AMP FP32/BF16, `fused AdamW`, SDPA trên **RTX 3050 6 GB Laptop GPU**). Nếu về sau thiếu VRAM sẽ tính phương án scale sau. Sẵn sàng sang **Mốc M3** trong `docs/PLAN.md`.
 - **Quy ước độ tin cậy trong tài liệu:**
   - `[ĐÃ ĐO]`: Đọc trực tiếp từ máy trong phiên ngày `2026-12-07`.
   - `[CHƯA ĐO]`: Bị chặn quyền hoặc chưa kiểm tra trực tiếp trên máy.
@@ -172,7 +172,7 @@ Các nhánh thiết kế cho giai đoạn ưu tiên **lõi giao tiếp song ng�
 6. **Ngôn ngữ cài đặt giai đoạn prototype:** `[ĐÃ CHỐT]`
    - **Python 3.12/3.13 + PyTorch CUDA (BF16) + SQLite** trên `D:\` (đóng gói runtime C++/CUDA/Vulkan nhẹ ở chặng sau).
 7. **Quy mô tham số v1 & ngưỡng VRAM mục tiêu máy người dùng cuối:** `[ĐÃ CHỐT]`
-   - Lõi `v1` siêu gọn `2M–15M` tham số (base `~7.2M` `[ƯỚC TÍNH]`), đích suy luận **`<= 2–4 GB` VRAM**.
+   - Lõi `v1` siêu gọn `2M–15M` tham số (`bin-base` `~8.37M` đầy đủ / `~6.95M` lõi rút gọn `[TÍNH TOÁN GIẢI TÍCH]`), đích suy luận **`<= 2–4 GB` VRAM**.
 8. **Ngôn ngữ lập trình đầu tiên sẽ dạy ở Chặng 3 (khi đã xong lõi giao tiếp):** `[TẠM GÁC]` — chốt sau khi hoàn thành và kiểm chứng lõi giao tiếp song ngữ Anh–Việt trong `PLAN.md`.
 
 ### 5.2. Trạng thái môi trường trên máy Windows hiện tại (`NHATHAO`)
@@ -229,15 +229,16 @@ D:\nhathao\Projects\bin\
 │   └── AI_RESEARCH_FOUNDATIONS.md # Cơ sở 26 nghiên cứu AI, 40 khối công thức & thẩm định khả thi
 ├── src/
 │   ├── config.py            # Typed config loader, strict validation & resolve_effective_config()
-│   ├── experiment.py        # Quản lý runs/<run_id>/, atomic checkpoint & runtime PyTorch
+│   ├── experiment.py        # Quản lý runs/<run_id>/, atomic checkpoint (fsync) & runtime PyTorch
+│   ├── utils.py             # Shared type/enum/VI-Unicode/JSON/MappingProxyType helpers
 │   ├── core/                # Representation động, Working Memory O(1), Reasoning Core, Baselines (M3)
-│   ├── env/                 # Hợp đồng Environment ↔ Brain, Mini-World, Curriculum (M2)
+│   ├── env/                 # Hợp đồng Environment ↔ Brain, world/ (Mini-World), curriculum/ (M2)
 │   ├── learning/            # Wake-Sleep, Replay Buffer, Losses, Formula Inducer (M3)
-│   ├── memory/              # Kho SQLite 4 tầng: Working/Semantic/Episodic/Procedural (M1)
-│   └── representation/      # SemanticFrame, tầng bề mặt EN/VI, UTF-8 OOV (M1)
+│   ├── memory/              # Kho SQLite 4 tầng: packing/facts/retrieval/seed_loader/store (M1)
+│   └── representation/      # BinGraph (N_E=62), SemanticFrame, tầng bề mặt EN/VI, UTF-8 OOV (M1)
 ├── configs/                 # paths.yaml, model.yaml (+ *.local.yaml git-ignored)
 ├── scripts/                 # setup_env.ps1, check_env.py (+ chat/train/eval ở M4)
-├── tests/                   # Unit tests pytest (test_m0_env.py)
+├── tests/                   # conftest.py, test_m0_env, test_memory_store, test_surface_roundtrip, test_mini_world
 ├── data/                    # data/seed/, base_knowledge.db & user_memory.db (*.db git-ignored)
 ├── runs/                    # Mỗi lần train: config_resolved.yaml, git_rev.txt, metrics.jsonl, ckpts (git-ignored)
 ├── checkpoints/             # Checkpoint Wake–Sleep đã promote (git-ignored)
@@ -252,4 +253,4 @@ D:\nhathao\Projects\bin\
 ---
 
 ## 8. Bước tiếp theo gần nhất
-Mốc **M0** đã hoàn tất và đồng bộ trên máy `NHATHAO`. Chuyển thẳng sang **Mốc M1** (SQLite 4 tầng, dữ liệu hạt giống `~200` khái niệm Anh–Việt, `SemanticFrame` và tầng bề mặt EN–VI) theo chi tiết trong [docs/PLAN.md](PLAN.md).
+Các mốc **M0, M1 và M2** đã hoàn tất, tối ưu và kiểm chứng trên máy `NHATHAO`. Chuyển thẳng sang **Mốc M3** (lõi nơ-ron `bin` `M1`, baselines `B0/B1/B2`, và bộ máy `Wake–Sleep` trong `src/core/` & `src/learning/`) theo chi tiết trong [docs/PLAN.md](PLAN.md).

@@ -2,7 +2,7 @@
 
 - **Ngày tạo / cập nhật:** 2026-12-07
 - **Tên dự án, package & model:** **`bin`** (`bin==0.1.0`)
-- **Trạng thái:** `[ĐÃ XONG & TỐI ƯU MỐC M0 — ĐÃ ĐỒNG BỘ 26 NGHIÊN CỨU — SẴN SÀNG TRIỂN KHAI MỐC M1]`
+- **Trạng thái:** `[ĐÃ XONG M0 + M1 + M2 — ĐÃ ĐỒNG BỘ 26 NGHIÊN CỨU — SẴN SÀNG TRIỂN KHAI MỐC M3]`
 - **Thư mục dự án:** `D:\nhathao\Projects\bin` (máy chính `NHATHAO`)
 - **Tài liệu liên kết:**
   - [PROJECT_SPEC.md](PROJECT_SPEC.md) — Đặc tả dài hạn & thông số phần cứng `[ĐÃ ĐO]` (`NHATHAO`: Windows 11 Home `26H2`, `i5-13420H` `8C/12T`, **RTX 3050 6 GB Laptop** `75W` `sm_86` trống `6002 MiB`, driver `560.94` / CUDA `12.6`, BF16 GEMM **`18.80 TFLOPS`**, RAM `16 GB` DDR5-5600, pagefile auto `~2.62 GB` trên `C:\`, `LongPathsEnabled = 1`, NVMe `SKHynix 1 TB`, `C:\` trống `304.44 GB`, `D:\` trống `147.20 GB`, `.venv` `CPython 3.13.18` + `torch==2.14.1+cu126`).
@@ -290,7 +290,7 @@ Thực hiện tuần tự — **mốc trước xanh toàn bộ test rồi mới 
 
 ---
 
-### Mốc M1 — Kho SQLite 4 tầng (+ PPR), Hạt giống, `BinGraph` & Soft Surface EN–VI *(tiếp theo)*
+### Mốc M1 — Kho SQLite 4 tầng (+ PPR), Hạt giống, `BinGraph` & Soft Surface EN–VI `[ĐÃ HOÀN TẤT]`
 
 | File `[NEW]` | Nhiệm vụ cụ thể | Tham chiếu công thức/thiết kế |
 | :--- | :--- | :--- |
@@ -303,7 +303,7 @@ Thực hiện tuần tự — **mốc trước xanh toàn bộ test rồi mới 
 
 ---
 
-### Mốc M2 — Thế giới mô phỏng Mini-World, MLC Episodes & Hợp đồng `Environment ↔ Brain`
+### Mốc M2 — Thế giới mô phỏng Mini-World, MLC Episodes & Hợp đồng `Environment ↔ Brain` `[ĐÃ HOÀN TẤT]`
 
 | File `[NEW]` | Nhiệm vụ cụ thể | Tham chiếu công thức/thiết kế |
 | :--- | :--- | :--- |
@@ -313,7 +313,7 @@ Thực hiện tuần tự — **mốc trước xanh toàn bộ test rồi mới 
 
 ---
 
-### Mốc M3 — Lõi nơ-ron `bin` (`M1`), Baselines (`B0/B1/B2`) & `Wake–Sleep` Engine
+### Mốc M3 — Lõi nơ-ron `bin` (`M1`), Baselines (`B0/B1/B2`) & `Wake–Sleep` Engine *(tiếp theo)*
 
 | File `[NEW]` | Nhiệm vụ cụ thể | Tham chiếu công thức/thiết kế |
 | :--- | :--- | :--- |
@@ -352,10 +352,10 @@ Thực hiện tuần tự — **mốc trước xanh toàn bộ test rồi mới 
 ## 6. Kế hoạch kiểm chứng (Verification Plan)
 
 ### 6.1. Automated Tests (`.\.venv\Scripts\python.exe -m pytest -v`)
-- `tests/test_m0_env.py` *(đã xanh — `8 passed`)*: Strict config validation, typo rejection, `resolve_effective_config`, data-driven profile select, `d_head` warp alignment, `create_run_dir`, SQLite WAL UTF-8.
-- `tests/test_memory_store.py` *(M1)*: Dual-DB (`base_knowledge.db` + `user_memory.db` + read-only pack), **pack/unpack `embed BLOB` (`float16`, `128B`)**, `teacher_logits` + `surprise_score`, `TRANSIENT` vs `DEFINITIONAL`, **`hybrid_retrieve()` (cosine vector + PPR 2–4 hop `< 5 ms`)**, `safe_snapshot()` WAL checkpoint, `CANDIDATE → VERIFIED`.
-- `tests/test_surface_roundtrip.py` *(M1)*: EN lemma/inflect (bất quy tắc), VI NFC + **Soft Lattice giữ từ đồng âm & chồng lấn**, tách/gắn **Pragmatic Wrapper**, bijection `SemanticFrame ↔ BinGraph` + `graphs_isomorphic()`, UTF-8 OOV.
-- `tests/test_mini_world.py` *(M2)*: Xác định theo seed, bắc cầu `2–4` hop + chuỗi hop ground-truth, từ chối hành động vô lý, `UNKNOWN`, OOD split không rò rỉ, **MLC dynamic episode**, biến thể tự nhiên `20–30%`, calibration split độc lập.
+- `tests/test_m0_env.py` *(M0 — đã xanh)*: Strict config type/range validation, typo rejection, `get_default_model_config()` cache clear, `resolve_effective_config`, data-driven profile select, `d_head` warp alignment, `create_run_dir`, `save_checkpoint_atomic`, `configure_torch_runtime`, SQLite WAL UTF-8.
+- `tests/test_memory_store.py` *(M1 — đã xanh)*: Dual-DB (`base_knowledge.db` + `user_memory.db` + read-only pack), **pack/unpack `embed BLOB` (`float16`, `128B`)**, `schema_meta` dtype/dim guard, reentrant `transaction()`, `teacher_logits` + `surprise_score`, `TRANSIENT` vs `DEFINITIONAL`, **`hybrid_retrieve()` (cosine vector + PPR 2–4 hop `< 5 ms`)**, `safe_snapshot()` WAL checkpoint, M3 Sleep replay helpers, `CANDIDATE → VERIFIED`.
+- `tests/test_surface_roundtrip.py` *(M1 — đã xanh)*: EN lemma/inflect (bất quy tắc, stacked modals), VI NFC + **Soft Lattice giữ từ đồng âm & chồng lấn**, tách/gắn **Pragmatic Wrapper**, `knowledge_epoch` read cache, bijection `SemanticFrame ↔ BinGraph` (`N_E = 62` gồm `LOCKED_BY`) + `graphs_isomorphic()`, UTF-8 OOV.
+- `tests/test_mini_world.py` *(M2 — đã xanh)*: Hợp đồng `Environment ↔ Brain` (`NL` & `CODE`, `MappingProxyType`), xác định theo seed, 8 hành động lõi + `lock`/`unlock`, bắc cầu `2–4` hop + chuỗi hop ground-truth trên `1,000+` distractor facts, từ chối hành động vô lý, `UNKNOWN`, OOD split `0%` rò rỉ, **MLC dynamic episode**, biến thể tự nhiên `20–30%` (5 loại), calibration split độc lập (`15–20%` `UNKNOWN`).
 - `tests/test_math_and_shapes.py` *(M3)*: Hợp đồng tensor ([Mục 4.2](AI_RESEARCH_FOUNDATIONS.md#L253)), AMP `fp32/bf16` không `NaN`, **`Slot Attention` tổng trọng số `= 1` theo trục slot**, **`EdgeBiasedGraphAttention` bất biến hoán vị**, **`10,000` bước Gated Delta-Rule `β ∈ (0, 2)` không nổ norm + giải đúng bài test *parity***, gradient TBPTT `detach()`, `EMA` warmup, **`ContinualBackprop` reset nơ-ron không làm giật output logits**.
 - `tests/test_zero_retrain_concept.py` *(M3)*: Thêm khái niệm mới ở pha *Wake* (`0` backward) → nhận diện, trỏ slot & sinh câu đúng cả Anh lẫn Việt.
 - `tests/test_formula_inducer.py` *(M3)*: Bóc tiểu từ ngữ khí VI, slot tùy chọn `?`, chấm điểm **MDL `ΔL > 0`**, từ chối mẫu xung đột, sinh `CANDIDATE` không tự promote, **Dreaming** sinh mẫu hợp lệ, rollback khi tụt hồi quy `> 2%`.
