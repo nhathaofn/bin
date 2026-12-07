@@ -1,0 +1,848 @@
+[
+  {
+    "construction_id": "vi_assert_action",
+    "lang": "VI",
+    "intent": "ASSERT",
+    "name": "Vietnamese declarative action clause with optional pro-drop",
+    "priority": 1.0,
+    "pattern": [
+      {"kind": "slot", "role": "AGENT", "pos": "NP", "optional": true, "classifier": "auto"},
+      {"kind": "aux", "aux_type": "tense_vi", "agree_role": null, "optional": true},
+      {"kind": "neg", "style": "vi_khong", "optional": true},
+      {"kind": "aux", "aux_type": "modal", "agree_role": null, "optional": true},
+      {"kind": "pred", "pos": "VERB", "agree_role": null, "form": "bare", "optional": false},
+      {"kind": "slot", "role": "PATIENT", "pos": "NP", "optional": true, "classifier": "auto"},
+      {"kind": "literal", "text": "từ", "optional": true, "requires_role": "SOURCE"},
+      {"kind": "slot", "role": "SOURCE", "pos": "NP", "optional": true, "classifier": "auto"},
+      {"kind": "literal", "text": "đến", "optional": true, "requires_role": "GOAL"},
+      {"kind": "slot", "role": "GOAL", "pos": "NP", "optional": true, "classifier": "auto"},
+      {"kind": "literal", "text": "trong", "optional": true, "requires_role": "LOCATION"},
+      {"kind": "slot", "role": "LOCATION", "pos": "NP", "optional": true, "classifier": "auto"}
+    ],
+    "frame_template": {
+      "required_roles": [],
+      "optional_roles": ["AGENT", "PATIENT", "SOURCE", "GOAL", "LOCATION"],
+      "predicates": [],
+      "connectors": [],
+      "punctuation": ".",
+      "example_vi": "Con chó ăn bánh mì trong bếp."
+    }
+  },
+  {
+    "construction_id": "vi_assert_put_transfer",
+    "lang": "VI",
+    "intent": "ASSERT",
+    "name": "Vietnamese placement and transfer clause with optional pro-drop",
+    "priority": 1.55,
+    "pattern": [
+      {"kind": "slot", "role": "AGENT", "pos": "NP", "optional": true, "classifier": "auto"},
+      {"kind": "aux", "aux_type": "tense_vi", "agree_role": null, "optional": true},
+      {"kind": "neg", "style": "vi_khong", "optional": true},
+      {"kind": "aux", "aux_type": "modal", "agree_role": null, "optional": true},
+      {"kind": "pred", "pos": "VERB", "agree_role": null, "form": "bare", "optional": false},
+      {"kind": "slot", "role": "THEME", "pos": "NP", "optional": false, "classifier": "auto"},
+      {"kind": "literal", "text": "vào", "optional": true, "requires_role": "LOCATION"},
+      {"kind": "slot", "role": "LOCATION", "pos": "NP", "optional": true, "classifier": "auto"},
+      {"kind": "literal", "text": "cho", "optional": true, "requires_role": "RECIPIENT"},
+      {"kind": "slot", "role": "RECIPIENT", "pos": "NP", "optional": true, "classifier": "auto"}
+    ],
+    "frame_template": {
+      "required_roles": ["THEME"],
+      "optional_roles": ["AGENT", "LOCATION", "RECIPIENT"],
+      "predicates": ["CONCEPT:put", "CONCEPT:give"],
+      "connectors": [],
+      "punctuation": ".",
+      "example_vi": "Người giáo viên đưa quyển sách cho người học sinh."
+    }
+  },
+  {
+    "construction_id": "vi_assert_take_source",
+    "lang": "VI",
+    "intent": "ASSERT",
+    "name": "Vietnamese removal take-from-source clause with optional pro-drop",
+    "priority": 1.6,
+    "pattern": [
+      {"kind": "slot", "role": "AGENT", "pos": "NP", "optional": true, "classifier": "auto"},
+      {"kind": "aux", "aux_type": "tense_vi", "agree_role": null, "optional": true},
+      {"kind": "neg", "style": "vi_khong", "optional": true},
+      {"kind": "aux", "aux_type": "modal", "agree_role": null, "optional": true},
+      {"kind": "pred", "pos": "VERB", "agree_role": null, "form": "bare", "optional": false},
+      {"kind": "slot", "role": "THEME", "pos": "NP", "optional": false, "classifier": "auto"},
+      {"kind": "literal", "text": "từ", "optional": true, "requires_role": "SOURCE"},
+      {"kind": "slot", "role": "SOURCE", "pos": "NP", "optional": true, "classifier": "auto"},
+      {"kind": "literal", "text": "đến", "optional": true, "requires_role": "GOAL"},
+      {"kind": "slot", "role": "GOAL", "pos": "NP", "optional": true, "classifier": "auto"}
+    ],
+    "frame_template": {
+      "required_roles": ["THEME"],
+      "optional_roles": ["AGENT", "SOURCE", "GOAL"],
+      "predicates": ["CONCEPT:take"],
+      "connectors": [],
+      "punctuation": ".",
+      "example_vi": "Người học sinh đã lấy quả táo từ cái hộp."
+    }
+  },
+  {
+    "construction_id": "vi_assert_location",
+    "lang": "VI",
+    "intent": "ASSERT",
+    "name": "Vietnamese spatial location assertion with optional pro-drop",
+    "priority": 1.6,
+    "pattern": [
+      {"kind": "slot", "role": "THEME", "pos": "NP", "optional": true, "classifier": "auto"},
+      {"kind": "aux", "aux_type": "tense_vi", "agree_role": null, "optional": true},
+      {"kind": "neg", "style": "vi_khong", "optional": true},
+      {"kind": "aux", "aux_type": "modal", "agree_role": null, "optional": true},
+      {"kind": "literal", "text": "ở", "optional": false},
+      {"kind": "pred", "pos": "PREP", "agree_role": null, "form": "bare", "optional": false},
+      {"kind": "slot", "role": "LOCATION", "pos": "NP", "optional": false, "classifier": "auto"}
+    ],
+    "frame_template": {
+      "required_roles": ["LOCATION"],
+      "optional_roles": ["THEME"],
+      "predicates": ["CONCEPT:at_in", "CONCEPT:at_on", "CONCEPT:at_under", "CONCEPT:at_near", "CONCEPT:at_beside"],
+      "connectors": [],
+      "punctuation": ".",
+      "example_vi": "Con mèo ở trong cái hộp đỏ."
+    }
+  },
+  {
+    "construction_id": "vi_topic_location",
+    "lang": "VI",
+    "intent": "ASSERT",
+    "name": "Vietnamese topic-comment location assertion",
+    "priority": 1.9,
+    "pattern": [
+      {"kind": "slot", "role": "TOPIC", "pos": "NP", "optional": false, "classifier": "auto"},
+      {"kind": "literal", "text": "thì", "optional": false, "requires_role": "TOPIC"},
+      {"kind": "slot", "role": "THEME", "pos": "NP", "optional": true, "classifier": "auto"},
+      {"kind": "aux", "aux_type": "tense_vi", "agree_role": null, "optional": true},
+      {"kind": "neg", "style": "vi_khong", "optional": true},
+      {"kind": "aux", "aux_type": "modal", "agree_role": null, "optional": true},
+      {"kind": "literal", "text": "ở", "optional": false},
+      {"kind": "pred", "pos": "PREP", "agree_role": null, "form": "bare", "optional": false},
+      {"kind": "slot", "role": "LOCATION", "pos": "NP", "optional": false, "classifier": "auto"}
+    ],
+    "frame_template": {
+      "required_roles": ["TOPIC", "LOCATION"],
+      "optional_roles": ["THEME"],
+      "predicates": ["CONCEPT:at_in", "CONCEPT:at_on", "CONCEPT:at_under", "CONCEPT:at_near", "CONCEPT:at_beside"],
+      "connectors": [],
+      "punctuation": ".",
+      "example_vi": "Con mèo thì ở trong bếp."
+    }
+  },
+  {
+    "construction_id": "vi_topic_action",
+    "lang": "VI",
+    "intent": "ASSERT",
+    "name": "Vietnamese topic-comment action clause",
+    "priority": 1.85,
+    "pattern": [
+      {"kind": "slot", "role": "TOPIC", "pos": "NP", "optional": false, "classifier": "auto"},
+      {"kind": "literal", "text": "thì", "optional": false, "requires_role": "TOPIC"},
+      {"kind": "slot", "role": "AGENT", "pos": "NP", "optional": true, "classifier": "auto"},
+      {"kind": "aux", "aux_type": "tense_vi", "agree_role": null, "optional": true},
+      {"kind": "neg", "style": "vi_khong", "optional": true},
+      {"kind": "aux", "aux_type": "modal", "agree_role": null, "optional": true},
+      {"kind": "pred", "pos": "VERB", "agree_role": null, "form": "bare", "optional": false},
+      {"kind": "slot", "role": "PATIENT", "pos": "NP", "optional": true, "classifier": "auto"},
+      {"kind": "literal", "text": "trong", "optional": true, "requires_role": "LOCATION"},
+      {"kind": "slot", "role": "LOCATION", "pos": "NP", "optional": true, "classifier": "auto"}
+    ],
+    "frame_template": {
+      "required_roles": ["TOPIC"],
+      "optional_roles": ["AGENT", "PATIENT", "LOCATION"],
+      "predicates": [],
+      "connectors": [],
+      "punctuation": ".",
+      "example_vi": "Cái chìa khóa thì bạn đặt trong cái hộp."
+    }
+  },
+  {
+    "construction_id": "vi_assert_copula",
+    "lang": "VI",
+    "intent": "ASSERT",
+    "name": "Vietnamese IS_A and property clause with optional topic",
+    "priority": 1.5,
+    "pattern": [
+      {"kind": "slot", "role": "TOPIC", "pos": "NP", "optional": true, "classifier": "auto"},
+      {"kind": "literal", "text": "thì", "optional": true, "requires_role": "TOPIC"},
+      {"kind": "slot", "role": "THEME", "pos": "NP", "optional": false, "classifier": "auto"},
+      {"kind": "aux", "aux_type": "tense_vi", "agree_role": null, "optional": true},
+      {"kind": "neg", "style": "vi_khong", "optional": true},
+      {"kind": "aux", "aux_type": "modal", "agree_role": null, "optional": true},
+      {"kind": "literal", "text": "phải", "optional": true, "requires_role": "IS_A", "requires_mod": "NEG"},
+      {"kind": "literal", "text": "là", "optional": true, "requires_role": "IS_A"},
+      {"kind": "slot", "role": "IS_A", "pos": "NP", "optional": true, "classifier": "auto"},
+      {"kind": "slot", "role": "HAS_PROP", "pos": "ADJ", "optional": true, "classifier": "none"}
+    ],
+    "frame_template": {
+      "required_roles": ["THEME"],
+      "optional_roles": ["TOPIC", "IS_A", "HAS_PROP"],
+      "predicates": ["CONCEPT:be"],
+      "connectors": [],
+      "punctuation": ".",
+      "example_vi": "Con mèo là động vật nhỏ."
+    }
+  },
+  {
+    "construction_id": "vi_assert_possession",
+    "lang": "VI",
+    "intent": "ASSERT",
+    "name": "Vietnamese possession clause with optional pro-drop",
+    "priority": 1.5,
+    "pattern": [
+      {"kind": "slot", "role": "POSSESSOR", "pos": "NP", "optional": true, "classifier": "auto"},
+      {"kind": "aux", "aux_type": "tense_vi", "agree_role": null, "optional": true},
+      {"kind": "neg", "style": "vi_khong", "optional": true},
+      {"kind": "aux", "aux_type": "modal", "agree_role": null, "optional": true},
+      {"kind": "pred", "pos": "VERB", "agree_role": null, "form": "bare", "optional": false},
+      {"kind": "slot", "role": "THEME", "pos": "NP", "optional": false, "classifier": "auto"}
+    ],
+    "frame_template": {
+      "required_roles": ["THEME"],
+      "optional_roles": ["POSSESSOR"],
+      "predicates": ["CONCEPT:have"],
+      "connectors": [],
+      "punctuation": ".",
+      "example_vi": "Người học sinh có quyển sách."
+    }
+  },
+  {
+    "construction_id": "vi_assert_exist",
+    "lang": "VI",
+    "intent": "ASSERT",
+    "name": "Vietnamese existential clause (trong LOC có THEME)",
+    "priority": 1.55,
+    "pattern": [
+      {"kind": "literal", "text": "trong", "optional": true, "requires_role": "LOCATION"},
+      {"kind": "slot", "role": "LOCATION", "pos": "NP", "optional": true, "classifier": "auto"},
+      {"kind": "aux", "aux_type": "tense_vi", "agree_role": null, "optional": true},
+      {"kind": "neg", "style": "vi_khong", "optional": true},
+      {"kind": "aux", "aux_type": "modal", "agree_role": null, "optional": true},
+      {"kind": "literal", "text": "có", "optional": false},
+      {"kind": "slot", "role": "THEME", "pos": "NP", "optional": false, "classifier": "auto"}
+    ],
+    "frame_template": {
+      "required_roles": ["THEME"],
+      "optional_roles": ["LOCATION"],
+      "predicates": ["CONCEPT:exist"],
+      "connectors": [],
+      "punctuation": ".",
+      "example_vi": "Trong cái hộp có một con mèo."
+    }
+  },
+  {
+    "construction_id": "vi_assert_because",
+    "lang": "VI",
+    "intent": "ASSERT",
+    "name": "Vietnamese causal because action clause",
+    "priority": 1.8,
+    "pattern": [
+      {"kind": "slot", "role": "AGENT", "pos": "NP", "optional": true, "classifier": "auto"},
+      {"kind": "aux", "aux_type": "tense_vi", "agree_role": null, "optional": true},
+      {"kind": "neg", "style": "vi_khong", "optional": true},
+      {"kind": "aux", "aux_type": "modal", "agree_role": null, "optional": true},
+      {"kind": "pred", "pos": "VERB", "agree_role": null, "form": "bare", "optional": false},
+      {"kind": "slot", "role": "PATIENT", "pos": "NP", "optional": true, "classifier": "auto"},
+      {"kind": "literal", "text": "vì", "optional": false},
+      {"kind": "clause", "connector": "BECAUSE", "optional": false}
+    ],
+    "frame_template": {
+      "required_roles": [],
+      "optional_roles": ["AGENT", "PATIENT"],
+      "predicates": [],
+      "connectors": ["BECAUSE"],
+      "punctuation": ".",
+      "example_vi": "Đứa trẻ uống nước vì ngày nóng."
+    }
+  },
+  {
+    "construction_id": "vi_assert_because_state",
+    "lang": "VI",
+    "intent": "ASSERT",
+    "name": "Vietnamese causal because state or location clause",
+    "priority": 1.85,
+    "pattern": [
+      {"kind": "slot", "role": "THEME", "pos": "NP", "optional": false, "classifier": "auto"},
+      {"kind": "aux", "aux_type": "tense_vi", "agree_role": null, "optional": true},
+      {"kind": "neg", "style": "vi_khong", "optional": true},
+      {"kind": "aux", "aux_type": "modal", "agree_role": null, "optional": true},
+      {"kind": "literal", "text": "ở", "optional": true, "requires_role": "LOCATION"},
+      {"kind": "pred", "pos": "PREP", "agree_role": null, "form": "bare", "optional": true},
+      {"kind": "slot", "role": "LOCATION", "pos": "NP", "optional": true, "classifier": "auto"},
+      {"kind": "literal", "text": "phải", "optional": true, "requires_role": "IS_A", "requires_mod": "NEG"},
+      {"kind": "literal", "text": "là", "optional": true, "requires_role": "IS_A"},
+      {"kind": "slot", "role": "IS_A", "pos": "NP", "optional": true, "classifier": "auto"},
+      {"kind": "slot", "role": "HAS_PROP", "pos": "ADJ", "optional": true, "classifier": "none"},
+      {"kind": "literal", "text": "vì", "optional": false},
+      {"kind": "clause", "connector": "BECAUSE", "optional": false}
+    ],
+    "frame_template": {
+      "required_roles": ["THEME"],
+      "optional_roles": ["LOCATION", "IS_A", "HAS_PROP"],
+      "predicates": ["CONCEPT:be", "CONCEPT:at_in", "CONCEPT:at_on", "CONCEPT:at_under", "CONCEPT:at_near", "CONCEPT:at_beside"],
+      "connectors": ["BECAUSE"],
+      "punctuation": ".",
+      "example_vi": "Con mèo ở trong bếp vì đêm lạnh."
+    }
+  },
+  {
+    "construction_id": "vi_assert_conditional",
+    "lang": "VI",
+    "intent": "ASSERT",
+    "name": "Vietnamese conditional if-then action clause",
+    "priority": 1.8,
+    "pattern": [
+      {"kind": "literal", "text": "nếu", "optional": false},
+      {"kind": "clause", "connector": "IF_THEN", "optional": false},
+      {"kind": "literal", "text": "thì", "optional": false},
+      {"kind": "slot", "role": "AGENT", "pos": "NP", "optional": true, "classifier": "auto"},
+      {"kind": "aux", "aux_type": "tense_vi", "agree_role": null, "optional": true},
+      {"kind": "neg", "style": "vi_khong", "optional": true},
+      {"kind": "aux", "aux_type": "modal", "agree_role": null, "optional": true},
+      {"kind": "pred", "pos": "VERB", "agree_role": null, "form": "bare", "optional": false},
+      {"kind": "slot", "role": "PATIENT", "pos": "NP", "optional": true, "classifier": "auto"}
+    ],
+    "frame_template": {
+      "required_roles": [],
+      "optional_roles": ["AGENT", "PATIENT"],
+      "predicates": [],
+      "connectors": ["IF_THEN"],
+      "punctuation": ".",
+      "example_vi": "Nếu cái hộp mở thì người học sinh lấy cái chìa khóa."
+    }
+  },
+  {
+    "construction_id": "vi_assert_conditional_state",
+    "lang": "VI",
+    "intent": "ASSERT",
+    "name": "Vietnamese conditional if-then state or location clause",
+    "priority": 1.85,
+    "pattern": [
+      {"kind": "literal", "text": "nếu", "optional": false},
+      {"kind": "clause", "connector": "IF_THEN", "optional": false},
+      {"kind": "literal", "text": "thì", "optional": false},
+      {"kind": "slot", "role": "THEME", "pos": "NP", "optional": false, "classifier": "auto"},
+      {"kind": "aux", "aux_type": "tense_vi", "agree_role": null, "optional": true},
+      {"kind": "neg", "style": "vi_khong", "optional": true},
+      {"kind": "aux", "aux_type": "modal", "agree_role": null, "optional": true},
+      {"kind": "literal", "text": "ở", "optional": true, "requires_role": "LOCATION"},
+      {"kind": "pred", "pos": "PREP", "agree_role": null, "form": "bare", "optional": true},
+      {"kind": "slot", "role": "LOCATION", "pos": "NP", "optional": true, "classifier": "auto"},
+      {"kind": "literal", "text": "phải", "optional": true, "requires_role": "IS_A", "requires_mod": "NEG"},
+      {"kind": "literal", "text": "là", "optional": true, "requires_role": "IS_A"},
+      {"kind": "slot", "role": "IS_A", "pos": "NP", "optional": true, "classifier": "auto"},
+      {"kind": "slot", "role": "HAS_PROP", "pos": "ADJ", "optional": true, "classifier": "none"}
+    ],
+    "frame_template": {
+      "required_roles": ["THEME"],
+      "optional_roles": ["LOCATION", "IS_A", "HAS_PROP"],
+      "predicates": ["CONCEPT:be", "CONCEPT:at_in", "CONCEPT:at_on", "CONCEPT:at_under", "CONCEPT:at_near", "CONCEPT:at_beside"],
+      "connectors": ["IF_THEN"],
+      "punctuation": ".",
+      "example_vi": "Nếu cái cửa mở thì con mèo ở trong vườn."
+    }
+  },
+  {
+    "construction_id": "vi_assert_coord",
+    "lang": "VI",
+    "intent": "ASSERT",
+    "name": "Vietnamese coordinated action clause (và/hoặc/nhưng/rồi)",
+    "priority": 1.75,
+    "pattern": [
+      {"kind": "slot", "role": "AGENT", "pos": "NP", "optional": true, "classifier": "auto"},
+      {"kind": "aux", "aux_type": "tense_vi", "agree_role": null, "optional": true},
+      {"kind": "neg", "style": "vi_khong", "optional": true},
+      {"kind": "aux", "aux_type": "modal", "agree_role": null, "optional": true},
+      {"kind": "pred", "pos": "VERB", "agree_role": null, "form": "bare", "optional": false},
+      {"kind": "slot", "role": "PATIENT", "pos": "NP", "optional": true, "classifier": "auto"},
+      {"kind": "literal", "text": "và", "optional": true, "requires_connector": "AND"},
+      {"kind": "clause", "connector": "AND", "optional": true},
+      {"kind": "literal", "text": "hoặc", "optional": true, "requires_connector": "OR"},
+      {"kind": "clause", "connector": "OR", "optional": true},
+      {"kind": "literal", "text": "nhưng", "optional": true, "requires_connector": "BUT"},
+      {"kind": "clause", "connector": "BUT", "optional": true},
+      {"kind": "literal", "text": "rồi", "optional": true, "requires_connector": "THEN"},
+      {"kind": "clause", "connector": "THEN", "optional": true}
+    ],
+    "frame_template": {
+      "required_roles": [],
+      "optional_roles": ["AGENT", "PATIENT"],
+      "predicates": [],
+      "connectors": ["AND", "OR", "BUT", "THEN"],
+      "punctuation": ".",
+      "example_vi": "Con chó ăn bánh mì và con mèo ngủ."
+    }
+  },
+  {
+    "construction_id": "vi_assert_coord_state",
+    "lang": "VI",
+    "intent": "ASSERT",
+    "name": "Vietnamese coordinated state or location clause (và/hoặc/nhưng/rồi)",
+    "priority": 1.8,
+    "pattern": [
+      {"kind": "slot", "role": "THEME", "pos": "NP", "optional": false, "classifier": "auto"},
+      {"kind": "aux", "aux_type": "tense_vi", "agree_role": null, "optional": true},
+      {"kind": "neg", "style": "vi_khong", "optional": true},
+      {"kind": "aux", "aux_type": "modal", "agree_role": null, "optional": true},
+      {"kind": "literal", "text": "ở", "optional": true, "requires_role": "LOCATION"},
+      {"kind": "pred", "pos": "PREP", "agree_role": null, "form": "bare", "optional": true},
+      {"kind": "slot", "role": "LOCATION", "pos": "NP", "optional": true, "classifier": "auto"},
+      {"kind": "literal", "text": "phải", "optional": true, "requires_role": "IS_A", "requires_mod": "NEG"},
+      {"kind": "literal", "text": "là", "optional": true, "requires_role": "IS_A"},
+      {"kind": "slot", "role": "IS_A", "pos": "NP", "optional": true, "classifier": "auto"},
+      {"kind": "slot", "role": "HAS_PROP", "pos": "ADJ", "optional": true, "classifier": "none"},
+      {"kind": "literal", "text": "và", "optional": true, "requires_connector": "AND"},
+      {"kind": "clause", "connector": "AND", "optional": true},
+      {"kind": "literal", "text": "hoặc", "optional": true, "requires_connector": "OR"},
+      {"kind": "clause", "connector": "OR", "optional": true},
+      {"kind": "literal", "text": "nhưng", "optional": true, "requires_connector": "BUT"},
+      {"kind": "clause", "connector": "BUT", "optional": true},
+      {"kind": "literal", "text": "rồi", "optional": true, "requires_connector": "THEN"},
+      {"kind": "clause", "connector": "THEN", "optional": true}
+    ],
+    "frame_template": {
+      "required_roles": ["THEME"],
+      "optional_roles": ["LOCATION", "IS_A", "HAS_PROP"],
+      "predicates": ["CONCEPT:be", "CONCEPT:at_in", "CONCEPT:at_on", "CONCEPT:at_under", "CONCEPT:at_near", "CONCEPT:at_beside"],
+      "connectors": ["AND", "OR", "BUT", "THEN"],
+      "punctuation": ".",
+      "example_vi": "Con mèo ở trong bếp và con chó ở trong vườn."
+    }
+  },
+  {
+    "construction_id": "vi_ask_wh_location",
+    "lang": "VI",
+    "intent": "ASK_WH",
+    "name": "Vietnamese WH location question with optional tense and pro-drop",
+    "priority": 1.6,
+    "pattern": [
+      {"kind": "slot", "role": "THEME", "pos": "NP", "optional": true, "classifier": "auto"},
+      {"kind": "aux", "aux_type": "tense_vi", "agree_role": null, "optional": true},
+      {"kind": "literal", "text": "ở", "optional": false},
+      {"kind": "wh", "role": "LOCATION", "default_text": "đâu", "optional": false}
+    ],
+    "frame_template": {
+      "required_roles": ["LOCATION"],
+      "optional_roles": ["THEME"],
+      "predicates": ["CONCEPT:at_in", "CONCEPT:at_on", "CONCEPT:at_under", "CONCEPT:at_near", "CONCEPT:at_beside", "CONCEPT:be"],
+      "connectors": [],
+      "punctuation": "?",
+      "example_vi": "Con mèo ở đâu?"
+    }
+  },
+  {
+    "construction_id": "vi_ask_wh_patient",
+    "lang": "VI",
+    "intent": "ASK_WH",
+    "name": "Vietnamese WH object question with optional pro-drop",
+    "priority": 1.3,
+    "pattern": [
+      {"kind": "slot", "role": "AGENT", "pos": "NP", "optional": true, "classifier": "auto"},
+      {"kind": "aux", "aux_type": "tense_vi", "agree_role": null, "optional": true},
+      {"kind": "aux", "aux_type": "modal", "agree_role": null, "optional": true},
+      {"kind": "pred", "pos": "VERB", "agree_role": null, "form": "bare", "optional": false},
+      {"kind": "wh", "role": "PATIENT", "default_text": "gì", "optional": false}
+    ],
+    "frame_template": {
+      "required_roles": ["PATIENT"],
+      "optional_roles": ["AGENT"],
+      "predicates": [],
+      "connectors": [],
+      "punctuation": "?",
+      "example_vi": "Con mèo ăn gì?"
+    }
+  },
+  {
+    "construction_id": "vi_ask_wh_agent",
+    "lang": "VI",
+    "intent": "ASK_WH",
+    "name": "Vietnamese WH subject agent question",
+    "priority": 1.35,
+    "pattern": [
+      {"kind": "wh", "role": "AGENT", "default_text": "ai", "optional": false},
+      {"kind": "aux", "aux_type": "tense_vi", "agree_role": null, "optional": true},
+      {"kind": "neg", "style": "vi_khong", "optional": true},
+      {"kind": "aux", "aux_type": "modal", "agree_role": null, "optional": true},
+      {"kind": "pred", "pos": "VERB", "agree_role": null, "form": "bare", "optional": false},
+      {"kind": "slot", "role": "PATIENT", "pos": "NP", "optional": true, "classifier": "auto"},
+      {"kind": "slot", "role": "THEME", "pos": "NP", "optional": true, "classifier": "auto"}
+    ],
+    "frame_template": {
+      "required_roles": ["AGENT"],
+      "optional_roles": ["PATIENT", "THEME"],
+      "predicates": [],
+      "connectors": [],
+      "punctuation": "?",
+      "example_vi": "Ai mở cái cửa?"
+    }
+  },
+  {
+    "construction_id": "vi_ask_wh_theme",
+    "lang": "VI",
+    "intent": "ASK_WH",
+    "name": "Vietnamese WH theme or contents question",
+    "priority": 1.5,
+    "pattern": [
+      {"kind": "literal", "text": "trong", "optional": true, "requires_role": "LOCATION"},
+      {"kind": "slot", "role": "LOCATION", "pos": "NP", "optional": true, "classifier": "auto"},
+      {"kind": "aux", "aux_type": "tense_vi", "agree_role": null, "optional": true},
+      {"kind": "literal", "text": "có", "optional": false},
+      {"kind": "wh", "role": "THEME", "default_text": "cái gì", "optional": false}
+    ],
+    "frame_template": {
+      "required_roles": ["THEME"],
+      "optional_roles": ["LOCATION"],
+      "predicates": ["CONCEPT:at_in", "CONCEPT:at_on", "CONCEPT:at_under", "CONCEPT:at_near", "CONCEPT:at_beside", "CONCEPT:be", "CONCEPT:exist"],
+      "connectors": [],
+      "punctuation": "?",
+      "example_vi": "Trong cái hộp có cái gì?"
+    }
+  },
+  {
+    "construction_id": "vi_ask_wh_quantity",
+    "lang": "VI",
+    "intent": "ASK_WH",
+    "name": "Vietnamese WH quantity bao-nhiêu question",
+    "priority": 1.55,
+    "pattern": [
+      {"kind": "literal", "text": "có", "optional": false},
+      {"kind": "wh", "role": "QUANTITY", "default_text": "bao nhiêu", "optional": false},
+      {"kind": "slot", "role": "THEME", "pos": "NP", "optional": false, "classifier": "auto"},
+      {"kind": "literal", "text": "ở", "optional": true, "requires_role": "LOCATION"},
+      {"kind": "pred", "pos": "PREP", "agree_role": null, "form": "bare", "optional": true},
+      {"kind": "slot", "role": "LOCATION", "pos": "NP", "optional": true, "classifier": "auto"}
+    ],
+    "frame_template": {
+      "required_roles": ["QUANTITY", "THEME"],
+      "optional_roles": ["LOCATION"],
+      "predicates": [],
+      "connectors": [],
+      "punctuation": "?",
+      "example_vi": "Có bao nhiêu quả táo ở trong cái hộp?"
+    }
+  },
+  {
+    "construction_id": "vi_ask_wh_why",
+    "lang": "VI",
+    "intent": "ASK_WH",
+    "name": "Vietnamese WH reason tại-sao action question",
+    "priority": 1.4,
+    "pattern": [
+      {"kind": "wh", "role": "BECAUSE", "default_text": "tại sao", "optional": false},
+      {"kind": "slot", "role": "AGENT", "pos": "NP", "optional": true, "classifier": "auto"},
+      {"kind": "aux", "aux_type": "tense_vi", "agree_role": null, "optional": true},
+      {"kind": "neg", "style": "vi_khong", "optional": true},
+      {"kind": "aux", "aux_type": "modal", "agree_role": null, "optional": true},
+      {"kind": "pred", "pos": "VERB", "agree_role": null, "form": "bare", "optional": false},
+      {"kind": "slot", "role": "PATIENT", "pos": "NP", "optional": true, "classifier": "auto"}
+    ],
+    "frame_template": {
+      "required_roles": ["BECAUSE"],
+      "optional_roles": ["AGENT", "PATIENT"],
+      "predicates": [],
+      "connectors": [],
+      "punctuation": "?",
+      "example_vi": "Tại sao con chó chạy?"
+    }
+  },
+  {
+    "construction_id": "vi_ask_wh_why_state",
+    "lang": "VI",
+    "intent": "ASK_WH",
+    "name": "Vietnamese WH reason tại-sao state or location question",
+    "priority": 1.45,
+    "pattern": [
+      {"kind": "wh", "role": "BECAUSE", "default_text": "tại sao", "optional": false},
+      {"kind": "slot", "role": "THEME", "pos": "NP", "optional": false, "classifier": "auto"},
+      {"kind": "aux", "aux_type": "tense_vi", "agree_role": null, "optional": true},
+      {"kind": "neg", "style": "vi_khong", "optional": true},
+      {"kind": "aux", "aux_type": "modal", "agree_role": null, "optional": true},
+      {"kind": "literal", "text": "ở", "optional": true, "requires_role": "LOCATION"},
+      {"kind": "pred", "pos": "PREP", "agree_role": null, "form": "bare", "optional": true},
+      {"kind": "slot", "role": "LOCATION", "pos": "NP", "optional": true, "classifier": "auto"},
+      {"kind": "literal", "text": "phải", "optional": true, "requires_role": "IS_A", "requires_mod": "NEG"},
+      {"kind": "literal", "text": "là", "optional": true, "requires_role": "IS_A"},
+      {"kind": "slot", "role": "IS_A", "pos": "NP", "optional": true, "classifier": "auto"},
+      {"kind": "slot", "role": "HAS_PROP", "pos": "ADJ", "optional": true, "classifier": "none"}
+    ],
+    "frame_template": {
+      "required_roles": ["BECAUSE", "THEME"],
+      "optional_roles": ["LOCATION", "IS_A", "HAS_PROP"],
+      "predicates": ["CONCEPT:be", "CONCEPT:at_in", "CONCEPT:at_on", "CONCEPT:at_under", "CONCEPT:at_near", "CONCEPT:at_beside"],
+      "connectors": [],
+      "punctuation": "?",
+      "example_vi": "Tại sao con mèo ở trong bếp?"
+    }
+  },
+  {
+    "construction_id": "vi_ask_yn_state",
+    "lang": "VI",
+    "intent": "ASK_YN",
+    "name": "Vietnamese yes-no state or location question",
+    "priority": 1.5,
+    "pattern": [
+      {"kind": "slot", "role": "THEME", "pos": "NP", "optional": false, "classifier": "auto"},
+      {"kind": "literal", "text": "có", "optional": false},
+      {"kind": "aux", "aux_type": "tense_vi", "agree_role": null, "optional": true},
+      {"kind": "neg", "style": "vi_khong", "optional": true},
+      {"kind": "aux", "aux_type": "modal", "agree_role": null, "optional": true},
+      {"kind": "literal", "text": "ở", "optional": true, "requires_role": "LOCATION"},
+      {"kind": "pred", "pos": "PREP", "agree_role": null, "form": "bare", "optional": true},
+      {"kind": "slot", "role": "LOCATION", "pos": "NP", "optional": true, "classifier": "auto"},
+      {"kind": "literal", "text": "phải là", "optional": true, "requires_role": "IS_A"},
+      {"kind": "slot", "role": "IS_A", "pos": "NP", "optional": true, "classifier": "auto"},
+      {"kind": "slot", "role": "HAS_PROP", "pos": "ADJ", "optional": true, "classifier": "none"},
+      {"kind": "literal", "text": "không", "optional": false}
+    ],
+    "frame_template": {
+      "required_roles": ["THEME"],
+      "optional_roles": ["LOCATION", "IS_A", "HAS_PROP"],
+      "predicates": ["CONCEPT:be", "CONCEPT:at_in", "CONCEPT:at_on", "CONCEPT:at_under", "CONCEPT:at_near", "CONCEPT:at_beside"],
+      "connectors": [],
+      "punctuation": "?",
+      "example_vi": "Con mèo có ở trong cái hộp không?"
+    }
+  },
+  {
+    "construction_id": "vi_ask_yn_action",
+    "lang": "VI",
+    "intent": "ASK_YN",
+    "name": "Vietnamese yes-no action question with optional pro-drop",
+    "priority": 1.2,
+    "pattern": [
+      {"kind": "slot", "role": "AGENT", "pos": "NP", "optional": true, "classifier": "auto"},
+      {"kind": "literal", "text": "có", "optional": false},
+      {"kind": "aux", "aux_type": "tense_vi", "agree_role": null, "optional": true},
+      {"kind": "neg", "style": "vi_khong", "optional": true},
+      {"kind": "aux", "aux_type": "modal", "agree_role": null, "optional": true},
+      {"kind": "pred", "pos": "VERB", "agree_role": null, "form": "bare", "optional": false},
+      {"kind": "slot", "role": "PATIENT", "pos": "NP", "optional": true, "classifier": "auto"},
+      {"kind": "literal", "text": "không", "optional": false}
+    ],
+    "frame_template": {
+      "required_roles": [],
+      "optional_roles": ["AGENT", "PATIENT"],
+      "predicates": [],
+      "connectors": [],
+      "punctuation": "?",
+      "example_vi": "Người học sinh có đọc quyển sách không?"
+    }
+  },
+  {
+    "construction_id": "vi_command_action",
+    "lang": "VI",
+    "intent": "COMMAND",
+    "name": "Vietnamese imperative command",
+    "priority": 1.4,
+    "pattern": [
+      {"kind": "neg", "style": "vi_dung", "optional": true},
+      {"kind": "pred", "pos": "VERB", "agree_role": null, "form": "bare", "optional": false},
+      {"kind": "slot", "role": "PATIENT", "pos": "NP", "optional": true, "classifier": "auto"},
+      {"kind": "slot", "role": "THEME", "pos": "NP", "optional": true, "classifier": "auto"},
+      {"kind": "literal", "text": "từ", "optional": true, "requires_role": "SOURCE"},
+      {"kind": "slot", "role": "SOURCE", "pos": "NP", "optional": true, "classifier": "auto"},
+      {"kind": "literal", "text": "vào", "optional": true, "requires_role": "LOCATION"},
+      {"kind": "slot", "role": "LOCATION", "pos": "NP", "optional": true, "classifier": "auto"},
+      {"kind": "literal", "text": "đến", "optional": true, "requires_role": "GOAL"},
+      {"kind": "slot", "role": "GOAL", "pos": "NP", "optional": true, "classifier": "auto"},
+      {"kind": "literal", "text": "cho", "optional": true, "requires_role": "RECIPIENT"},
+      {"kind": "slot", "role": "RECIPIENT", "pos": "NP", "optional": true, "classifier": "auto"}
+    ],
+    "frame_template": {
+      "required_roles": [],
+      "optional_roles": ["PATIENT", "THEME", "SOURCE", "LOCATION", "GOAL", "RECIPIENT"],
+      "predicates": [],
+      "connectors": [],
+      "punctuation": "!",
+      "example_vi": "Mở cái hộp!"
+    }
+  },
+  {
+    "construction_id": "vi_teach_word",
+    "lang": "VI",
+    "intent": "TEACH_WORD",
+    "name": "Vietnamese lexical translation teaching",
+    "priority": 1.5,
+    "pattern": [
+      {"kind": "slot", "role": "THEME", "pos": "CONCEPT", "optional": false, "classifier": "none"},
+      {"kind": "literal", "text": "nghĩa là", "optional": false},
+      {"kind": "slot", "role": "TRANSLATION_OF", "pos": "CONCEPT", "optional": false, "classifier": "none"}
+    ],
+    "frame_template": {
+      "required_roles": ["THEME", "TRANSLATION_OF"],
+      "optional_roles": [],
+      "predicates": [],
+      "connectors": [],
+      "punctuation": ".",
+      "example_vi": "Mèo nghĩa là mèo."
+    }
+  },
+  {
+    "construction_id": "vi_teach_fact",
+    "lang": "VI",
+    "intent": "TEACH_FACT",
+    "name": "Vietnamese fact teaching assertion",
+    "priority": 1.5,
+    "pattern": [
+      {"kind": "literal", "text": "ghi nhớ", "optional": false},
+      {"kind": "slot", "role": "THEME", "pos": "NP", "optional": false, "classifier": "auto"},
+      {"kind": "aux", "aux_type": "tense_vi", "agree_role": null, "optional": true},
+      {"kind": "neg", "style": "vi_khong", "optional": true},
+      {"kind": "literal", "text": "phải", "optional": true, "requires_role": "IS_A", "requires_mod": "NEG"},
+      {"kind": "literal", "text": "là", "optional": false},
+      {"kind": "slot", "role": "IS_A", "pos": "NP", "optional": false, "classifier": "auto"}
+    ],
+    "frame_template": {
+      "required_roles": ["THEME", "IS_A"],
+      "optional_roles": [],
+      "predicates": [],
+      "connectors": [],
+      "punctuation": ".",
+      "example_vi": "Ghi nhớ con chim cánh cụt là con chim."
+    }
+  },
+  {
+    "construction_id": "vi_correct_fact",
+    "lang": "VI",
+    "intent": "CORRECT",
+    "name": "Vietnamese property or value correction statement",
+    "priority": 1.5,
+    "pattern": [
+      {"kind": "literal", "text": "thật ra", "optional": false},
+      {"kind": "slot", "role": "THEME", "pos": "NP", "optional": false, "classifier": "auto"},
+      {"kind": "aux", "aux_type": "tense_vi", "agree_role": null, "optional": true},
+      {"kind": "neg", "style": "vi_khong", "optional": true},
+      {"kind": "slot", "role": "VALUE", "pos": "NP", "optional": false, "classifier": "auto"}
+    ],
+    "frame_template": {
+      "required_roles": ["THEME", "VALUE"],
+      "optional_roles": [],
+      "predicates": [],
+      "connectors": [],
+      "punctuation": ".",
+      "example_vi": "Thật ra quả táo xanh lá."
+    }
+  },
+  {
+    "construction_id": "vi_correct_isa",
+    "lang": "VI",
+    "intent": "CORRECT",
+    "name": "Vietnamese taxonomic IS_A correction statement",
+    "priority": 1.6,
+    "pattern": [
+      {"kind": "literal", "text": "thật ra", "optional": false},
+      {"kind": "slot", "role": "THEME", "pos": "NP", "optional": false, "classifier": "auto"},
+      {"kind": "aux", "aux_type": "tense_vi", "agree_role": null, "optional": true},
+      {"kind": "neg", "style": "vi_khong", "optional": true},
+      {"kind": "literal", "text": "phải", "optional": true, "requires_role": "IS_A", "requires_mod": "NEG"},
+      {"kind": "literal", "text": "là", "optional": false},
+      {"kind": "slot", "role": "IS_A", "pos": "NP", "optional": false, "classifier": "auto"}
+    ],
+    "frame_template": {
+      "required_roles": ["THEME", "IS_A"],
+      "optional_roles": [],
+      "predicates": [],
+      "connectors": [],
+      "punctuation": ".",
+      "example_vi": "Thật ra con chim cánh cụt không phải là con cá."
+    }
+  },
+  {
+    "construction_id": "vi_translate_concept",
+    "lang": "VI",
+    "intent": "TRANSLATE",
+    "name": "Vietnamese translation request",
+    "priority": 1.5,
+    "pattern": [
+      {"kind": "literal", "text": "dịch", "optional": false},
+      {"kind": "slot", "role": "THEME", "pos": "CONCEPT", "optional": false, "classifier": "none"}
+    ],
+    "frame_template": {
+      "required_roles": ["THEME"],
+      "optional_roles": [],
+      "predicates": [],
+      "connectors": [],
+      "punctuation": ".",
+      "example_vi": "Dịch mèo."
+    }
+  },
+  {
+    "construction_id": "vi_clarify_concept",
+    "lang": "VI",
+    "intent": "CLARIFY",
+    "name": "Vietnamese OOV clarification question",
+    "priority": 1.5,
+    "pattern": [
+      {"kind": "slot", "role": "THEME", "pos": "CONCEPT", "optional": false, "classifier": "none"},
+      {"kind": "literal", "text": "là", "optional": false},
+      {"kind": "literal", "text": "gì", "optional": false}
+    ],
+    "frame_template": {
+      "required_roles": ["THEME"],
+      "optional_roles": [],
+      "predicates": [],
+      "connectors": [],
+      "punctuation": "?",
+      "example_vi": "Sách là gì?"
+    }
+  },
+  {
+    "construction_id": "vi_abstain_unknown",
+    "lang": "VI",
+    "intent": "ABSTAIN",
+    "name": "Vietnamese abstention when unknown",
+    "priority": 1.5,
+    "pattern": [
+      {"kind": "literal", "text": "tôi", "optional": false},
+      {"kind": "literal", "text": "chưa", "optional": false},
+      {"kind": "literal", "text": "biết", "optional": false}
+    ],
+    "frame_template": {
+      "required_roles": [],
+      "optional_roles": [],
+      "predicates": [],
+      "connectors": [],
+      "punctuation": ".",
+      "example_vi": "Tôi chưa biết."
+    }
+  },
+  {
+    "construction_id": "vi_greet_hello",
+    "lang": "VI",
+    "intent": "GREET",
+    "name": "Vietnamese greeting",
+    "priority": 1.5,
+    "pattern": [
+      {"kind": "literal", "text": "xin chào", "optional": false}
+    ],
+    "frame_template": {
+      "required_roles": [],
+      "optional_roles": [],
+      "predicates": [],
+      "connectors": [],
+      "punctuation": "!",
+      "example_vi": "Xin chào!"
+    }
+  },
+  {
+    "construction_id": "vi_ack_ok",
+    "lang": "VI",
+    "intent": "ACK",
+    "name": "Vietnamese acknowledgement",
+    "priority": 1.5,
+    "pattern": [
+      {"kind": "literal", "text": "được rồi", "optional": false}
+    ],
+    "frame_template": {
+      "required_roles": [],
+      "optional_roles": [],
+      "predicates": [],
+      "connectors": [],
+      "punctuation": ".",
+      "example_vi": "Được rồi."
+    }
+  }
+]

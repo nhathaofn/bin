@@ -1,0 +1,186 @@
+[
+  {"lang": "EN", "lemma": "be", "pos": "VERB", "form_tag": "PRES_1SG", "inflected": "am"},
+  {"lang": "EN", "lemma": "be", "pos": "VERB", "form_tag": "PRES_3SG", "inflected": "is"},
+  {"lang": "EN", "lemma": "be", "pos": "VERB", "form_tag": "PRES_PL", "inflected": "are"},
+  {"lang": "EN", "lemma": "be", "pos": "VERB", "form_tag": "PAST", "inflected": "was"},
+  {"lang": "EN", "lemma": "be", "pos": "VERB", "form_tag": "PAST_PL", "inflected": "were"},
+  {"lang": "EN", "lemma": "be", "pos": "VERB", "form_tag": "PAST_PART", "inflected": "been"},
+  {"lang": "EN", "lemma": "be", "pos": "VERB", "form_tag": "PROG", "inflected": "being"},
+
+  {"lang": "EN", "lemma": "have", "pos": "VERB", "form_tag": "PRES_3SG", "inflected": "has"},
+  {"lang": "EN", "lemma": "have", "pos": "VERB", "form_tag": "PAST", "inflected": "had"},
+  {"lang": "EN", "lemma": "have", "pos": "VERB", "form_tag": "PAST_PART", "inflected": "had"},
+  {"lang": "EN", "lemma": "have", "pos": "VERB", "form_tag": "PROG", "inflected": "having"},
+
+  {"lang": "EN", "lemma": "do", "pos": "VERB", "form_tag": "PRES_3SG", "inflected": "does"},
+  {"lang": "EN", "lemma": "do", "pos": "VERB", "form_tag": "PAST", "inflected": "did"},
+  {"lang": "EN", "lemma": "do", "pos": "VERB", "form_tag": "PAST_PART", "inflected": "done"},
+
+  {"lang": "EN", "lemma": "go", "pos": "VERB", "form_tag": "PRES_3SG", "inflected": "goes"},
+  {"lang": "EN", "lemma": "go", "pos": "VERB", "form_tag": "PAST", "inflected": "went"},
+  {"lang": "EN", "lemma": "go", "pos": "VERB", "form_tag": "PAST_PART", "inflected": "gone"},
+
+  {"lang": "EN", "lemma": "eat", "pos": "VERB", "form_tag": "PAST", "inflected": "ate"},
+  {"lang": "EN", "lemma": "eat", "pos": "VERB", "form_tag": "PAST_PART", "inflected": "eaten"},
+
+  {"lang": "EN", "lemma": "drink", "pos": "VERB", "form_tag": "PAST", "inflected": "drank"},
+  {"lang": "EN", "lemma": "drink", "pos": "VERB", "form_tag": "PAST_PART", "inflected": "drunk"},
+
+  {"lang": "EN", "lemma": "put", "pos": "VERB", "form_tag": "PAST", "inflected": "put"},
+  {"lang": "EN", "lemma": "put", "pos": "VERB", "form_tag": "PAST_PART", "inflected": "put"},
+  {"lang": "EN", "lemma": "put", "pos": "VERB", "form_tag": "PROG", "inflected": "putting"},
+
+  {"lang": "EN", "lemma": "take", "pos": "VERB", "form_tag": "PAST", "inflected": "took"},
+  {"lang": "EN", "lemma": "take", "pos": "VERB", "form_tag": "PAST_PART", "inflected": "taken"},
+
+  {"lang": "EN", "lemma": "give", "pos": "VERB", "form_tag": "PAST", "inflected": "gave"},
+  {"lang": "EN", "lemma": "give", "pos": "VERB", "form_tag": "PAST_PART", "inflected": "given"},
+
+  {"lang": "EN", "lemma": "run", "pos": "VERB", "form_tag": "PAST", "inflected": "ran"},
+  {"lang": "EN", "lemma": "run", "pos": "VERB", "form_tag": "PAST_PART", "inflected": "run"},
+  {"lang": "EN", "lemma": "run", "pos": "VERB", "form_tag": "PROG", "inflected": "running"},
+
+  {"lang": "EN", "lemma": "come", "pos": "VERB", "form_tag": "PAST", "inflected": "came"},
+  {"lang": "EN", "lemma": "come", "pos": "VERB", "form_tag": "PAST_PART", "inflected": "come"},
+
+  {"lang": "EN", "lemma": "see", "pos": "VERB", "form_tag": "PAST", "inflected": "saw"},
+  {"lang": "EN", "lemma": "see", "pos": "VERB", "form_tag": "PAST_PART", "inflected": "seen"},
+
+  {"lang": "EN", "lemma": "make", "pos": "VERB", "form_tag": "PAST", "inflected": "made"},
+  {"lang": "EN", "lemma": "make", "pos": "VERB", "form_tag": "PAST_PART", "inflected": "made"},
+
+  {"lang": "EN", "lemma": "know", "pos": "VERB", "form_tag": "PAST", "inflected": "knew"},
+  {"lang": "EN", "lemma": "know", "pos": "VERB", "form_tag": "PAST_PART", "inflected": "known"},
+
+  {"lang": "EN", "lemma": "think", "pos": "VERB", "form_tag": "PAST", "inflected": "thought"},
+  {"lang": "EN", "lemma": "think", "pos": "VERB", "form_tag": "PAST_PART", "inflected": "thought"},
+
+  {"lang": "EN", "lemma": "find", "pos": "VERB", "form_tag": "PAST", "inflected": "found"},
+  {"lang": "EN", "lemma": "find", "pos": "VERB", "form_tag": "PAST_PART", "inflected": "found"},
+
+  {"lang": "EN", "lemma": "hold", "pos": "VERB", "form_tag": "PAST", "inflected": "held"},
+  {"lang": "EN", "lemma": "hold", "pos": "VERB", "form_tag": "PAST_PART", "inflected": "held"},
+
+  {"lang": "EN", "lemma": "keep", "pos": "VERB", "form_tag": "PAST", "inflected": "kept"},
+  {"lang": "EN", "lemma": "keep", "pos": "VERB", "form_tag": "PAST_PART", "inflected": "kept"},
+
+  {"lang": "EN", "lemma": "leave", "pos": "VERB", "form_tag": "PAST", "inflected": "left"},
+  {"lang": "EN", "lemma": "leave", "pos": "VERB", "form_tag": "PAST_PART", "inflected": "left"},
+
+  {"lang": "EN", "lemma": "bring", "pos": "VERB", "form_tag": "PAST", "inflected": "brought"},
+  {"lang": "EN", "lemma": "bring", "pos": "VERB", "form_tag": "PAST_PART", "inflected": "brought"},
+
+  {"lang": "EN", "lemma": "buy", "pos": "VERB", "form_tag": "PAST", "inflected": "bought"},
+  {"lang": "EN", "lemma": "buy", "pos": "VERB", "form_tag": "PAST_PART", "inflected": "bought"},
+
+  {"lang": "EN", "lemma": "read", "pos": "VERB", "form_tag": "PAST", "inflected": "read"},
+  {"lang": "EN", "lemma": "read", "pos": "VERB", "form_tag": "PAST_PART", "inflected": "read"},
+
+  {"lang": "EN", "lemma": "write", "pos": "VERB", "form_tag": "PAST", "inflected": "wrote"},
+  {"lang": "EN", "lemma": "write", "pos": "VERB", "form_tag": "PAST_PART", "inflected": "written"},
+
+  {"lang": "EN", "lemma": "sit", "pos": "VERB", "form_tag": "PAST", "inflected": "sat"},
+  {"lang": "EN", "lemma": "sit", "pos": "VERB", "form_tag": "PAST_PART", "inflected": "sat"},
+  {"lang": "EN", "lemma": "sit", "pos": "VERB", "form_tag": "PROG", "inflected": "sitting"},
+
+  {"lang": "EN", "lemma": "stand", "pos": "VERB", "form_tag": "PAST", "inflected": "stood"},
+  {"lang": "EN", "lemma": "stand", "pos": "VERB", "form_tag": "PAST_PART", "inflected": "stood"},
+
+  {"lang": "EN", "lemma": "sleep", "pos": "VERB", "form_tag": "PAST", "inflected": "slept"},
+  {"lang": "EN", "lemma": "sleep", "pos": "VERB", "form_tag": "PAST_PART", "inflected": "slept"},
+
+  {"lang": "EN", "lemma": "fly", "pos": "VERB", "form_tag": "PAST", "inflected": "flew"},
+  {"lang": "EN", "lemma": "fly", "pos": "VERB", "form_tag": "PAST_PART", "inflected": "flown"},
+
+  {"lang": "EN", "lemma": "swim", "pos": "VERB", "form_tag": "PAST", "inflected": "swam"},
+  {"lang": "EN", "lemma": "swim", "pos": "VERB", "form_tag": "PAST_PART", "inflected": "swum"},
+  {"lang": "EN", "lemma": "swim", "pos": "VERB", "form_tag": "PROG", "inflected": "swimming"},
+
+  {"lang": "EN", "lemma": "break", "pos": "VERB", "form_tag": "PAST", "inflected": "broke"},
+  {"lang": "EN", "lemma": "break", "pos": "VERB", "form_tag": "PAST_PART", "inflected": "broken"},
+
+  {"lang": "EN", "lemma": "catch", "pos": "VERB", "form_tag": "PAST", "inflected": "caught"},
+  {"lang": "EN", "lemma": "catch", "pos": "VERB", "form_tag": "PAST_PART", "inflected": "caught"},
+
+  {"lang": "EN", "lemma": "draw", "pos": "VERB", "form_tag": "PAST", "inflected": "drew"},
+  {"lang": "EN", "lemma": "draw", "pos": "VERB", "form_tag": "PAST_PART", "inflected": "drawn"},
+
+  {"lang": "EN", "lemma": "get", "pos": "VERB", "form_tag": "PAST", "inflected": "got"},
+  {"lang": "EN", "lemma": "get", "pos": "VERB", "form_tag": "PAST_PART", "inflected": "gotten"},
+
+  {"lang": "EN", "lemma": "say", "pos": "VERB", "form_tag": "PAST", "inflected": "said"},
+  {"lang": "EN", "lemma": "say", "pos": "VERB", "form_tag": "PAST_PART", "inflected": "said"},
+
+  {"lang": "EN", "lemma": "tell", "pos": "VERB", "form_tag": "PAST", "inflected": "told"},
+  {"lang": "EN", "lemma": "tell", "pos": "VERB", "form_tag": "PAST_PART", "inflected": "told"},
+
+  {"lang": "EN", "lemma": "speak", "pos": "VERB", "form_tag": "PAST", "inflected": "spoke"},
+  {"lang": "EN", "lemma": "speak", "pos": "VERB", "form_tag": "PAST_PART", "inflected": "spoken"},
+
+  {"lang": "EN", "lemma": "throw", "pos": "VERB", "form_tag": "PAST", "inflected": "threw"},
+  {"lang": "EN", "lemma": "throw", "pos": "VERB", "form_tag": "PAST_PART", "inflected": "thrown"},
+
+  {"lang": "EN", "lemma": "wear", "pos": "VERB", "form_tag": "PAST", "inflected": "wore"},
+  {"lang": "EN", "lemma": "wear", "pos": "VERB", "form_tag": "PAST_PART", "inflected": "worn"},
+
+  {"lang": "EN", "lemma": "sell", "pos": "VERB", "form_tag": "PAST", "inflected": "sold"},
+  {"lang": "EN", "lemma": "sell", "pos": "VERB", "form_tag": "PAST_PART", "inflected": "sold"},
+
+  {"lang": "EN", "lemma": "pay", "pos": "VERB", "form_tag": "PAST", "inflected": "paid"},
+  {"lang": "EN", "lemma": "pay", "pos": "VERB", "form_tag": "PAST_PART", "inflected": "paid"},
+
+  {"lang": "EN", "lemma": "build", "pos": "VERB", "form_tag": "PAST", "inflected": "built"},
+  {"lang": "EN", "lemma": "build", "pos": "VERB", "form_tag": "PAST_PART", "inflected": "built"},
+
+  {"lang": "EN", "lemma": "teach", "pos": "VERB", "form_tag": "PAST", "inflected": "taught"},
+  {"lang": "EN", "lemma": "teach", "pos": "VERB", "form_tag": "PAST_PART", "inflected": "taught"},
+
+  {"lang": "EN", "lemma": "wake", "pos": "VERB", "form_tag": "PAST", "inflected": "woke"},
+  {"lang": "EN", "lemma": "wake", "pos": "VERB", "form_tag": "PAST_PART", "inflected": "woken"},
+
+  {"lang": "EN", "lemma": "forget", "pos": "VERB", "form_tag": "PAST", "inflected": "forgot"},
+  {"lang": "EN", "lemma": "forget", "pos": "VERB", "form_tag": "PAST_PART", "inflected": "forgotten"},
+  {"lang": "EN", "lemma": "forget", "pos": "VERB", "form_tag": "PROG", "inflected": "forgetting"},
+
+  {"lang": "EN", "lemma": "hear", "pos": "VERB", "form_tag": "PAST", "inflected": "heard"},
+  {"lang": "EN", "lemma": "hear", "pos": "VERB", "form_tag": "PAST_PART", "inflected": "heard"},
+
+  {"lang": "EN", "lemma": "mean", "pos": "VERB", "form_tag": "PAST", "inflected": "meant"},
+  {"lang": "EN", "lemma": "mean", "pos": "VERB", "form_tag": "PAST_PART", "inflected": "meant"},
+
+  {"lang": "EN", "lemma": "begin", "pos": "VERB", "form_tag": "PAST", "inflected": "began"},
+  {"lang": "EN", "lemma": "begin", "pos": "VERB", "form_tag": "PAST_PART", "inflected": "begun"},
+  {"lang": "EN", "lemma": "begin", "pos": "VERB", "form_tag": "PROG", "inflected": "beginning"},
+
+  {"lang": "EN", "lemma": "lay", "pos": "VERB", "form_tag": "PAST", "inflected": "laid"},
+  {"lang": "EN", "lemma": "lay", "pos": "VERB", "form_tag": "PAST_PART", "inflected": "laid"},
+
+  {"lang": "EN", "lemma": "quit", "pos": "VERB", "form_tag": "PAST", "inflected": "quit"},
+  {"lang": "EN", "lemma": "quit", "pos": "VERB", "form_tag": "PAST_PART", "inflected": "quit"},
+
+  {"lang": "EN", "lemma": "bear", "pos": "VERB", "form_tag": "PAST", "inflected": "bore"},
+  {"lang": "EN", "lemma": "bear", "pos": "VERB", "form_tag": "PAST_PART", "inflected": "born"},
+
+  {"lang": "EN", "lemma": "child", "pos": "NOUN", "form_tag": "PLURAL", "inflected": "children"},
+  {"lang": "EN", "lemma": "man", "pos": "NOUN", "form_tag": "PLURAL", "inflected": "men"},
+  {"lang": "EN", "lemma": "woman", "pos": "NOUN", "form_tag": "PLURAL", "inflected": "women"},
+  {"lang": "EN", "lemma": "person", "pos": "NOUN", "form_tag": "PLURAL", "inflected": "people"},
+  {"lang": "EN", "lemma": "mouse", "pos": "NOUN", "form_tag": "PLURAL", "inflected": "mice"},
+  {"lang": "EN", "lemma": "sheep", "pos": "NOUN", "form_tag": "PLURAL", "inflected": "sheep"},
+  {"lang": "EN", "lemma": "fish", "pos": "NOUN", "form_tag": "PLURAL", "inflected": "fish"},
+  {"lang": "EN", "lemma": "deer", "pos": "NOUN", "form_tag": "PLURAL", "inflected": "deer"},
+  {"lang": "EN", "lemma": "leaf", "pos": "NOUN", "form_tag": "PLURAL", "inflected": "leaves"},
+  {"lang": "EN", "lemma": "knife", "pos": "NOUN", "form_tag": "PLURAL", "inflected": "knives"},
+  {"lang": "EN", "lemma": "wolf", "pos": "NOUN", "form_tag": "PLURAL", "inflected": "wolves"},
+  {"lang": "EN", "lemma": "foot", "pos": "NOUN", "form_tag": "PLURAL", "inflected": "feet"},
+  {"lang": "EN", "lemma": "tooth", "pos": "NOUN", "form_tag": "PLURAL", "inflected": "teeth"},
+  {"lang": "EN", "lemma": "goose", "pos": "NOUN", "form_tag": "PLURAL", "inflected": "geese"},
+  {"lang": "EN", "lemma": "box", "pos": "NOUN", "form_tag": "PLURAL", "inflected": "boxes"},
+
+  {"lang": "EN", "lemma": "good", "pos": "ADJ", "form_tag": "COMP", "inflected": "better"},
+  {"lang": "EN", "lemma": "good", "pos": "ADJ", "form_tag": "SUPER", "inflected": "best"},
+  {"lang": "EN", "lemma": "bad", "pos": "ADJ", "form_tag": "COMP", "inflected": "worse"},
+  {"lang": "EN", "lemma": "bad", "pos": "ADJ", "form_tag": "SUPER", "inflected": "worst"},
+  {"lang": "EN", "lemma": "far", "pos": "ADJ", "form_tag": "COMP", "inflected": "farther"},
+  {"lang": "EN", "lemma": "far", "pos": "ADJ", "form_tag": "SUPER", "inflected": "farthest"}
+]

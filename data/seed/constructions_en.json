@@ -1,0 +1,819 @@
+[
+  {
+    "construction_id": "en_assert_action",
+    "lang": "EN",
+    "intent": "ASSERT",
+    "name": "English declarative action clause",
+    "priority": 1.0,
+    "pattern": [
+      {"kind": "slot", "role": "AGENT", "pos": "NP", "optional": false, "classifier": "none"},
+      {"kind": "aux", "aux_type": "modal", "agree_role": "AGENT", "optional": true},
+      {"kind": "neg", "style": "en_do_not", "optional": true},
+      {"kind": "pred", "pos": "VERB", "agree_role": "AGENT", "form": "finite", "optional": false},
+      {"kind": "slot", "role": "PATIENT", "pos": "NP", "optional": true, "classifier": "none"},
+      {"kind": "literal", "text": "from", "optional": true, "requires_role": "SOURCE"},
+      {"kind": "slot", "role": "SOURCE", "pos": "NP", "optional": true, "classifier": "none"},
+      {"kind": "literal", "text": "to", "optional": true, "requires_role": "GOAL"},
+      {"kind": "slot", "role": "GOAL", "pos": "NP", "optional": true, "classifier": "none"},
+      {"kind": "literal", "text": "in", "optional": true, "requires_role": "LOCATION"},
+      {"kind": "slot", "role": "LOCATION", "pos": "NP", "optional": true, "classifier": "none"}
+    ],
+    "frame_template": {
+      "required_roles": ["AGENT"],
+      "optional_roles": ["PATIENT", "SOURCE", "GOAL", "LOCATION"],
+      "predicates": [],
+      "connectors": [],
+      "punctuation": ".",
+      "example_en": "The dog eats the bread in the kitchen."
+    }
+  },
+  {
+    "construction_id": "en_assert_put_transfer",
+    "lang": "EN",
+    "intent": "ASSERT",
+    "name": "English placement and transfer clause",
+    "priority": 1.55,
+    "pattern": [
+      {"kind": "slot", "role": "AGENT", "pos": "NP", "optional": false, "classifier": "none"},
+      {"kind": "aux", "aux_type": "modal", "agree_role": "AGENT", "optional": true},
+      {"kind": "neg", "style": "en_do_not", "optional": true},
+      {"kind": "pred", "pos": "VERB", "agree_role": "AGENT", "form": "finite", "optional": false},
+      {"kind": "slot", "role": "THEME", "pos": "NP", "optional": false, "classifier": "none"},
+      {"kind": "literal", "text": "in", "optional": true, "requires_role": "LOCATION"},
+      {"kind": "slot", "role": "LOCATION", "pos": "NP", "optional": true, "classifier": "none"},
+      {"kind": "literal", "text": "to", "optional": true, "requires_role": "RECIPIENT"},
+      {"kind": "slot", "role": "RECIPIENT", "pos": "NP", "optional": true, "classifier": "none"}
+    ],
+    "frame_template": {
+      "required_roles": ["AGENT", "THEME"],
+      "optional_roles": ["LOCATION", "RECIPIENT"],
+      "predicates": ["CONCEPT:put", "CONCEPT:give"],
+      "connectors": [],
+      "punctuation": ".",
+      "example_en": "The teacher gives the book to the student."
+    }
+  },
+  {
+    "construction_id": "en_assert_take_source",
+    "lang": "EN",
+    "intent": "ASSERT",
+    "name": "English removal take-from-source clause",
+    "priority": 1.6,
+    "pattern": [
+      {"kind": "slot", "role": "AGENT", "pos": "NP", "optional": false, "classifier": "none"},
+      {"kind": "aux", "aux_type": "modal", "agree_role": "AGENT", "optional": true},
+      {"kind": "neg", "style": "en_do_not", "optional": true},
+      {"kind": "pred", "pos": "VERB", "agree_role": "AGENT", "form": "finite", "optional": false},
+      {"kind": "slot", "role": "THEME", "pos": "NP", "optional": false, "classifier": "none"},
+      {"kind": "literal", "text": "from", "optional": true, "requires_role": "SOURCE"},
+      {"kind": "slot", "role": "SOURCE", "pos": "NP", "optional": true, "classifier": "none"},
+      {"kind": "literal", "text": "to", "optional": true, "requires_role": "GOAL"},
+      {"kind": "slot", "role": "GOAL", "pos": "NP", "optional": true, "classifier": "none"}
+    ],
+    "frame_template": {
+      "required_roles": ["AGENT", "THEME"],
+      "optional_roles": ["SOURCE", "GOAL"],
+      "predicates": ["CONCEPT:take"],
+      "connectors": [],
+      "punctuation": ".",
+      "example_en": "The student takes the apple from the box."
+    }
+  },
+  {
+    "construction_id": "en_assert_location",
+    "lang": "EN",
+    "intent": "ASSERT",
+    "name": "English spatial location assertion",
+    "priority": 1.6,
+    "pattern": [
+      {"kind": "slot", "role": "THEME", "pos": "NP", "optional": false, "classifier": "none"},
+      {"kind": "aux", "aux_type": "be", "agree_role": "THEME", "optional": false},
+      {"kind": "neg", "style": "en_not", "optional": true},
+      {"kind": "pred", "pos": "PREP", "agree_role": null, "form": "bare", "optional": false},
+      {"kind": "slot", "role": "LOCATION", "pos": "NP", "optional": false, "classifier": "none"}
+    ],
+    "frame_template": {
+      "required_roles": ["THEME", "LOCATION"],
+      "optional_roles": [],
+      "predicates": ["CONCEPT:at_in", "CONCEPT:at_on", "CONCEPT:at_under", "CONCEPT:at_near", "CONCEPT:at_beside"],
+      "connectors": [],
+      "punctuation": ".",
+      "example_en": "The cat is in the red box."
+    }
+  },
+  {
+    "construction_id": "en_topic_location",
+    "lang": "EN",
+    "intent": "ASSERT",
+    "name": "English topic-comment spatial location clause",
+    "priority": 1.9,
+    "pattern": [
+      {"kind": "literal", "text": "as for", "optional": true, "requires_role": "THEME"},
+      {"kind": "slot", "role": "TOPIC", "pos": "NP", "optional": false, "classifier": "none"},
+      {"kind": "slot", "role": "THEME", "pos": "NP", "optional": true, "classifier": "none"},
+      {"kind": "aux", "aux_type": "be", "agree_role": "THEME", "optional": false},
+      {"kind": "neg", "style": "en_not", "optional": true},
+      {"kind": "pred", "pos": "PREP", "agree_role": null, "form": "bare", "optional": false},
+      {"kind": "slot", "role": "LOCATION", "pos": "NP", "optional": false, "classifier": "none"}
+    ],
+    "frame_template": {
+      "required_roles": ["TOPIC", "LOCATION"],
+      "optional_roles": ["THEME"],
+      "predicates": ["CONCEPT:at_in", "CONCEPT:at_on", "CONCEPT:at_under", "CONCEPT:at_near", "CONCEPT:at_beside"],
+      "connectors": [],
+      "punctuation": ".",
+      "example_en": "The cat is in the kitchen."
+    }
+  },
+  {
+    "construction_id": "en_topic_action",
+    "lang": "EN",
+    "intent": "ASSERT",
+    "name": "English topic-comment action clause",
+    "priority": 1.85,
+    "pattern": [
+      {"kind": "literal", "text": "as for", "optional": true, "requires_role": "AGENT"},
+      {"kind": "slot", "role": "TOPIC", "pos": "NP", "optional": false, "classifier": "none"},
+      {"kind": "slot", "role": "AGENT", "pos": "NP", "optional": true, "classifier": "none"},
+      {"kind": "aux", "aux_type": "modal", "agree_role": "AGENT", "optional": true},
+      {"kind": "neg", "style": "en_do_not", "optional": true},
+      {"kind": "pred", "pos": "VERB", "agree_role": "AGENT", "form": "finite", "optional": false},
+      {"kind": "slot", "role": "PATIENT", "pos": "NP", "optional": true, "classifier": "none"},
+      {"kind": "literal", "text": "in", "optional": true, "requires_role": "LOCATION"},
+      {"kind": "slot", "role": "LOCATION", "pos": "NP", "optional": true, "classifier": "none"}
+    ],
+    "frame_template": {
+      "required_roles": ["TOPIC"],
+      "optional_roles": ["AGENT", "PATIENT", "LOCATION"],
+      "predicates": [],
+      "connectors": [],
+      "punctuation": ".",
+      "example_en": "As for the key the friend reads the book in the room."
+    }
+  },
+  {
+    "construction_id": "en_assert_isa",
+    "lang": "EN",
+    "intent": "ASSERT",
+    "name": "English taxonomic IS_A copula",
+    "priority": 1.5,
+    "pattern": [
+      {"kind": "slot", "role": "THEME", "pos": "NP", "optional": false, "classifier": "none"},
+      {"kind": "aux", "aux_type": "be", "agree_role": "THEME", "optional": false},
+      {"kind": "neg", "style": "en_not", "optional": true},
+      {"kind": "slot", "role": "IS_A", "pos": "NP", "optional": false, "classifier": "none"}
+    ],
+    "frame_template": {
+      "required_roles": ["THEME", "IS_A"],
+      "optional_roles": [],
+      "predicates": ["CONCEPT:be"],
+      "connectors": [],
+      "punctuation": ".",
+      "example_en": "A cat is a mammal."
+    }
+  },
+  {
+    "construction_id": "en_assert_property",
+    "lang": "EN",
+    "intent": "ASSERT",
+    "name": "English predicative adjective copula",
+    "priority": 1.45,
+    "pattern": [
+      {"kind": "slot", "role": "THEME", "pos": "NP", "optional": false, "classifier": "none"},
+      {"kind": "aux", "aux_type": "be", "agree_role": "THEME", "optional": false},
+      {"kind": "neg", "style": "en_not", "optional": true},
+      {"kind": "slot", "role": "HAS_PROP", "pos": "ADJ", "optional": false, "classifier": "none"}
+    ],
+    "frame_template": {
+      "required_roles": ["THEME", "HAS_PROP"],
+      "optional_roles": [],
+      "predicates": ["CONCEPT:be"],
+      "connectors": [],
+      "punctuation": ".",
+      "example_en": "The apple is red."
+    }
+  },
+  {
+    "construction_id": "en_assert_possession",
+    "lang": "EN",
+    "intent": "ASSERT",
+    "name": "English possession clause",
+    "priority": 1.5,
+    "pattern": [
+      {"kind": "slot", "role": "POSSESSOR", "pos": "NP", "optional": false, "classifier": "none"},
+      {"kind": "aux", "aux_type": "modal", "agree_role": "POSSESSOR", "optional": true},
+      {"kind": "neg", "style": "en_do_not", "optional": true},
+      {"kind": "pred", "pos": "VERB", "agree_role": "POSSESSOR", "form": "finite", "optional": false},
+      {"kind": "slot", "role": "THEME", "pos": "NP", "optional": false, "classifier": "none"}
+    ],
+    "frame_template": {
+      "required_roles": ["POSSESSOR", "THEME"],
+      "optional_roles": [],
+      "predicates": ["CONCEPT:have"],
+      "connectors": [],
+      "punctuation": ".",
+      "example_en": "The student has a book."
+    }
+  },
+  {
+    "construction_id": "en_assert_exist",
+    "lang": "EN",
+    "intent": "ASSERT",
+    "name": "English existential there-be clause",
+    "priority": 1.55,
+    "pattern": [
+      {"kind": "literal", "text": "there", "optional": false},
+      {"kind": "aux", "aux_type": "be", "agree_role": "THEME", "optional": false},
+      {"kind": "neg", "style": "en_not", "optional": true},
+      {"kind": "slot", "role": "THEME", "pos": "NP", "optional": false, "classifier": "none"},
+      {"kind": "literal", "text": "in", "optional": true, "requires_role": "LOCATION"},
+      {"kind": "slot", "role": "LOCATION", "pos": "NP", "optional": true, "classifier": "none"}
+    ],
+    "frame_template": {
+      "required_roles": ["THEME"],
+      "optional_roles": ["LOCATION"],
+      "predicates": ["CONCEPT:exist"],
+      "connectors": [],
+      "punctuation": ".",
+      "example_en": "There is a cat in the box."
+    }
+  },
+  {
+    "construction_id": "en_assert_because",
+    "lang": "EN",
+    "intent": "ASSERT",
+    "name": "English causal because action clause",
+    "priority": 1.8,
+    "pattern": [
+      {"kind": "slot", "role": "AGENT", "pos": "NP", "optional": false, "classifier": "none"},
+      {"kind": "aux", "aux_type": "modal", "agree_role": "AGENT", "optional": true},
+      {"kind": "neg", "style": "en_do_not", "optional": true},
+      {"kind": "pred", "pos": "VERB", "agree_role": "AGENT", "form": "finite", "optional": false},
+      {"kind": "slot", "role": "PATIENT", "pos": "NP", "optional": true, "classifier": "none"},
+      {"kind": "literal", "text": "because", "optional": false},
+      {"kind": "clause", "connector": "BECAUSE", "optional": false}
+    ],
+    "frame_template": {
+      "required_roles": ["AGENT"],
+      "optional_roles": ["PATIENT"],
+      "predicates": [],
+      "connectors": ["BECAUSE"],
+      "punctuation": ".",
+      "example_en": "The child drinks water because the day is hot."
+    }
+  },
+  {
+    "construction_id": "en_assert_because_state",
+    "lang": "EN",
+    "intent": "ASSERT",
+    "name": "English causal because state or location clause",
+    "priority": 1.85,
+    "pattern": [
+      {"kind": "slot", "role": "THEME", "pos": "NP", "optional": false, "classifier": "none"},
+      {"kind": "aux", "aux_type": "be", "agree_role": "THEME", "optional": false},
+      {"kind": "neg", "style": "en_not", "optional": true},
+      {"kind": "pred", "pos": "PREP", "agree_role": null, "form": "bare", "optional": true},
+      {"kind": "slot", "role": "LOCATION", "pos": "NP", "optional": true, "classifier": "none"},
+      {"kind": "slot", "role": "HAS_PROP", "pos": "ADJ", "optional": true, "classifier": "none"},
+      {"kind": "slot", "role": "IS_A", "pos": "NP", "optional": true, "classifier": "none"},
+      {"kind": "literal", "text": "because", "optional": false},
+      {"kind": "clause", "connector": "BECAUSE", "optional": false}
+    ],
+    "frame_template": {
+      "required_roles": ["THEME"],
+      "optional_roles": ["LOCATION", "HAS_PROP", "IS_A"],
+      "predicates": ["CONCEPT:be", "CONCEPT:at_in", "CONCEPT:at_on", "CONCEPT:at_under", "CONCEPT:at_near", "CONCEPT:at_beside"],
+      "connectors": ["BECAUSE"],
+      "punctuation": ".",
+      "example_en": "The cat is in the kitchen because the night is cold."
+    }
+  },
+  {
+    "construction_id": "en_assert_conditional",
+    "lang": "EN",
+    "intent": "ASSERT",
+    "name": "English conditional if-then action clause",
+    "priority": 1.8,
+    "pattern": [
+      {"kind": "literal", "text": "if", "optional": false},
+      {"kind": "clause", "connector": "IF_THEN", "optional": false},
+      {"kind": "literal", "text": "then", "optional": false},
+      {"kind": "slot", "role": "AGENT", "pos": "NP", "optional": false, "classifier": "none"},
+      {"kind": "aux", "aux_type": "modal", "agree_role": "AGENT", "optional": true},
+      {"kind": "neg", "style": "en_do_not", "optional": true},
+      {"kind": "pred", "pos": "VERB", "agree_role": "AGENT", "form": "finite", "optional": false},
+      {"kind": "slot", "role": "PATIENT", "pos": "NP", "optional": true, "classifier": "none"}
+    ],
+    "frame_template": {
+      "required_roles": ["AGENT"],
+      "optional_roles": ["PATIENT"],
+      "predicates": [],
+      "connectors": ["IF_THEN"],
+      "punctuation": ".",
+      "example_en": "If the box is open then the student takes the key."
+    }
+  },
+  {
+    "construction_id": "en_assert_conditional_state",
+    "lang": "EN",
+    "intent": "ASSERT",
+    "name": "English conditional if-then state or location clause",
+    "priority": 1.85,
+    "pattern": [
+      {"kind": "literal", "text": "if", "optional": false},
+      {"kind": "clause", "connector": "IF_THEN", "optional": false},
+      {"kind": "literal", "text": "then", "optional": false},
+      {"kind": "slot", "role": "THEME", "pos": "NP", "optional": false, "classifier": "none"},
+      {"kind": "aux", "aux_type": "be", "agree_role": "THEME", "optional": false},
+      {"kind": "neg", "style": "en_not", "optional": true},
+      {"kind": "pred", "pos": "PREP", "agree_role": null, "form": "bare", "optional": true},
+      {"kind": "slot", "role": "LOCATION", "pos": "NP", "optional": true, "classifier": "none"},
+      {"kind": "slot", "role": "HAS_PROP", "pos": "ADJ", "optional": true, "classifier": "none"},
+      {"kind": "slot", "role": "IS_A", "pos": "NP", "optional": true, "classifier": "none"}
+    ],
+    "frame_template": {
+      "required_roles": ["THEME"],
+      "optional_roles": ["LOCATION", "HAS_PROP", "IS_A"],
+      "predicates": ["CONCEPT:be", "CONCEPT:at_in", "CONCEPT:at_on", "CONCEPT:at_under", "CONCEPT:at_near", "CONCEPT:at_beside"],
+      "connectors": ["IF_THEN"],
+      "punctuation": ".",
+      "example_en": "If the door is open then the cat is in the garden."
+    }
+  },
+  {
+    "construction_id": "en_assert_coord",
+    "lang": "EN",
+    "intent": "ASSERT",
+    "name": "English coordinated action clause (and/or/but/then)",
+    "priority": 1.75,
+    "pattern": [
+      {"kind": "slot", "role": "AGENT", "pos": "NP", "optional": false, "classifier": "none"},
+      {"kind": "aux", "aux_type": "modal", "agree_role": "AGENT", "optional": true},
+      {"kind": "neg", "style": "en_do_not", "optional": true},
+      {"kind": "pred", "pos": "VERB", "agree_role": "AGENT", "form": "finite", "optional": false},
+      {"kind": "slot", "role": "PATIENT", "pos": "NP", "optional": true, "classifier": "none"},
+      {"kind": "literal", "text": "and", "optional": true, "requires_connector": "AND"},
+      {"kind": "clause", "connector": "AND", "optional": true},
+      {"kind": "literal", "text": "or", "optional": true, "requires_connector": "OR"},
+      {"kind": "clause", "connector": "OR", "optional": true},
+      {"kind": "literal", "text": "but", "optional": true, "requires_connector": "BUT"},
+      {"kind": "clause", "connector": "BUT", "optional": true},
+      {"kind": "literal", "text": "then", "optional": true, "requires_connector": "THEN"},
+      {"kind": "clause", "connector": "THEN", "optional": true}
+    ],
+    "frame_template": {
+      "required_roles": ["AGENT"],
+      "optional_roles": ["PATIENT"],
+      "predicates": [],
+      "connectors": ["AND", "OR", "BUT", "THEN"],
+      "punctuation": ".",
+      "example_en": "The dog eats bread and the cat sleeps."
+    }
+  },
+  {
+    "construction_id": "en_assert_coord_state",
+    "lang": "EN",
+    "intent": "ASSERT",
+    "name": "English coordinated state or location clause (and/or/but/then)",
+    "priority": 1.8,
+    "pattern": [
+      {"kind": "slot", "role": "THEME", "pos": "NP", "optional": false, "classifier": "none"},
+      {"kind": "aux", "aux_type": "be", "agree_role": "THEME", "optional": false},
+      {"kind": "neg", "style": "en_not", "optional": true},
+      {"kind": "pred", "pos": "PREP", "agree_role": null, "form": "bare", "optional": true},
+      {"kind": "slot", "role": "LOCATION", "pos": "NP", "optional": true, "classifier": "none"},
+      {"kind": "slot", "role": "HAS_PROP", "pos": "ADJ", "optional": true, "classifier": "none"},
+      {"kind": "slot", "role": "IS_A", "pos": "NP", "optional": true, "classifier": "none"},
+      {"kind": "literal", "text": "and", "optional": true, "requires_connector": "AND"},
+      {"kind": "clause", "connector": "AND", "optional": true},
+      {"kind": "literal", "text": "or", "optional": true, "requires_connector": "OR"},
+      {"kind": "clause", "connector": "OR", "optional": true},
+      {"kind": "literal", "text": "but", "optional": true, "requires_connector": "BUT"},
+      {"kind": "clause", "connector": "BUT", "optional": true},
+      {"kind": "literal", "text": "then", "optional": true, "requires_connector": "THEN"},
+      {"kind": "clause", "connector": "THEN", "optional": true}
+    ],
+    "frame_template": {
+      "required_roles": ["THEME"],
+      "optional_roles": ["LOCATION", "HAS_PROP", "IS_A"],
+      "predicates": ["CONCEPT:be", "CONCEPT:at_in", "CONCEPT:at_on", "CONCEPT:at_under", "CONCEPT:at_near", "CONCEPT:at_beside"],
+      "connectors": ["AND", "OR", "BUT", "THEN"],
+      "punctuation": ".",
+      "example_en": "The cat is in the kitchen and the dog is in the garden."
+    }
+  },
+  {
+    "construction_id": "en_ask_wh_location",
+    "lang": "EN",
+    "intent": "ASK_WH",
+    "name": "English WH location question",
+    "priority": 1.6,
+    "pattern": [
+      {"kind": "wh", "role": "LOCATION", "default_text": "where", "optional": false},
+      {"kind": "aux", "aux_type": "be", "agree_role": "THEME", "optional": false},
+      {"kind": "slot", "role": "THEME", "pos": "NP", "optional": false, "classifier": "none"}
+    ],
+    "frame_template": {
+      "required_roles": ["THEME", "LOCATION"],
+      "optional_roles": [],
+      "predicates": ["CONCEPT:at_in", "CONCEPT:at_on", "CONCEPT:at_under", "CONCEPT:at_near", "CONCEPT:at_beside", "CONCEPT:be"],
+      "connectors": [],
+      "punctuation": "?",
+      "example_en": "Where is the cat?"
+    }
+  },
+  {
+    "construction_id": "en_ask_wh_patient",
+    "lang": "EN",
+    "intent": "ASK_WH",
+    "name": "English WH object question",
+    "priority": 1.3,
+    "pattern": [
+      {"kind": "wh", "role": "PATIENT", "default_text": "what", "optional": false},
+      {"kind": "aux", "aux_type": "do", "agree_role": "AGENT", "optional": false},
+      {"kind": "slot", "role": "AGENT", "pos": "NP", "optional": false, "classifier": "none"},
+      {"kind": "pred", "pos": "VERB", "agree_role": null, "form": "base", "optional": false}
+    ],
+    "frame_template": {
+      "required_roles": ["AGENT", "PATIENT"],
+      "optional_roles": [],
+      "predicates": [],
+      "connectors": [],
+      "punctuation": "?",
+      "example_en": "What does the cat eat?"
+    }
+  },
+  {
+    "construction_id": "en_ask_wh_agent",
+    "lang": "EN",
+    "intent": "ASK_WH",
+    "name": "English WH subject agent question",
+    "priority": 1.35,
+    "pattern": [
+      {"kind": "wh", "role": "AGENT", "default_text": "who", "optional": false},
+      {"kind": "aux", "aux_type": "modal", "agree_role": "AGENT", "optional": true},
+      {"kind": "neg", "style": "en_do_not", "optional": true},
+      {"kind": "pred", "pos": "VERB", "agree_role": "AGENT", "form": "finite", "optional": false},
+      {"kind": "slot", "role": "PATIENT", "pos": "NP", "optional": true, "classifier": "none"},
+      {"kind": "slot", "role": "THEME", "pos": "NP", "optional": true, "classifier": "none"}
+    ],
+    "frame_template": {
+      "required_roles": ["AGENT"],
+      "optional_roles": ["PATIENT", "THEME"],
+      "predicates": [],
+      "connectors": [],
+      "punctuation": "?",
+      "example_en": "Who opens the door?"
+    }
+  },
+  {
+    "construction_id": "en_ask_wh_theme",
+    "lang": "EN",
+    "intent": "ASK_WH",
+    "name": "English WH theme or contents question",
+    "priority": 1.5,
+    "pattern": [
+      {"kind": "wh", "role": "THEME", "default_text": "what", "optional": false},
+      {"kind": "aux", "aux_type": "be", "agree_role": "THEME", "optional": false},
+      {"kind": "pred", "pos": "PREP", "agree_role": null, "form": "bare", "optional": true},
+      {"kind": "slot", "role": "LOCATION", "pos": "NP", "optional": true, "classifier": "none"}
+    ],
+    "frame_template": {
+      "required_roles": ["THEME"],
+      "optional_roles": ["LOCATION"],
+      "predicates": ["CONCEPT:at_in", "CONCEPT:at_on", "CONCEPT:at_under", "CONCEPT:at_near", "CONCEPT:at_beside", "CONCEPT:be", "CONCEPT:exist"],
+      "connectors": [],
+      "punctuation": "?",
+      "example_en": "What is in the box?"
+    }
+  },
+  {
+    "construction_id": "en_ask_wh_quantity",
+    "lang": "EN",
+    "intent": "ASK_WH",
+    "name": "English WH quantity how-many question",
+    "priority": 1.55,
+    "pattern": [
+      {"kind": "wh", "role": "QUANTITY", "default_text": "how many", "optional": false},
+      {"kind": "slot", "role": "THEME", "pos": "NP", "optional": false, "classifier": "none"},
+      {"kind": "aux", "aux_type": "be", "agree_role": "THEME", "optional": false},
+      {"kind": "pred", "pos": "PREP", "agree_role": null, "form": "bare", "optional": true},
+      {"kind": "slot", "role": "LOCATION", "pos": "NP", "optional": true, "classifier": "none"}
+    ],
+    "frame_template": {
+      "required_roles": ["QUANTITY", "THEME"],
+      "optional_roles": ["LOCATION"],
+      "predicates": [],
+      "connectors": [],
+      "punctuation": "?",
+      "example_en": "How many apples are in the box?"
+    }
+  },
+  {
+    "construction_id": "en_ask_wh_why",
+    "lang": "EN",
+    "intent": "ASK_WH",
+    "name": "English WH reason why action question",
+    "priority": 1.4,
+    "pattern": [
+      {"kind": "wh", "role": "BECAUSE", "default_text": "why", "optional": false},
+      {"kind": "aux", "aux_type": "do", "agree_role": "AGENT", "optional": false},
+      {"kind": "slot", "role": "AGENT", "pos": "NP", "optional": false, "classifier": "none"},
+      {"kind": "neg", "style": "en_not", "optional": true},
+      {"kind": "pred", "pos": "VERB", "agree_role": null, "form": "base", "optional": false},
+      {"kind": "slot", "role": "PATIENT", "pos": "NP", "optional": true, "classifier": "none"}
+    ],
+    "frame_template": {
+      "required_roles": ["BECAUSE", "AGENT"],
+      "optional_roles": ["PATIENT"],
+      "predicates": [],
+      "connectors": [],
+      "punctuation": "?",
+      "example_en": "Why does the dog run?"
+    }
+  },
+  {
+    "construction_id": "en_ask_wh_why_state",
+    "lang": "EN",
+    "intent": "ASK_WH",
+    "name": "English WH reason why state or location question",
+    "priority": 1.45,
+    "pattern": [
+      {"kind": "wh", "role": "BECAUSE", "default_text": "why", "optional": false},
+      {"kind": "aux", "aux_type": "be", "agree_role": "THEME", "optional": false},
+      {"kind": "slot", "role": "THEME", "pos": "NP", "optional": false, "classifier": "none"},
+      {"kind": "neg", "style": "en_not", "optional": true},
+      {"kind": "pred", "pos": "PREP", "agree_role": null, "form": "bare", "optional": true},
+      {"kind": "slot", "role": "LOCATION", "pos": "NP", "optional": true, "classifier": "none"},
+      {"kind": "slot", "role": "HAS_PROP", "pos": "ADJ", "optional": true, "classifier": "none"},
+      {"kind": "slot", "role": "IS_A", "pos": "NP", "optional": true, "classifier": "none"}
+    ],
+    "frame_template": {
+      "required_roles": ["BECAUSE", "THEME"],
+      "optional_roles": ["LOCATION", "HAS_PROP", "IS_A"],
+      "predicates": ["CONCEPT:be", "CONCEPT:at_in", "CONCEPT:at_on", "CONCEPT:at_under", "CONCEPT:at_near", "CONCEPT:at_beside"],
+      "connectors": [],
+      "punctuation": "?",
+      "example_en": "Why is the cat in the kitchen?"
+    }
+  },
+  {
+    "construction_id": "en_ask_yn_state",
+    "lang": "EN",
+    "intent": "ASK_YN",
+    "name": "English yes-no copula or location question",
+    "priority": 1.5,
+    "pattern": [
+      {"kind": "aux", "aux_type": "be", "agree_role": "THEME", "optional": false},
+      {"kind": "slot", "role": "THEME", "pos": "NP", "optional": false, "classifier": "none"},
+      {"kind": "neg", "style": "en_not", "optional": true},
+      {"kind": "pred", "pos": "PREP", "agree_role": null, "form": "bare", "optional": true},
+      {"kind": "slot", "role": "LOCATION", "pos": "NP", "optional": true, "classifier": "none"},
+      {"kind": "slot", "role": "HAS_PROP", "pos": "ADJ", "optional": true, "classifier": "none"},
+      {"kind": "slot", "role": "IS_A", "pos": "NP", "optional": true, "classifier": "none"}
+    ],
+    "frame_template": {
+      "required_roles": ["THEME"],
+      "optional_roles": ["LOCATION", "HAS_PROP", "IS_A"],
+      "predicates": ["CONCEPT:be", "CONCEPT:at_in", "CONCEPT:at_on", "CONCEPT:at_under", "CONCEPT:at_near", "CONCEPT:at_beside"],
+      "connectors": [],
+      "punctuation": "?",
+      "example_en": "Is the cat in the box?"
+    }
+  },
+  {
+    "construction_id": "en_ask_yn_action",
+    "lang": "EN",
+    "intent": "ASK_YN",
+    "name": "English yes-no action question",
+    "priority": 1.2,
+    "pattern": [
+      {"kind": "aux", "aux_type": "do", "agree_role": "AGENT", "optional": false},
+      {"kind": "slot", "role": "AGENT", "pos": "NP", "optional": false, "classifier": "none"},
+      {"kind": "neg", "style": "en_not", "optional": true},
+      {"kind": "pred", "pos": "VERB", "agree_role": null, "form": "base", "optional": false},
+      {"kind": "slot", "role": "PATIENT", "pos": "NP", "optional": true, "classifier": "none"}
+    ],
+    "frame_template": {
+      "required_roles": ["AGENT"],
+      "optional_roles": ["PATIENT"],
+      "predicates": [],
+      "connectors": [],
+      "punctuation": "?",
+      "example_en": "Does the student read the book?"
+    }
+  },
+  {
+    "construction_id": "en_command_action",
+    "lang": "EN",
+    "intent": "COMMAND",
+    "name": "English imperative command",
+    "priority": 1.4,
+    "pattern": [
+      {"kind": "neg", "style": "en_do_not", "optional": true},
+      {"kind": "pred", "pos": "VERB", "agree_role": null, "form": "base", "optional": false},
+      {"kind": "slot", "role": "PATIENT", "pos": "NP", "optional": true, "classifier": "none"},
+      {"kind": "slot", "role": "THEME", "pos": "NP", "optional": true, "classifier": "none"},
+      {"kind": "literal", "text": "from", "optional": true, "requires_role": "SOURCE"},
+      {"kind": "slot", "role": "SOURCE", "pos": "NP", "optional": true, "classifier": "none"},
+      {"kind": "literal", "text": "in", "optional": true, "requires_role": "LOCATION"},
+      {"kind": "slot", "role": "LOCATION", "pos": "NP", "optional": true, "classifier": "none"},
+      {"kind": "literal", "text": "to", "optional": true, "requires_role": "GOAL"},
+      {"kind": "slot", "role": "GOAL", "pos": "NP", "optional": true, "classifier": "none"},
+      {"kind": "literal", "text": "to", "optional": true, "requires_role": "RECIPIENT"},
+      {"kind": "slot", "role": "RECIPIENT", "pos": "NP", "optional": true, "classifier": "none"}
+    ],
+    "frame_template": {
+      "required_roles": [],
+      "optional_roles": ["PATIENT", "THEME", "SOURCE", "LOCATION", "GOAL", "RECIPIENT"],
+      "predicates": [],
+      "connectors": [],
+      "punctuation": "!",
+      "example_en": "Open the box!"
+    }
+  },
+  {
+    "construction_id": "en_teach_word",
+    "lang": "EN",
+    "intent": "TEACH_WORD",
+    "name": "English lexical translation teaching",
+    "priority": 1.5,
+    "pattern": [
+      {"kind": "slot", "role": "THEME", "pos": "CONCEPT", "optional": false, "classifier": "none"},
+      {"kind": "literal", "text": "means", "optional": false},
+      {"kind": "slot", "role": "TRANSLATION_OF", "pos": "CONCEPT", "optional": false, "classifier": "none"}
+    ],
+    "frame_template": {
+      "required_roles": ["THEME", "TRANSLATION_OF"],
+      "optional_roles": [],
+      "predicates": [],
+      "connectors": [],
+      "punctuation": ".",
+      "example_en": "Cat means cat."
+    }
+  },
+  {
+    "construction_id": "en_teach_fact",
+    "lang": "EN",
+    "intent": "TEACH_FACT",
+    "name": "English fact teaching assertion",
+    "priority": 1.5,
+    "pattern": [
+      {"kind": "literal", "text": "remember", "optional": false},
+      {"kind": "literal", "text": "that", "optional": false},
+      {"kind": "slot", "role": "THEME", "pos": "NP", "optional": false, "classifier": "none"},
+      {"kind": "aux", "aux_type": "be", "agree_role": "THEME", "optional": false},
+      {"kind": "neg", "style": "en_not", "optional": true},
+      {"kind": "slot", "role": "IS_A", "pos": "NP", "optional": false, "classifier": "none"}
+    ],
+    "frame_template": {
+      "required_roles": ["THEME", "IS_A"],
+      "optional_roles": [],
+      "predicates": [],
+      "connectors": [],
+      "punctuation": ".",
+      "example_en": "Remember that a penguin is a bird."
+    }
+  },
+  {
+    "construction_id": "en_correct_fact",
+    "lang": "EN",
+    "intent": "CORRECT",
+    "name": "English fact correction statement",
+    "priority": 1.5,
+    "pattern": [
+      {"kind": "literal", "text": "actually", "optional": false},
+      {"kind": "slot", "role": "THEME", "pos": "NP", "optional": false, "classifier": "none"},
+      {"kind": "aux", "aux_type": "be", "agree_role": "THEME", "optional": false},
+      {"kind": "neg", "style": "en_not", "optional": true},
+      {"kind": "slot", "role": "VALUE", "pos": "NP", "optional": false, "classifier": "none"}
+    ],
+    "frame_template": {
+      "required_roles": ["THEME", "VALUE"],
+      "optional_roles": [],
+      "predicates": [],
+      "connectors": [],
+      "punctuation": ".",
+      "example_en": "Actually the apple is green."
+    }
+  },
+  {
+    "construction_id": "en_correct_isa",
+    "lang": "EN",
+    "intent": "CORRECT",
+    "name": "English taxonomic IS_A correction statement",
+    "priority": 1.6,
+    "pattern": [
+      {"kind": "literal", "text": "actually", "optional": false},
+      {"kind": "slot", "role": "THEME", "pos": "NP", "optional": false, "classifier": "none"},
+      {"kind": "aux", "aux_type": "be", "agree_role": "THEME", "optional": false},
+      {"kind": "neg", "style": "en_not", "optional": true},
+      {"kind": "slot", "role": "IS_A", "pos": "NP", "optional": false, "classifier": "none"}
+    ],
+    "frame_template": {
+      "required_roles": ["THEME", "IS_A"],
+      "optional_roles": [],
+      "predicates": [],
+      "connectors": [],
+      "punctuation": ".",
+      "example_en": "Actually a penguin is not a fish."
+    }
+  },
+  {
+    "construction_id": "en_translate_concept",
+    "lang": "EN",
+    "intent": "TRANSLATE",
+    "name": "English translation request",
+    "priority": 1.5,
+    "pattern": [
+      {"kind": "literal", "text": "translate", "optional": false},
+      {"kind": "slot", "role": "THEME", "pos": "CONCEPT", "optional": false, "classifier": "none"}
+    ],
+    "frame_template": {
+      "required_roles": ["THEME"],
+      "optional_roles": [],
+      "predicates": [],
+      "connectors": [],
+      "punctuation": ".",
+      "example_en": "Translate cat."
+    }
+  },
+  {
+    "construction_id": "en_clarify_concept",
+    "lang": "EN",
+    "intent": "CLARIFY",
+    "name": "English OOV clarification question",
+    "priority": 1.5,
+    "pattern": [
+      {"kind": "literal", "text": "what", "optional": false},
+      {"kind": "literal", "text": "does", "optional": false},
+      {"kind": "slot", "role": "THEME", "pos": "CONCEPT", "optional": false, "classifier": "none"},
+      {"kind": "literal", "text": "mean", "optional": false}
+    ],
+    "frame_template": {
+      "required_roles": ["THEME"],
+      "optional_roles": [],
+      "predicates": [],
+      "connectors": [],
+      "punctuation": "?",
+      "example_en": "What does book mean?"
+    }
+  },
+  {
+    "construction_id": "en_abstain_unknown",
+    "lang": "EN",
+    "intent": "ABSTAIN",
+    "name": "English abstention when unknown",
+    "priority": 1.5,
+    "pattern": [
+      {"kind": "literal", "text": "i", "optional": false},
+      {"kind": "literal", "text": "do", "optional": false},
+      {"kind": "literal", "text": "not", "optional": false},
+      {"kind": "literal", "text": "know", "optional": false}
+    ],
+    "frame_template": {
+      "required_roles": [],
+      "optional_roles": [],
+      "predicates": [],
+      "connectors": [],
+      "punctuation": ".",
+      "example_en": "I do not know."
+    }
+  },
+  {
+    "construction_id": "en_greet_hello",
+    "lang": "EN",
+    "intent": "GREET",
+    "name": "English greeting",
+    "priority": 1.5,
+    "pattern": [
+      {"kind": "literal", "text": "hello", "optional": false}
+    ],
+    "frame_template": {
+      "required_roles": [],
+      "optional_roles": [],
+      "predicates": [],
+      "connectors": [],
+      "punctuation": "!",
+      "example_en": "Hello!"
+    }
+  },
+  {
+    "construction_id": "en_ack_ok",
+    "lang": "EN",
+    "intent": "ACK",
+    "name": "English acknowledgement",
+    "priority": 1.5,
+    "pattern": [
+      {"kind": "literal", "text": "okay", "optional": false}
+    ],
+    "frame_template": {
+      "required_roles": [],
+      "optional_roles": [],
+      "predicates": [],
+      "connectors": [],
+      "punctuation": ".",
+      "example_en": "Okay."
+    }
+  }
+]
