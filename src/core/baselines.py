@@ -14,11 +14,11 @@ from typing import TYPE_CHECKING, Any
 import torch
 import torch.nn as nn
 
-from src.config import EffectiveConfig, ModelConfig, get_default_model_config
+from src.config import AblationVariant, EffectiveConfig, ModelConfig, get_default_model_config
 from src.core.brain import BinBrain, BinCoreModel
 from src.core.layers import ensure_effective_config
 from src.representation.graph import Lang
-from src.utils import is_strict_int
+from src.utils import require_strict_int
 
 if TYPE_CHECKING:
     from src.memory.store import MemoryStore
@@ -36,21 +36,22 @@ __all__ = [
 ]
 
 VARIANT_NAMES: tuple[str, ...] = ("B0", "B1", "B2", "M1")
+VALID_COMPENSATION_SCOPES: frozenset[str] = frozenset({"core_first", "global"})
 DEFAULT_MAX_BUDGET_REL_DIFF: float = 0.03
 DEFAULT_DFF_MULTIPLE: int = 16
+_CANONICAL_M1_VARIANT = AblationVariant(
+    "Canonical M1 reference (Delta + Adaptive Recurrence + Verifier)", True, True, True
+)
 
 _MATCH_CACHE: dict[tuple[Any, ...], tuple[int, int, float]] = {}
 _M1_REF_CACHE: dict[tuple[Any, ...], int] = {}
 
 
 def _validate_d_ff_override(d_ff: int, d_model: int, *, step: int = DEFAULT_DFF_MULTIPLE) -> int:
-    if not is_strict_int(d_ff):
-        raise ValueError(f"d_ff_override must be an int, got {d_ff!r}")
-    if d_ff <= d_model:
-        raise ValueError(f"d_ff_override ({d_ff}) must be strictly > d_model ({d_model})")
-    if d_ff % step != 0:
-        raise ValueError(f"d_ff_override ({d_ff}) must be a multiple of {step}")
-    return int(d_ff)
+    val = require_strict_int(d_ff, "d_ff_override", minimum=d_model + 1)
+    if val % step != 0:
+        raise ValueError(f"d_ff_override ({val}) must be a multiple of {step}")
+    return val
 
 
 def _round_up_multiple(val: int, step: int) -> int:
@@ -59,8 +60,9 @@ def _round_up_multiple(val: int, step: int) -> int:
 
 def _structural_key(eff: EffectiveConfig) -> tuple[Any, ...]:
     p, r, st = eff.preset, eff.reasoning, eff.structure
+    coda_layers = max(2, int(p.reason_sublayers))
     return (
-        p.d_model, p.n_heads, p.d_head, p.d_ff, p.encoder_layers, p.reason_sublayers,
+        p.d_model, p.n_heads, p.d_head, p.d_ff, p.encoder_layers, p.reason_sublayers, coda_layers,
         p.oov_byte_dim, p.concept_vec_dim, st.max_entity_slots, r.dual_state_zy,
         r.input_injection, r.use_step_embeddings, r.norm_type, r.qk_norm,
         eff.hardware.r_max_eval, eff.memory.retrieval.max_total_facts,
@@ -68,20 +70,25 @@ def _structural_key(eff: EffectiveConfig) -> tuple[Any, ...]:
 
 
 def _resolve_m1_effective(cfg: EffectiveConfig | ModelConfig | None, eff: EffectiveConfig) -> EffectiveConfig:
-    if eff.variant_name == "M1":
-        return eff
-    if isinstance(cfg, ModelConfig):
-        return ensure_effective_config(cfg, preset=eff.preset_name, variant="M1", profile=eff.profile_name)
-    return dataclasses.replace(eff, variant_name="M1", variant=get_default_model_config().variants["M1"])
+    """Always force canonical ``M1`` flags ``(True, True, True)`` to prevent cache poisoning."""
+    if isinstance(cfg, ModelConfig) and "M1" in cfg.variants:
+        base_m1 = ensure_effective_config(cfg, preset=eff.preset_name, variant="M1", profile=eff.profile_name)
+    else:
+        base_m1 = eff
+    m1_var = get_default_model_config().variants.get("M1", _CANONICAL_M1_VARIANT)
+    if not (m1_var.use_delta_state and m1_var.use_adaptive_recurrence and m1_var.use_verifier_head):
+        m1_var = _CANONICAL_M1_VARIANT
+    return dataclasses.replace(base_m1, variant_name="M1", variant=m1_var)
 
 
 def _probe_param_count(
-    eff: EffectiveConfig, *, d_ff_override: int | None, unshared_reason_layers: int | None,
-    use_active_retrieval: bool | None, use_world_model: bool,
+    eff: EffectiveConfig, *, d_ff_override: int | None, core_d_ff_override: int | None = None,
+    unshared_reason_layers: int | None, use_active_retrieval: bool | None, use_world_model: bool,
 ) -> int:
     with torch.random.fork_rng(devices=[]):
         model = BinCoreModel(
-            eff, d_ff_override=d_ff_override, unshared_reason_layers=unshared_reason_layers,
+            eff, d_ff_override=d_ff_override, core_d_ff_override=core_d_ff_override,
+            unshared_reason_layers=unshared_reason_layers,
             use_active_retrieval=use_active_retrieval, use_world_model=use_world_model, init_model_weights=False,
         )
     return sum(int(p.numel()) for p in model.parameters())
@@ -91,11 +98,13 @@ def _reference_m1_params(
     cfg: EffectiveConfig | ModelConfig | None, eff: EffectiveConfig, *, use_world_model: bool
 ) -> int:
     m1_eff = _resolve_m1_effective(cfg, eff)
-    key = (_structural_key(m1_eff), bool(use_world_model))
+    v = m1_eff.variant
+    coda_layers = max(2, int(m1_eff.preset.reason_sublayers))
+    key = (_structural_key(m1_eff), v.use_delta_state, v.use_adaptive_recurrence, v.use_verifier_head, coda_layers, bool(use_world_model))
     cached = _M1_REF_CACHE.get(key)
     if cached is None:
         cached = _probe_param_count(
-            m1_eff, d_ff_override=None, unshared_reason_layers=None,
+            m1_eff, d_ff_override=None, core_d_ff_override=None, unshared_reason_layers=None,
             use_active_retrieval=True, use_world_model=use_world_model,
         )
         _M1_REF_CACHE[key] = cached
@@ -133,16 +142,17 @@ def find_matched_d_ff(
     max_rel_diff: float = DEFAULT_MAX_BUDGET_REL_DIFF,
     step: int = DEFAULT_DFF_MULTIPLE,
     strict_budget: bool = True,
+    core_only: bool = False,
 ) -> tuple[int, int, float]:
     """Search ``d_ff`` (multiple of ``step``, strictly ``> d_model``) closest to ``target_params``."""
     eff = ensure_effective_config(cfg)
-    if target_params < 1 or step < 1:
-        raise ValueError(f"target_params and step must be >= 1, got {(target_params, step)}")
+    tp = require_strict_int(target_params, "target_params", minimum=1)
+    st = require_strict_int(step, "step", minimum=1)
 
     cache_key = (
         _structural_key(eff), eff.variant.use_delta_state, eff.variant.use_adaptive_recurrence,
-        eff.variant.use_verifier_head, int(target_params), unshared_reason_layers,
-        use_active_retrieval, bool(use_world_model), int(step),
+        eff.variant.use_verifier_head, tp, unshared_reason_layers,
+        use_active_retrieval, bool(use_world_model), st, bool(core_only),
     )
     cached = _MATCH_CACHE.get(cache_key)
     if cached is None:
@@ -151,43 +161,47 @@ def find_matched_d_ff(
         def _eval(dff: int) -> int:
             if dff not in memo:
                 memo[dff] = _probe_param_count(
-                    eff, d_ff_override=dff, unshared_reason_layers=unshared_reason_layers,
-                    use_active_retrieval=use_active_retrieval, use_world_model=use_world_model,
+                    eff,
+                    d_ff_override=None if core_only else dff,
+                    core_d_ff_override=dff if core_only else None,
+                    unshared_reason_layers=unshared_reason_layers,
+                    use_active_retrieval=use_active_retrieval,
+                    use_world_model=use_world_model,
                 )
             return memo[dff]
 
-        min_dff = _round_up_multiple(eff.preset.d_model + 1, step)
-        base_dff = max(min_dff, _round_up_multiple(eff.preset.d_ff, step))
-        if _eval(min_dff) >= target_params:
+        min_dff = _round_up_multiple(eff.preset.d_model + 1, st)
+        base_dff = max(min_dff, _round_up_multiple(eff.preset.d_ff, st))
+        if _eval(min_dff) >= tp:
             lo = hi = min_dff
-        elif _eval(base_dff) >= target_params:
+        elif _eval(base_dff) >= tp:
             lo, hi = min_dff, base_dff
         else:
-            lo, span = base_dff, step * 4
+            lo, span = base_dff, st * 4
             hi = lo + span
-            while _eval(hi) < target_params and hi < eff.preset.d_model * 32:
+            while _eval(hi) < tp and hi < eff.preset.d_model * 32:
                 lo, span = hi, span * 2
                 hi = lo + span
 
-        lo_i, hi_i = lo // step, hi // step
+        lo_i, hi_i = lo // st, hi // st
         while lo_i + 1 < hi_i:
             mid_i = (lo_i + hi_i) // 2
-            if _eval(mid_i * step) < target_params:
+            if _eval(mid_i * st) < tp:
                 lo_i = mid_i
             else:
                 hi_i = mid_i
 
-        cands = sorted({i * step for i in (lo_i - 1, lo_i, hi_i, hi_i + 1) if i * step >= min_dff})
-        best_dff = min(cands, key=lambda d: (abs(_eval(d) - target_params), abs(d - base_dff), d))
+        cands = sorted({i * st for i in (lo_i - 1, lo_i, hi_i, hi_i + 1) if i * st >= min_dff})
+        best_dff = min(cands, key=lambda d: (abs(_eval(d) - tp), abs(d - base_dff), d))
         best_cnt = _eval(best_dff)
-        cached = (int(best_dff), int(best_cnt), float(abs(best_cnt - target_params) / float(target_params)))
+        cached = (int(best_dff), int(best_cnt), float(abs(best_cnt - tp) / float(tp)))
         _MATCH_CACHE[cache_key] = cached
 
     best_dff, best_cnt, best_rel = cached
     if strict_budget and best_rel > max_rel_diff:
         raise ValueError(
             f"Cannot match {eff.preset_name}/{eff.variant_name} within {max_rel_diff:.1%}: "
-            f"d_ff={best_dff} gives {best_cnt:,} vs target {target_params:,} ({best_rel:.2%})"
+            f"d_ff={best_dff} gives {best_cnt:,} vs target {tp:,} ({best_rel:.2%})"
         )
     return cached
 
@@ -202,6 +216,8 @@ def build_variant_model(
     max_rel_diff: float = DEFAULT_MAX_BUDGET_REL_DIFF,
     strict_budget: bool = True,
     d_ff_override: int | None = None,
+    core_d_ff_override: int | None = None,
+    compensation_scope: str = "core_first",
     unshared_reason_layers: int | None = None,
     use_active_retrieval: bool | None = None,
     use_world_model: bool = True,
@@ -210,30 +226,51 @@ def build_variant_model(
     beta_scale_override: float | None = None,
 ) -> BinCoreModel:
     """Build a ``BinCoreModel`` for ``B0 / B1 / B2 / M1`` with optional fair budget matching."""
+    if compensation_scope not in VALID_COMPENSATION_SCOPES:
+        raise ValueError(f"compensation_scope must be in {sorted(VALID_COMPENSATION_SCOPES)}, got {compensation_scope!r}")
     eff = ensure_effective_config(cfg, preset=preset, variant=variant, profile=profile)
     active_ret = eff.variant.use_adaptive_recurrence if use_active_retrieval is None else bool(use_active_retrieval)
     ref_m1 = _reference_m1_params(cfg, eff, use_world_model=use_world_model)
+    is_canonical_m1 = (
+        eff.variant.use_delta_state and eff.variant.use_adaptive_recurrence
+        and eff.variant.use_verifier_head and active_ret and unshared_reason_layers is None
+    )
 
-    if d_ff_override is not None:
-        resolved_dff: int | None = _validate_d_ff_override(d_ff_override, eff.preset.d_model)
-    elif match_param_budget and (
-        eff.variant_name != "M1" or unshared_reason_layers is not None or active_ret != eff.variant.use_adaptive_recurrence
-    ):
-        resolved_dff, _, _ = find_matched_d_ff(
-            eff, target_params=ref_m1, unshared_reason_layers=unshared_reason_layers,
-            use_active_retrieval=active_ret, use_world_model=use_world_model,
-            max_rel_diff=max_rel_diff, strict_budget=strict_budget,
-        )
-    else:
-        resolved_dff = None
+    resolved_dff: int | None = None
+    resolved_core_dff: int | None = None
+    if d_ff_override is not None or core_d_ff_override is not None:
+        resolved_dff = None if d_ff_override is None else _validate_d_ff_override(d_ff_override, eff.preset.d_model)
+        resolved_core_dff = None if core_d_ff_override is None else _validate_d_ff_override(core_d_ff_override, eff.preset.d_model)
+    elif match_param_budget and not is_canonical_m1:
+        if compensation_scope == "core_first":
+            cdff, _, crel = find_matched_d_ff(
+                eff, target_params=ref_m1, unshared_reason_layers=unshared_reason_layers,
+                use_active_retrieval=active_ret, use_world_model=use_world_model,
+                max_rel_diff=max_rel_diff, strict_budget=False, core_only=True,
+            )
+            if crel <= max_rel_diff and cdff <= eff.preset.d_model * 8:
+                resolved_core_dff = cdff
+            else:
+                resolved_dff, _, _ = find_matched_d_ff(
+                    eff, target_params=ref_m1, unshared_reason_layers=unshared_reason_layers,
+                    use_active_retrieval=active_ret, use_world_model=use_world_model,
+                    max_rel_diff=max_rel_diff, strict_budget=strict_budget, core_only=False,
+                )
+        else:
+            resolved_dff, _, _ = find_matched_d_ff(
+                eff, target_params=ref_m1, unshared_reason_layers=unshared_reason_layers,
+                use_active_retrieval=active_ret, use_world_model=use_world_model,
+                max_rel_diff=max_rel_diff, strict_budget=strict_budget, core_only=False,
+            )
 
     model = BinCoreModel(
-        eff, d_ff_override=resolved_dff, unshared_reason_layers=unshared_reason_layers,
-        use_active_retrieval=active_ret, use_world_model=use_world_model,
-        use_mup=use_mup, d_base=d_base, beta_scale_override=beta_scale_override,
+        eff, d_ff_override=resolved_dff, core_d_ff_override=resolved_core_dff,
+        unshared_reason_layers=unshared_reason_layers, use_active_retrieval=active_ret,
+        use_world_model=use_world_model, use_mup=use_mup, d_base=d_base,
+        beta_scale_override=beta_scale_override,
     )
     model.reference_m1_params = ref_m1  # type: ignore[attr-defined]
-    model.matched_param_budget = bool(match_param_budget and d_ff_override is None)  # type: ignore[attr-defined]
+    model.matched_param_budget = bool(match_param_budget and d_ff_override is None and core_d_ff_override is None)  # type: ignore[attr-defined]
     return model
 
 

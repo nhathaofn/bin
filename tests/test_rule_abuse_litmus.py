@@ -98,18 +98,26 @@ def _normalize_text(text: str) -> str:
     return _TRAIL_PUNCT_RE.sub("", cleaned).strip()
 
 
+_MODEL_CACHE: dict[tuple[str, int], torch.nn.Module] = {}
+
+
 def _build_untrained_brain(
     store: MemoryStore, model_cfg: ModelConfig, *, variant: str, seed: int, force_no_abstain: bool
 ) -> BinBrain:
-    """Build a seeded untrained `bin-nano` `BinBrain` without mutating global PyTorch RNG."""
-    with torch.random.fork_rng(devices=[]):
-        torch.manual_seed(seed)
-        brain = build_variant_brain(
-            model_cfg, preset="bin-nano", variant=variant, profile="cpu-debug",
-            store=store, device="cpu", force_no_abstain=force_no_abstain,
-        )
-    brain.model.eval()
-    return brain
+    """Build a seeded untrained `bin-nano` `BinBrain` sharing frozen eval weights across tests."""
+    key = (variant, seed)
+    model = _MODEL_CACHE.get(key)
+    if model is None:
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(seed)
+            brain = build_variant_brain(
+                model_cfg, preset="bin-nano", variant=variant, profile="cpu-debug",
+                store=store, device="cpu", force_no_abstain=force_no_abstain,
+            )
+        brain.model.eval()
+        _MODEL_CACHE[key] = brain.model
+        return brain
+    return BinBrain(model, store=store, device="cpu", force_no_abstain=force_no_abstain)  # type: ignore[arg-type]
 
 
 def _score_action(
@@ -151,25 +159,26 @@ def _evaluate_dual_modes(
     """Evaluate `default` (`force_no_abstain=False`) and `forced` (`True`) on one forward pass per item."""
     st = brain.cfg.structure
     c_def, c_frc = [0] * 11, [0] * 11
-    for ex in examples:
-        brain.reset(episode_id=ex.example_id)
-        brain.default_target_lang = ex.target_lang
-        brain.force_no_abstain = False
-        for ctx_idx, ct in enumerate(ex.context_turns):
-            ctx_act = brain.respond(Observation(text=ct.text, lang=ct.lang, domain=Domain.NL, tick=ctx_idx, episode_id=ex.example_id))
-            ctx_act.validate(max_entity_slots=st.max_entity_slots, max_frame_depth=st.max_frame_depth)
+    with torch.inference_mode():
+        for ex in examples:
+            brain.reset(episode_id=ex.example_id)
+            brain.default_target_lang = ex.target_lang
+            brain.force_no_abstain = False
+            for ctx_idx, ct in enumerate(ex.context_turns):
+                ctx_act = brain.respond(Observation(text=ct.text, lang=ct.lang, domain=Domain.NL, tick=ctx_idx, episode_id=ex.example_id))
+                ctx_act.validate(max_entity_slots=st.max_entity_slots, max_frame_depth=st.max_frame_depth)
 
-        tick = len(ex.context_turns)
-        obs = (
-            ex.to_observation(tick=tick, episode_id=ex.example_id)
-            if attach_gold_graph
-            else Observation(text=ex.input_text, lang=ex.input_lang, domain=Domain.NL, tick=tick, episode_id=ex.example_id)
-        )
-        act_def = brain.respond(obs)
-        _score_action(c_def, ex, act_def, expect_no_abstain=False, max_slots=st.max_entity_slots, max_depth=st.max_frame_depth)
-        brain.force_no_abstain = True
-        act_frc = brain.act()
-        _score_action(c_frc, ex, act_frc, expect_no_abstain=True, max_slots=st.max_entity_slots, max_depth=st.max_frame_depth)
+            tick = len(ex.context_turns)
+            obs = (
+                ex.to_observation(tick=tick, episode_id=ex.example_id)
+                if attach_gold_graph
+                else Observation(text=ex.input_text, lang=ex.input_lang, domain=Domain.NL, tick=tick, episode_id=ex.example_id)
+            )
+            act_def = brain.respond(obs)
+            _score_action(c_def, ex, act_def, expect_no_abstain=False, max_slots=st.max_entity_slots, max_depth=st.max_frame_depth)
+            brain.force_no_abstain = True
+            act_frc = brain.act()
+            _score_action(c_frc, ex, act_frc, expect_no_abstain=True, max_slots=st.max_entity_slots, max_depth=st.max_frame_depth)
     return LitmusMetrics(*c_def), LitmusMetrics(*c_frc)
 
 
@@ -196,6 +205,7 @@ def litmus_env(tmp_path_factory: pytest.TempPathFactory) -> Iterator[LitmusEnv]:
         l2_examples, _, _ = gen.generate_level_2(_L2_PAIRS, split="eval_ood", seed=2026, include_cross_lingual=True, mlc_episode_count=0)
         yield store, cfg, tuple(l1_examples), tuple(l2_examples)
     finally:
+        _MODEL_CACHE.clear()
         store.close()
 
 

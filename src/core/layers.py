@@ -12,6 +12,9 @@ Follows `docs/AI_RESEARCH_FOUNDATIONS.md` §4.3(2) & §4.5:
 
 from __future__ import annotations
 
+import dataclasses
+from typing import overload
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -25,6 +28,7 @@ from src.config import (
 
 INIT_ROLE_ATTR = "_bin_init_role"
 DELTA_BIAS_ATTR = "_bin_delta_bias_kind"
+SKIP_INIT_ATTR = "_bin_skip_init"
 VALID_INIT_ROLES = frozenset({"residual_proj", "readout_head", "input_proj", "hidden_linear"})
 VALID_DELTA_BIAS_KINDS = frozenset({"alpha", "beta"})
 
@@ -78,6 +82,86 @@ def get_delta_bias_kind(m: nn.Module) -> str | None:
     """Return `_bin_delta_bias_kind` ('alpha' or 'beta') for *m*, or `None` if untagged."""
     kind = getattr(m, DELTA_BIAS_ATTR, None)
     return str(kind) if isinstance(kind, str) else None
+
+
+def mark_skip_init[M: nn.Module](module: M) -> M:
+    """Tag *module* with `_bin_skip_init = True` so `init_weights` preserves its custom init."""
+    setattr(module, SKIP_INIT_ATTR, True)
+    return module
+
+
+def should_skip_init(module: nn.Module) -> bool:
+    """Return True when *module* was tagged via :func:`mark_skip_init`."""
+    return bool(getattr(module, SKIP_INIT_ATTR, False))
+
+
+# ---------------------------------------------------------------------------
+# Shared mask, dtype, and float32 linear helpers
+# ---------------------------------------------------------------------------
+
+
+@overload
+def as_bool_mask(
+    mask: None,
+    expected_shape: tuple[int, ...],
+    device: torch.device,
+    name: str = "mask",
+    *,
+    allow_int: bool = False,
+) -> None: ...
+
+
+@overload
+def as_bool_mask(
+    mask: torch.Tensor,
+    expected_shape: tuple[int, ...],
+    device: torch.device,
+    name: str = "mask",
+    *,
+    allow_int: bool = False,
+) -> torch.Tensor: ...
+
+
+def as_bool_mask(
+    mask: torch.Tensor | None,
+    expected_shape: tuple[int, ...],
+    device: torch.device,
+    name: str = "mask",
+    *,
+    allow_int: bool = False,
+) -> torch.Tensor | None:
+    """Validate exact shape and strict `torch.bool` dtype (unless `allow_int=True`), moving to *device*."""
+    if mask is None:
+        return None
+    if tuple(mask.shape) != tuple(expected_shape):
+        raise ValueError(f"{name} expected shape {tuple(expected_shape)}, got {tuple(mask.shape)}")
+    if mask.dtype != torch.bool:
+        if allow_int and not (mask.dtype.is_floating_point or mask.dtype.is_complex):
+            return mask.to(device=device, dtype=torch.bool)
+        raise ValueError(f"{name} must have dtype torch.bool, got {mask.dtype}")
+    return mask if mask.device == device else mask.to(device=device)
+
+
+def zero_masked(x: torch.Tensor, mask: torch.Tensor | None) -> torch.Tensor:
+    """Zero out masked positions via `torch.where` so literal `NaN` values in pads never leak."""
+    if mask is None:
+        return x
+    m = mask if (mask.device == x.device and mask.dtype == torch.bool) else mask.to(device=x.device, dtype=torch.bool)
+    if m.ndim == x.ndim - 1:
+        m = m.unsqueeze(-1)
+    return torch.where(m, x, torch.zeros_like(x))
+
+
+def active_compute_dtype(fallback: torch.dtype, device: torch.device) -> torch.dtype:
+    """Return active AMP autocast dtype for *device*, or *fallback* when autocast is disabled."""
+    return torch.get_autocast_dtype(device.type) if torch.is_autocast_enabled(device.type) else fallback
+
+
+def linear_f32(layer: nn.Linear, x: torch.Tensor, *, scale: float = 1.0) -> torch.Tensor:
+    """Evaluate `nn.Linear` strictly in `float32` with optional multiplicative output *scale*."""
+    bias = layer.bias.float() if layer.bias is not None else None
+    out = F.linear(x.float(), layer.weight.float(), bias)
+    return out * scale if scale != 1.0 else out
 
 
 # ---------------------------------------------------------------------------
@@ -363,14 +447,31 @@ def ensure_effective_config(
     sleep_override: str | None = None
     loss_override: str | None = None
 
+    orig_eff: EffectiveConfig | None = None
+    override_preset = False
+    override_variant = False
+    override_profile = False
+
     if isinstance(cfg, EffectiveConfig):
-        if (
-            (preset is None or preset == cfg.preset_name)
-            and (variant is None or variant == cfg.variant_name)
-            and (profile is None or profile == cfg.profile_name)
-        ):
+        override_preset = preset is not None and preset != cfg.preset_name
+        override_variant = variant is not None and variant != cfg.variant_name
+        override_profile = profile is not None and profile != cfg.profile_name
+        if not (override_preset or override_variant or override_profile):
             return cfg
-        base = get_default_model_config()
+        orig_eff = cfg
+        base = dataclasses.replace(
+            get_default_model_config(),
+            runtime=cfg.runtime,
+            structure=cfg.structure,
+            memory=cfg.memory,
+            positional=cfg.positional,
+            reasoning=cfg.reasoning,
+            training=cfg.training,
+            rewards=cfg.rewards,
+            curriculum_gates=cfg.curriculum_gates,
+            diagnostics=cfg.diagnostics,
+            checkpoint=cfg.checkpoint,
+        )
         preset = preset or cfg.preset_name
         variant = variant or cfg.variant_name
         profile = profile or cfg.profile_name
@@ -392,7 +493,7 @@ def ensure_effective_config(
     else:
         cuda_ok, vram_gb, bf16_ok = _probe_cuda(base.runtime.device_index)
 
-    return resolve_effective_config(
+    resolved = resolve_effective_config(
         base,
         cuda_available=cuda_ok,
         total_vram_gb=vram_gb,
@@ -403,6 +504,29 @@ def ensure_effective_config(
         sleep_schedule_override=sleep_override,
         loss_stage_override=loss_override,
     )
+    if orig_eff is None:
+        return resolved
+    updates: dict[str, object] = {}
+    if override_preset:
+        updates["preset_name"] = resolved.preset_name
+        updates["preset"] = resolved.preset
+    if override_variant:
+        updates["variant_name"] = resolved.variant_name
+        updates["variant"] = resolved.variant
+    if override_profile:
+        for fld in (
+            "profile_name",
+            "hardware",
+            "device",
+            "param_dtype",
+            "compute_dtype",
+            "state_dtype",
+            "state_snapshot_dtype",
+            "use_autocast",
+            "use_fused_optimizer",
+        ):
+            updates[fld] = getattr(resolved, fld)
+    return dataclasses.replace(orig_eff, **updates)  # type: ignore[arg-type]
 
 
 __all__ = [
@@ -411,18 +535,25 @@ __all__ = [
     "QKNorm",
     "RMSNorm",
     "RotaryEmbedding1D",
+    "SKIP_INIT_ATTR",
     "SwiGLU",
     "VALID_DELTA_BIAS_KINDS",
     "VALID_INIT_ROLES",
+    "active_compute_dtype",
     "apply_rope_1d",
+    "as_bool_mask",
     "build_norm",
     "ensure_effective_config",
     "get_delta_bias_kind",
     "get_init_role",
+    "linear_f32",
     "mark_delta_bias",
     "mark_hidden_linear",
     "mark_input_proj",
     "mark_readout_head",
     "mark_residual_proj",
+    "mark_skip_init",
     "masked_mean_pool",
+    "should_skip_init",
+    "zero_masked",
 ]

@@ -20,14 +20,18 @@ from src.core.layers import (
     QKNorm,
     RotaryEmbedding1D,
     SwiGLU,
+    active_compute_dtype,
     apply_rope_1d,
+    as_bool_mask,
     build_norm,
     ensure_effective_config,
+    linear_f32,
     mark_hidden_linear,
     mark_input_proj,
     mark_readout_head,
     mark_residual_proj,
     masked_mean_pool,
+    zero_masked,
 )
 from src.representation.graph import closed_vocab_sizes
 
@@ -59,14 +63,6 @@ class PreludeOutput:
     edge_logits: torch.Tensor | None = None  # [B, M, M, N_E], float32
 
 
-def _compute_dtype(x: torch.Tensor) -> torch.dtype:
-    return torch.get_autocast_dtype(x.device.type) if torch.is_autocast_enabled(x.device.type) else x.dtype
-
-
-def _masked_zero(x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
-    return x.masked_fill(~mask.unsqueeze(-1), 0.0)
-
-
 def _safe_nonempty_mask(mask: torch.Tensor) -> torch.Tensor:
     """Guarantee >= 1 True per row along dim -1 without CPU-GPU sync (requires dim[-1] > 0)."""
     first_pos = torch.zeros_like(mask)
@@ -78,14 +74,6 @@ def _check_3d(x: torch.Tensor, dim: int, name: str) -> tuple[int, int]:
     if x.ndim != 3 or x.shape[-1] != dim:
         raise ValueError(f"{name} must have shape [B, *, {dim}], got {tuple(x.shape)}")
     return int(x.shape[0]), int(x.shape[1])
-
-
-def _mask_2d(mask: torch.Tensor | None, bsz: int, length: int, device: torch.device, name: str) -> torch.Tensor | None:
-    if mask is None:
-        return None
-    if mask.shape != (bsz, length):
-        raise ValueError(f"{name} must have shape ({bsz}, {length}), got {tuple(mask.shape)}")
-    return mask.to(device=device, dtype=torch.bool)
 
 
 class SurfaceAttention(nn.Module):
@@ -105,9 +93,10 @@ class SurfaceAttention(nn.Module):
     def forward(self, x: torch.Tensor, surf_mask: torch.Tensor | None = None, *, rope_cos: torch.Tensor | None = None, rope_sin: torch.Tensor | None = None) -> torch.Tensor:
         bsz, seq_len = _check_3d(x, self.d_model, "x")
         if seq_len == 0:
-            return x.new_zeros(x.shape, dtype=_compute_dtype(x))
-        valid = _mask_2d(surf_mask, bsz, seq_len, x.device, "surf_mask")
-        q, k, v = (proj(x).view(bsz, seq_len, self.n_heads, self.head_dim).transpose(1, 2) for proj in (self.w_q, self.w_k, self.w_v))
+            return x.new_zeros(x.shape, dtype=active_compute_dtype(x.dtype, x.device))
+        valid = as_bool_mask(surf_mask, (bsz, seq_len), x.device, "surf_mask")
+        x_in = zero_masked(x, valid)
+        q, k, v = (proj(x_in).view(bsz, seq_len, self.n_heads, self.head_dim).transpose(1, 2) for proj in (self.w_q, self.w_k, self.w_v))
         if self.qk_norm is not None:
             q, k = self.qk_norm(q, k)
         if rope_cos is not None and rope_sin is not None:
@@ -115,7 +104,7 @@ class SurfaceAttention(nn.Module):
         attn_mask = _safe_nonempty_mask(valid)[:, None, None, :] if valid is not None else None
         out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, dropout_p=self.dropout if self.training else 0.0)
         out = self.w_o(out.transpose(1, 2).contiguous().view(bsz, seq_len, self.d_model))
-        return _masked_zero(out, valid) if valid is not None else out
+        return zero_masked(out, valid)
 
 
 class SurfaceEncoderLayer(nn.Module):
@@ -129,10 +118,14 @@ class SurfaceEncoderLayer(nn.Module):
         self.ffn = SwiGLU(d_model, d_ff, dropout=dropout)
 
     def forward(self, x: torch.Tensor, surf_mask: torch.Tensor | None = None, *, rope_cos: torch.Tensor | None = None, rope_sin: torch.Tensor | None = None) -> torch.Tensor:
-        valid = _mask_2d(surf_mask, x.shape[0], x.shape[1], x.device, "surf_mask")
-        h = x + self.attn(self.attn_norm(x), valid, rope_cos=rope_cos, rope_sin=rope_sin)
+        bsz, seq_len = _check_3d(x, self.attn.d_model, "x")
+        valid = as_bool_mask(surf_mask, (bsz, seq_len), x.device, "surf_mask")
+        x_in = zero_masked(x, valid)
+        if seq_len == 0:
+            return x_in.new_zeros(x_in.shape, dtype=active_compute_dtype(x_in.dtype, x_in.device))
+        h = zero_masked(x_in + self.attn(self.attn_norm(x_in), valid, rope_cos=rope_cos, rope_sin=rope_sin), valid)
         h = h + self.ffn(self.ffn_norm(h))
-        return _masked_zero(h, valid) if valid is not None else h
+        return zero_masked(h, valid)
 
 
 class SurfaceComprehensionEncoder(nn.Module):
@@ -160,16 +153,16 @@ class SurfaceComprehensionEncoder(nn.Module):
 
     def forward(self, x_surf: torch.Tensor, surf_mask: torch.Tensor | None = None) -> torch.Tensor:
         bsz, seq_len = _check_3d(x_surf, self.d_model, "x_surf")
-        out_dtype = _compute_dtype(x_surf)
+        out_dtype = active_compute_dtype(x_surf.dtype, x_surf.device)
         if seq_len == 0:
             return x_surf.new_zeros(x_surf.shape, dtype=out_dtype)
-        valid = _mask_2d(surf_mask, bsz, seq_len, x_surf.device, "surf_mask")
-        h = _masked_zero(x_surf.to(out_dtype), valid) if valid is not None else x_surf.to(out_dtype)
+        valid = as_bool_mask(surf_mask, (bsz, seq_len), x_surf.device, "surf_mask")
+        h = zero_masked(x_surf.to(out_dtype), valid)
         cos, sin = self.rope(seq_len, h.device, torch.float32) if self.rope is not None else (None, None)
         for layer in self.layers:
             h = layer(h, valid, rope_cos=cos, rope_sin=sin)
         h = self.final_norm(h).to(out_dtype)
-        return _masked_zero(h, valid) if valid is not None else h
+        return zero_masked(h, valid)
 
 
 class SlotAttentionExtractor(nn.Module):
@@ -224,27 +217,36 @@ class SlotAttentionExtractor(nn.Module):
 
     def _presence_logits_f32(self, slots: torch.Tensor) -> torch.Tensor:
         with torch.amp.autocast(device_type=slots.device.type, enabled=False):
-            bias = self.presence_head.bias.float() if self.presence_head.bias is not None else None
-            return F.linear(slots.float(), self.presence_head.weight.float(), bias).squeeze(-1) * float(getattr(self.presence_head, "mup_logit_scale", 1.0))
+            scale = float(getattr(self.presence_head, "mup_logit_scale", 1.0))
+            return linear_f32(self.presence_head, slots, scale=scale).squeeze(-1)
 
-    def forward(self, h_surf: torch.Tensor, surf_mask: torch.Tensor | None = None, *, num_iters: int | None = None, stochastic_init: bool | None = None, node_mask: torch.Tensor | None = None, active_mass_threshold: float | None = None) -> SlotAttentionOutput:
+    def forward(self, h_surf: torch.Tensor, surf_mask: torch.Tensor | None = None, *, num_iters: int | None = None, stochastic_init: bool | None = None, node_mask: torch.Tensor | None = None, active_mass_threshold: float | None = None, init_slots: torch.Tensor | None = None) -> SlotAttentionOutput:
         bsz, seq_len = _check_3d(h_surf, self.d_model, "h_surf")
-        device, out_dtype = h_surf.device, _compute_dtype(h_surf)
+        device, out_dtype = h_surf.device, active_compute_dtype(h_surf.dtype, h_surf.device)
         iters = self.num_iters if num_iters is None else num_iters
         if iters < 1:
             raise ValueError(f"num_iters must be >= 1, got {iters}")
-        valid = _mask_2d(surf_mask, bsz, seq_len, device, "surf_mask")
-        explicit = _mask_2d(node_mask, bsz, self.num_slots, device, "node_mask")
+        valid = as_bool_mask(surf_mask, (bsz, seq_len), device, "surf_mask")
+        explicit = as_bool_mask(node_mask, (bsz, self.num_slots), device, "node_mask")
+        base_slots: torch.Tensor | None = None
+        init_mask: torch.Tensor | None = None
+        if init_slots is not None:
+            if tuple(init_slots.shape) != (bsz, self.num_slots, self.d_model):
+                raise ValueError(f"init_slots expected shape ({bsz}, {self.num_slots}, {self.d_model}), got {tuple(init_slots.shape)}")
+            init_mask = explicit if explicit is not None else torch.ones((bsz, self.num_slots), device=device, dtype=torch.bool)
+            base_slots = zero_masked(init_slots.to(device=device, dtype=out_dtype), init_mask)
         if seq_len == 0:
-            zs = h_surf.new_zeros((bsz, self.num_slots, self.d_model), dtype=out_dtype)
             ea = torch.zeros((bsz, 0, self.num_slots), device=device, dtype=torch.float32)
+            if base_slots is not None and init_mask is not None:
+                return SlotAttentionOutput(base_slots, ea, ea.clone(), init_mask.clone(), self._presence_logits_f32(base_slots))
+            zs = h_surf.new_zeros((bsz, self.num_slots, self.d_model), dtype=out_dtype)
             return SlotAttentionOutput(zs, ea, ea.clone(), torch.zeros((bsz, self.num_slots), device=device, dtype=torch.bool), self._presence_logits_f32(zs))
 
         has_any = valid.any(dim=-1) if valid is not None else torch.ones((bsz,), device=device, dtype=torch.bool)
-        h_norm = self.norm_inputs(_masked_zero(h_surf, valid) if valid is not None else h_surf)
+        h_norm = self.norm_inputs(zero_masked(h_surf, valid))
         k_f32, v_f32 = self.w_k(h_norm).float(), self.w_v(h_norm).float()
         use_noise = self.stochastic_init if stochastic_init is None else stochastic_init
-        slots = self.slot_init.to(device=device, dtype=out_dtype).expand(bsz, -1, -1)
+        slots = base_slots if base_slots is not None else self.slot_init.to(device=device, dtype=out_dtype).expand(bsz, -1, -1)
         slots = slots + torch.randn_like(slots) * self.init_noise_std if (use_noise and self.init_noise_std > 0.0) else slots.clone()
         safe_slot = _safe_nonempty_mask(explicit) if explicit is not None else None
         valid_f32 = valid.unsqueeze(-1).float() if valid is not None else None
@@ -280,7 +282,10 @@ class SlotAttentionExtractor(nn.Module):
             derived = (mass > thr) & has_any.unsqueeze(-1)
             top_oh = torch.zeros_like(derived).scatter_(1, mass.argmax(dim=-1, keepdim=True), True)
             out_mask = derived | (top_oh & (has_any & ~derived.any(dim=-1)).unsqueeze(-1))
-        slots = _masked_zero(slots.to(out_dtype), out_mask)
+        slots = zero_masked(slots.to(out_dtype), out_mask)
+        if base_slots is not None and init_mask is not None:
+            slots = torch.where(has_any[:, None, None], slots, base_slots)
+            out_mask = torch.where(has_any[:, None], out_mask, init_mask)
         return SlotAttentionOutput(slots, attn, attn_norm, out_mask, self._presence_logits_f32(slots))
 
 
@@ -325,15 +330,11 @@ class SoftSurfacePrelude(nn.Module):
         bsz, seq_len, num_cands, _ = cand_concept_vecs.shape
         device, proj_dt = cand_concept_vecs.device, self.cand_proj.weight.dtype
         if seq_len == 0 or num_cands == 0:
-            return torch.zeros((bsz, seq_len, self.d_model), device=device, dtype=_compute_dtype(context) if context is not None else proj_dt)
-        if cand_mask is not None:
-            if cand_mask.shape != (bsz, seq_len, num_cands):
-                raise ValueError(f"cand_mask must have shape ({bsz}, {seq_len}, {num_cands}), got {tuple(cand_mask.shape)}")
-            c_mask = cand_mask.to(device=device, dtype=torch.bool)
-        else:
-            c_mask = cand_concept_vecs.abs().sum(dim=-1) > 0
+            return torch.zeros((bsz, seq_len, self.d_model), device=device, dtype=active_compute_dtype(context.dtype, device) if context is not None else active_compute_dtype(proj_dt, device))
+        c_mask = as_bool_mask(cand_mask, (bsz, seq_len, num_cands), device, "cand_mask") if cand_mask is not None else (cand_concept_vecs.abs().sum(dim=-1) > 0)
+        assert c_mask is not None
         if self.cand_pool == "attn" and context is not None:
-            cand_in = _masked_zero(cand_concept_vecs, c_mask)
+            cand_in = zero_masked(cand_concept_vecs, c_mask)
             cand_h = self.cand_proj(cand_in if torch.is_autocast_enabled(device.type) else cand_in.to(proj_dt))
             with torch.amp.autocast(device_type=device.type, enabled=False):
                 scores = (cand_h.float() * context.float().unsqueeze(2)).sum(dim=-1) / math.sqrt(self.d_model)
@@ -346,11 +347,13 @@ class SoftSurfacePrelude(nn.Module):
     def predict_edge_logits(self, x_node: torch.Tensor, node_mask: torch.Tensor | None = None) -> torch.Tensor:
         """Predict low-rank directed edge logits ``[B, M, M, N_E]`` in ``float32``."""
         bsz, m_slots = _check_3d(x_node, self.d_model, "x_node")
-        pair = F.silu(self.edge_src_proj(x_node).unsqueeze(2) + self.edge_dst_proj(x_node).unsqueeze(1))
+        valid = as_bool_mask(node_mask, (bsz, m_slots), x_node.device, "node_mask")
+        x_in = zero_masked(x_node, valid)
+        pair = F.silu(self.edge_src_proj(x_in).unsqueeze(2) + self.edge_dst_proj(x_in).unsqueeze(1))
         with torch.amp.autocast(device_type=x_node.device.type, enabled=False):
-            logits = F.linear(pair.float(), self.edge_cls.weight.float()) * float(getattr(self.edge_cls, "mup_logit_scale", 1.0))
-        valid = _mask_2d(node_mask, bsz, m_slots, x_node.device, "node_mask")
-        return logits.masked_fill(~(valid.unsqueeze(2) & valid.unsqueeze(1)).unsqueeze(-1), 0.0) if valid is not None else logits
+            logits = linear_f32(self.edge_cls, pair, scale=float(getattr(self.edge_cls, "mup_logit_scale", 1.0)))
+        pair_mask = (valid.unsqueeze(2) & valid.unsqueeze(1)) if valid is not None else None
+        return zero_masked(logits, pair_mask)
 
     def parameter_breakdown(self) -> dict[str, int]:
         """Return non-overlapping parameter counts excluding shared embedders."""
@@ -360,14 +363,21 @@ class SoftSurfacePrelude(nn.Module):
         n_edge = sum(p.numel() for m in (self.edge_src_proj, self.edge_dst_proj, self.edge_cls) for p in m.parameters())
         return {"prelude_surface_encoder": n_enc, "slot_attention_extractor": n_slot, "edge_predictor": n_edge, "slot_graph_extractor_total": n_slot + n_edge, "cand_proj_and_input_norm": n_fuse, "prelude_owned_total": n_enc + n_slot + n_edge + n_fuse}
 
-    def forward(self, surf_bytes: torch.Tensor | None = None, surf_mask: torch.Tensor | None = None, cand_closed_ids: torch.Tensor | None = None, cand_concept_vecs: torch.Tensor | None = None, *, cand_mask: torch.Tensor | None = None, node_mask: torch.Tensor | None = None, x_surf: torch.Tensor | None = None, byte_embeds: torch.Tensor | None = None, hint_embeds: torch.Tensor | None = None, num_slot_iters: int | None = None, compute_edge_logits: bool = True, stochastic_slots: bool | None = None, active_mass_threshold: float | None = None) -> PreludeOutput:
+    def forward(self, surf_bytes: torch.Tensor | None = None, surf_mask: torch.Tensor | None = None, cand_closed_ids: torch.Tensor | None = None, cand_concept_vecs: torch.Tensor | None = None, *, cand_mask: torch.Tensor | None = None, node_mask: torch.Tensor | None = None, x_surf: torch.Tensor | None = None, byte_embeds: torch.Tensor | None = None, hint_embeds: torch.Tensor | None = None, init_slots: torch.Tensor | None = None, num_slot_iters: int | None = None, compute_edge_logits: bool = True, stochastic_slots: bool | None = None, active_mass_threshold: float | None = None) -> PreludeOutput:
         if x_surf is not None:
-            fused, valid = x_surf, _mask_2d(surf_mask, x_surf.shape[0], x_surf.shape[1], x_surf.device, "surf_mask")
+            fused, valid = x_surf, as_bool_mask(surf_mask, (int(x_surf.shape[0]), int(x_surf.shape[1])), x_surf.device, "surf_mask")
         else:
             ref = next((t for t in (byte_embeds, hint_embeds, surf_bytes, cand_closed_ids, cand_concept_vecs) if t is not None), None)
             if ref is None:
-                raise ValueError("Provide x_surf or at least one surface input tensor")
-            valid = _mask_2d(surf_mask, int(ref.shape[0]), int(ref.shape[1]), ref.device, "surf_mask")
+                if init_slots is None:
+                    raise ValueError("Provide x_surf, init_slots, or at least one surface input tensor")
+                bsz_g = int(init_slots.shape[0])
+                h_surf = init_slots.new_zeros((bsz_g, 0, self.d_model), dtype=active_compute_dtype(init_slots.dtype, init_slots.device))
+                valid = as_bool_mask(surf_mask, (bsz_g, 0), init_slots.device, "surf_mask")
+                slot_out = self.slot_extractor(h_surf, valid, num_iters=num_slot_iters, stochastic_init=stochastic_slots, node_mask=node_mask, active_mass_threshold=active_mass_threshold, init_slots=init_slots)
+                edge_logits = self.predict_edge_logits(slot_out.slots, slot_out.node_mask) if compute_edge_logits else None
+                return PreludeOutput(h_surf, slot_out.slots, slot_out.attn, slot_out.attn_norm, slot_out.node_mask, slot_out.slot_presence_logits, edge_logits)
+            valid = as_bool_mask(surf_mask, (int(ref.shape[0]), int(ref.shape[1])), ref.device, "surf_mask")
             parts: list[torch.Tensor] = []
             if byte_embeds is not None:
                 parts.append(byte_embeds)
@@ -380,10 +390,8 @@ class SoftSurfacePrelude(nn.Module):
             elif cand_closed_ids is not None:
                 if self.closed_embed is None:
                     raise RuntimeError("closed_embed is None; pass hint_embeds or closed_embed")
-                parts.append(self.closed_embed.embed_surface_hints(cand_closed_ids))
-            ctx = sum(parts[1:], parts[0]) if parts else None
-            if ctx is not None and valid is not None:
-                ctx = _masked_zero(ctx, valid)
+                parts.append(self.closed_embed.embed_surface_hints(cand_closed_ids, surf_mask=valid))
+            ctx = zero_masked(sum(parts[1:], parts[0]), valid) if parts else None
             if cand_concept_vecs is not None:
                 cand_emb = self.encode_candidates(cand_concept_vecs, cand_mask, context=ctx)
                 fused = cand_emb if ctx is None else ctx + cand_emb
@@ -391,9 +399,9 @@ class SoftSurfacePrelude(nn.Module):
                 fused = ctx
             else:
                 raise ValueError("No active surface embedding branch resolved")
-        fused = _masked_zero(self.input_norm(_masked_zero(fused, valid)), valid) if valid is not None else self.input_norm(fused)
+        fused = zero_masked(self.input_norm(zero_masked(fused, valid)), valid)
         h_surf = self.surface_encoder(fused, valid)
-        slot_out = self.slot_extractor(h_surf, valid, num_iters=num_slot_iters, stochastic_init=stochastic_slots, node_mask=node_mask, active_mass_threshold=active_mass_threshold)
+        slot_out = self.slot_extractor(h_surf, valid, num_iters=num_slot_iters, stochastic_init=stochastic_slots, node_mask=node_mask, active_mass_threshold=active_mass_threshold, init_slots=init_slots)
         edge_logits = self.predict_edge_logits(slot_out.slots, slot_out.node_mask) if compute_edge_logits else None
         return PreludeOutput(h_surf, slot_out.slots, slot_out.attn, slot_out.attn_norm, slot_out.node_mask, slot_out.slot_presence_logits, edge_logits)
 

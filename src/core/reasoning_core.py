@@ -21,15 +21,20 @@ from src.config import EffectiveConfig, HaltingConfig, ModelConfig
 from src.core.layers import (
     QKNorm,
     SwiGLU,
+    as_bool_mask,
     build_norm,
     ensure_effective_config,
+    linear_f32,
     mark_hidden_linear,
     mark_readout_head,
     mark_residual_proj,
+    mark_skip_init,
     masked_mean_pool,
+    zero_masked,
 )
 from src.core.working_memory import ExternalFactCrossAttention
 from src.representation.graph import EdgeType, closed_vocab_sizes
+from src.utils import require_finite_float, require_strict_int
 
 if TYPE_CHECKING:
     from src.core.working_memory import GatedDeltaMemory, LocalWindowCrossAttention
@@ -44,29 +49,6 @@ __all__ = [
     "EdgeBiasedGraphAttention", "HaltingGate", "LatentWorldModel", "ReasonSublayer",
     "ReasoningOutput", "RecurrentReasoningCore", "SharedReasonBlock", "sample_recurrent_depth",
 ]
-
-
-def _as_bool_mask(
-    mask: torch.Tensor | None, expected: tuple[int, ...], device: torch.device, name: str
-) -> torch.Tensor | None:
-    if mask is None:
-        return None
-    if tuple(mask.shape) != expected:
-        raise ValueError(f"{name} expected shape {expected}, got {tuple(mask.shape)}")
-    if mask.dtype.is_floating_point or mask.dtype.is_complex:
-        raise ValueError(f"{name} must be bool/int mask, got dtype {mask.dtype}")
-    return mask.to(device=device, dtype=torch.bool)
-
-
-def _zero_masked(x: torch.Tensor, mask: torch.Tensor | None) -> torch.Tensor:
-    """Replace padded positions using ``torch.where`` so literal NaNs in pads never leak."""
-    return x if mask is None else torch.where(mask.unsqueeze(-1), x, torch.zeros_like(x))
-
-
-def _linear_f32(x_f32: torch.Tensor, layer: nn.Linear, scale: float = 1.0) -> torch.Tensor:
-    bias = layer.bias.float() if layer.bias is not None else None
-    out = F.linear(x_f32, layer.weight.float(), bias)
-    return out * scale if scale != 1.0 else out
 
 
 @dataclass(frozen=True)
@@ -115,19 +97,17 @@ def sample_recurrent_depth(
     r_bar: float, sigma: float, r_max: int, *, r_min: int = 1, generator: torch.Generator | None = None
 ) -> int:
     """Huginn Log-Normal Poisson depth sampler (§4.3(6)): ``Poisson(exp(tau)) + 1`` clamped."""
-    if r_min < 1 or r_max < r_min:
-        raise ValueError(f"Require 1 <= r_min <= r_max, got r_min={r_min}, r_max={r_max}")
-    if r_bar <= 0.0 or not math.isfinite(r_bar):
-        raise ValueError(f"r_bar must be finite and > 0, got {r_bar!r}")
-    if sigma < 0.0 or not math.isfinite(sigma):
-        raise ValueError(f"sigma must be finite and >= 0, got {sigma!r}")
-    mu = math.log(float(r_bar)) - 0.5 * (float(sigma) ** 2)
-    if sigma == 0.0:
+    r_min_i = require_strict_int(r_min, "r_min", minimum=1)
+    r_max_i = require_strict_int(r_max, "r_max", minimum=r_min_i)
+    r_bar_f = require_finite_float(r_bar, "r_bar", minimum=0.0, exclusive_min=True)
+    sigma_f = require_finite_float(sigma, "sigma", minimum=0.0)
+    mu = math.log(r_bar_f) - 0.5 * (sigma_f ** 2)
+    if sigma_f == 0.0:
         rate = torch.tensor(math.exp(mu), dtype=torch.float32)
     else:
-        tau = mu + float(sigma) * torch.randn((), dtype=torch.float32, generator=generator)
+        tau = mu + sigma_f * torch.randn((), dtype=torch.float32, generator=generator)
         rate = torch.exp(tau.clamp(min=-20.0, max=13.8))
-    return max(int(r_min), min(int(r_max), int(torch.poisson(rate, generator=generator).item()) + 1))
+    return max(r_min_i, min(r_max_i, int(torch.poisson(rate, generator=generator).item()) + 1))
 
 
 class EdgeBiasedGraphAttention(nn.Module):
@@ -152,7 +132,7 @@ class EdgeBiasedGraphAttention(nn.Module):
         self.w_v = mark_hidden_linear(nn.Linear(self.d_model, self.d_model, bias=False))
         self.w_o = mark_residual_proj(nn.Linear(self.d_model, self.d_model, bias=False))
         self.qk_norm = QKNorm(self.d_head, eps=norm_eps, norm_type=norm_type) if qk_norm else None
-        self.edge_bias = nn.Embedding(self.num_edge_types, self.n_heads)
+        self.edge_bias = mark_skip_init(nn.Embedding(self.num_edge_types, self.n_heads))
         self.edge_val_embed = nn.Embedding(self.num_edge_types, self.d_head, padding_idx=self.no_edge_id)
         nn.init.zeros_(self.edge_bias.weight)
         nn.init.normal_(self.edge_val_embed.weight, mean=0.0, std=0.02)
@@ -165,7 +145,7 @@ class EdgeBiasedGraphAttention(nn.Module):
         if u.ndim != 3 or u.shape[-1] != self.d_model:
             raise ValueError(f"u expected [B, M, {self.d_model}], got {tuple(u.shape)}")
         bsz, m_nodes, _ = u.shape
-        mask_b = _as_bool_mask(node_mask, (bsz, m_nodes), u.device, "node_mask")
+        mask_b = as_bool_mask(node_mask, (bsz, m_nodes), u.device, "node_mask")
         if m_nodes == 0:
             return u * 0.0 if u.requires_grad else torch.zeros_like(u)
         if e_type is None:
@@ -173,9 +153,9 @@ class EdgeBiasedGraphAttention(nn.Module):
         else:
             if tuple(e_type.shape) != (bsz, m_nodes, m_nodes):
                 raise ValueError(f"e_type expected {(bsz, m_nodes, m_nodes)}, got {tuple(e_type.shape)}")
-            e_idx = e_type.to(device=u.device, dtype=torch.long)
+            e_idx = e_type if (e_type.device == u.device and e_type.dtype == torch.long) else e_type.to(device=u.device, dtype=torch.long)
 
-        u_safe = _zero_masked(u, mask_b)
+        u_safe = zero_masked(u, mask_b)
         q = self.w_q(u_safe).view(bsz, m_nodes, self.n_heads, self.d_head).transpose(1, 2)
         k = self.w_k(u_safe).view(bsz, m_nodes, self.n_heads, self.d_head).transpose(1, 2)
         v = self.w_v(u_safe).view(bsz, m_nodes, self.n_heads, self.d_head).transpose(1, 2)
@@ -198,7 +178,7 @@ class EdgeBiasedGraphAttention(nn.Module):
             merged = (torch.matmul(alpha, v.float()) + torch.einsum("bhij,bijd->bhid", alpha, r_e))
             merged = merged.transpose(1, 2).contiguous().view(bsz, m_nodes, self.d_model)
 
-        return _zero_masked(self.w_o(merged.to(dtype=u.dtype)), mask_b)
+        return zero_masked(self.w_o(merged.to(dtype=u.dtype)), mask_b)
 
 
 class ReasonSublayer(nn.Module):
@@ -247,13 +227,13 @@ class ReasonSublayer(nn.Module):
         self, u: torch.Tensor, e_type: torch.Tensor | None = None, node_mask: torch.Tensor | None = None,
         m_ext: torch.Tensor | None = None, ext_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        mask_b = _as_bool_mask(node_mask, (u.shape[0], u.shape[1]), u.device, "node_mask")
-        u = _zero_masked(u, mask_b)
+        mask_b = as_bool_mask(node_mask, (u.shape[0], u.shape[1]), u.device, "node_mask")
+        u = zero_masked(u, mask_b)
         u = u + self.graph_attn(self.norm_graph(u), e_type, mask_b)
         if self.ext_attn is not None and self.norm_ext is not None and m_ext is not None:
-            ext_b = _as_bool_mask(ext_mask, (m_ext.shape[0], m_ext.shape[1]), u.device, "ext_mask")
-            u = u + self.ext_attn(self.norm_ext(u), _zero_masked(m_ext, ext_b), ext_b, query_mask=mask_b)
-        return _zero_masked(u + self.ffn(self.norm_ffn(u)), mask_b)
+            ext_b = as_bool_mask(ext_mask, (m_ext.shape[0], m_ext.shape[1]), u.device, "ext_mask")
+            u = u + self.ext_attn(self.norm_ext(u), zero_masked(m_ext, ext_b), ext_b, query_mask=mask_b)
+        return zero_masked(u + self.ffn(self.norm_ffn(u)), mask_b)
 
 
 class SharedReasonBlock(nn.Module):
@@ -288,9 +268,9 @@ class SharedReasonBlock(nn.Module):
 
     def init_states(self, x_node: torch.Tensor, node_mask: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
         """Initialize ``Z_0 = 0`` and ``Y_0 = Norm(X_node)`` (§4.3(6))."""
-        mask_b = _as_bool_mask(node_mask, (x_node.shape[0], x_node.shape[1]), x_node.device, "node_mask")
-        x_safe = _zero_masked(x_node, mask_b)
-        return torch.zeros_like(x_safe), _zero_masked(self.norm_y0(x_safe), mask_b)
+        mask_b = as_bool_mask(node_mask, (x_node.shape[0], x_node.shape[1]), x_node.device, "node_mask")
+        x_safe = zero_masked(x_node, mask_b)
+        return torch.zeros_like(x_safe), zero_masked(self.norm_y0(x_safe), mask_b)
 
     def apply_sublayers(
         self, u: torch.Tensor, e_type: torch.Tensor | None = None, node_mask: torch.Tensor | None = None,
@@ -304,27 +284,35 @@ class SharedReasonBlock(nn.Module):
     def forward(
         self, x_node: torch.Tensor, z_prev: torch.Tensor, y_prev: torch.Tensor, step_idx: int,
         e_type: torch.Tensor | None = None, *, node_mask: torch.Tensor | None = None,
-        m_ext: torch.Tensor | None = None, ext_mask: torch.Tensor | None = None, wm_ctx: torch.Tensor | None = None,
+        m_ext: torch.Tensor | None = None, ext_mask: torch.Tensor | None = None,
+        wm_ctx: torch.Tensor | None = None, x_inj_cached: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Run one dual-state (or single-state fallback) refinement step (1-based ``step_idx``)."""
-        mask_b = _as_bool_mask(node_mask, (x_node.shape[0], x_node.shape[1]), x_node.device, "node_mask")
-        x_s, z_s, y_s = _zero_masked(x_node, mask_b), _zero_masked(z_prev, mask_b), _zero_masked(y_prev, mask_b)
+        """Run one dual-state (or single-state fallback) refinement step (1-based ``step_idx``).
+
+        Working-memory readout ``wm_ctx`` feeds ``U_r`` only (not directly into ``Y_r``): ``U_r``
+        immediately produces ``Z_r``, which enters ``Y_r = apply_sublayers(norm_y(Y_{r-1} + Z_r))``
+        within the same step, matching §4.3(6) without double-injecting the same readout.
+        """
+        mask_b = as_bool_mask(node_mask, (x_node.shape[0], x_node.shape[1]), x_node.device, "node_mask")
+        z_s, y_s = zero_masked(z_prev, mask_b), zero_masked(y_prev, mask_b)
         acc = z_s
         if self.w_inj is not None:
-            acc = acc + self.w_inj(x_s)
+            acc = acc + (x_inj_cached if x_inj_cached is not None else self.w_inj(zero_masked(x_node, mask_b)))
         elif step_idx == 1 and not self.dual_state_zy:
-            acc = acc + x_s
+            acc = acc + zero_masked(x_node, mask_b)
         if self.dual_state_zy and self.w_y is not None:
             acc = acc + self.w_y(y_s)
         if self.step_embed is not None:
             idx = min(max(int(step_idx) - 1, 0), self.max_steps - 1)
-            acc = acc + self.step_embed.weight[idx].to(dtype=acc.dtype).view(1, 1, -1)
+            sw = self.step_embed.weight[idx]
+            acc = acc + (sw if sw.dtype == acc.dtype else sw.to(dtype=acc.dtype)).view(1, 1, -1)
         if wm_ctx is not None:
-            acc = acc + _zero_masked(wm_ctx.to(device=acc.device, dtype=acc.dtype), mask_b)
+            wm_t = wm_ctx if (wm_ctx.device == acc.device and wm_ctx.dtype == acc.dtype) else wm_ctx.to(device=acc.device, dtype=acc.dtype)
+            acc = acc + zero_masked(wm_t, mask_b)
 
-        z_r = self.apply_sublayers(_zero_masked(self.norm_u(acc), mask_b), e_type, mask_b, m_ext, ext_mask)
+        z_r = self.apply_sublayers(zero_masked(self.norm_u(acc), mask_b), e_type, mask_b, m_ext, ext_mask)
         if self.dual_state_zy and self.norm_y is not None:
-            y_r = self.apply_sublayers(_zero_masked(self.norm_y(y_s + z_r), mask_b), e_type, mask_b, m_ext, ext_mask)
+            y_r = self.apply_sublayers(zero_masked(self.norm_y(y_s + z_r), mask_b), e_type, mask_b, m_ext, ext_mask)
         else:
             y_r = z_r
         return z_r, y_r
@@ -349,17 +337,17 @@ class ActiveRetrievalHead(nn.Module):
         if z_r.ndim != 3 or z_r.shape[-1] != self.d_model:
             raise ValueError(f"z_r expected [B, M, {self.d_model}], got {tuple(z_r.shape)}")
         bsz, m_nodes, _ = z_r.shape
-        mask_b = _as_bool_mask(node_mask, (bsz, m_nodes), z_r.device, "node_mask")
+        mask_b = as_bool_mask(node_mask, (bsz, m_nodes), z_r.device, "node_mask")
         with torch.amp.autocast(device_type=z_r.device.type, enabled=False):
-            z_f = _zero_masked(z_r.float(), mask_b)
+            z_f = zero_masked(z_r.float(), mask_b)
             pooled = masked_mean_pool(z_f, mask_b)
             scale = float(self.mup_logit_scale)
-            gate_logits = _linear_f32(pooled, self.gate_proj, scale)
+            gate_logits = linear_f32(self.gate_proj, pooled, scale=scale)
             if m_nodes == 0:
                 slot_logits = torch.empty((bsz, 0), device=z_r.device, dtype=torch.float32)
                 pi_slot = slot_logits.clone()
             else:
-                q_b = _linear_f32(pooled, self.bridge_proj)
+                q_b = linear_f32(self.bridge_proj, pooled)
                 raw = torch.bmm(z_f, q_b.unsqueeze(-1)).squeeze(-1) * (self.slot_scale * scale)
                 if mask_b is not None:
                     slot_logits = raw.masked_fill(~mask_b, float("-inf"))
@@ -367,7 +355,7 @@ class ActiveRetrievalHead(nn.Module):
                     pi_slot = F.softmax(safe, dim=-1) * mask_b.float()
                 else:
                     slot_logits, pi_slot = raw, F.softmax(raw, dim=-1)
-            rel_logits = _linear_f32(pooled, self.rel_proj, scale)
+            rel_logits = linear_f32(self.rel_proj, pooled, scale=scale)
         return ActiveRetrievalOutput(
             torch.sigmoid(gate_logits), gate_logits, pi_slot, slot_logits, F.softmax(rel_logits, dim=-1), rel_logits
         )
@@ -409,14 +397,15 @@ class LatentWorldModel(nn.Module):
         """``||L2Norm(z_pred) - sg(L2Norm(z_target_ema))||_2^2`` in ``float32`` with explicit ``.detach()``."""
         if z_pred.shape != z_target_ema.shape:
             raise ValueError(f"z_pred {tuple(z_pred.shape)} != z_target_ema {tuple(z_target_ema.shape)}")
+        eps_f = require_finite_float(eps, "eps", minimum=0.0, exclusive_min=True)
         with torch.amp.autocast(device_type=z_pred.device.type, enabled=False):
-            mb = _as_bool_mask(mask, tuple(z_pred.shape[:-1]), z_pred.device, "mask")
-            pred_n = F.normalize(_zero_masked(z_pred.float(), mb), p=2, dim=-1, eps=eps)
-            tgt_n = F.normalize(_zero_masked(z_target_ema.detach().float(), mb), p=2, dim=-1, eps=eps)
+            mb = as_bool_mask(mask, tuple(z_pred.shape[:-1]), z_pred.device, "mask")
+            pred_n = F.normalize(zero_masked(z_pred.float(), mb), p=2, dim=-1, eps=eps_f)
+            tgt_n = F.normalize(zero_masked(z_target_ema.detach().float(), mb), p=2, dim=-1, eps=eps_f)
             sq = (pred_n - tgt_n).pow(2).sum(dim=-1)
             if mb is None:
                 return sq.mean()
-            return torch.where(mb, sq, torch.zeros_like(sq)).sum() / mb.float().sum().clamp_min(eps)
+            return torch.where(mb, sq, torch.zeros_like(sq)).sum() / mb.float().sum().clamp_min(eps_f)
 
     def ema_target_copy(self) -> LatentWorldModel:
         target = copy.deepcopy(self).eval()
@@ -451,11 +440,11 @@ class HaltingGate(nn.Module):
     def forward(
         self, z_r: torch.Tensor, y_r: torch.Tensor, node_mask: torch.Tensor | None = None
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        mask_b = _as_bool_mask(node_mask, (z_r.shape[0], z_r.shape[1]), z_r.device, "node_mask")
+        mask_b = as_bool_mask(node_mask, (z_r.shape[0], z_r.shape[1]), z_r.device, "node_mask")
         with torch.amp.autocast(device_type=z_r.device.type, enabled=False):
             scale = float(self.mup_logit_scale)
-            q_logit = _linear_f32(masked_mean_pool(y_r.float(), mask_b), self.q_head, scale)
-            ponder_lam = torch.sigmoid(_linear_f32(masked_mean_pool(z_r.float(), mask_b), self.ponder_head, scale))
+            q_logit = linear_f32(self.q_head, masked_mean_pool(y_r.float(), mask_b), scale=scale)
+            ponder_lam = torch.sigmoid(linear_f32(self.ponder_head, masked_mean_pool(z_r.float(), mask_b), scale=scale))
             return q_logit, torch.sigmoid(q_logit), ponder_lam
 
     @staticmethod
@@ -465,11 +454,12 @@ class HaltingGate(nn.Module):
         """Relative Frobenius delta ``||Z_r - Z_{r-1}||_F / (||Z_r||_F + eps)`` in ``float32``."""
         if z_curr.shape != z_prev.shape:
             raise ValueError(f"z_curr {tuple(z_curr.shape)} != z_prev {tuple(z_prev.shape)}")
+        eps_f = require_finite_float(eps, "eps", minimum=0.0, exclusive_min=True)
         with torch.amp.autocast(device_type=z_curr.device.type, enabled=False):
-            mb = _as_bool_mask(node_mask, tuple(z_curr.shape[:-1]), z_curr.device, "node_mask")
-            curr, prev = _zero_masked(z_curr.float(), mb), _zero_masked(z_prev.float(), mb)
+            mb = as_bool_mask(node_mask, tuple(z_curr.shape[:-1]), z_curr.device, "node_mask")
+            curr, prev = zero_masked(z_curr.float(), mb), zero_masked(z_prev.float(), mb)
             return torch.linalg.vector_norm((curr - prev).flatten(1), ord=2, dim=-1) / (
-                torch.linalg.vector_norm(curr.flatten(1), ord=2, dim=-1) + eps
+                torch.linalg.vector_norm(curr.flatten(1), ord=2, dim=-1) + eps_f
             )
 
     @staticmethod
@@ -492,11 +482,11 @@ class HaltingGate(nn.Module):
 
     @staticmethod
     def ponder_kl_loss(lambdas: torch.Tensor, prior_lambda: float, *, eps: float = 1e-8) -> torch.Tensor:
-        if not (0.0 < prior_lambda < 1.0):
-            raise ValueError(f"prior_lambda must be in (0, 1), got {prior_lambda}")
+        prior_f = require_finite_float(prior_lambda, "prior_lambda", minimum=0.0, maximum=1.0, exclusive_min=True, exclusive_max=True)
+        eps_f = require_finite_float(eps, "eps", minimum=0.0, exclusive_min=True)
         p = HaltingGate.compute_ponder_distribution(lambdas, add_remainder_to_last=True)
-        q = HaltingGate.compute_ponder_distribution(torch.full_like(p, float(prior_lambda)), add_remainder_to_last=True)
-        return (p * (torch.log(p.clamp(min=eps)) - torch.log(q.clamp(min=eps)))).sum(dim=-1).mean()
+        q = HaltingGate.compute_ponder_distribution(torch.full_like(p, prior_f), add_remainder_to_last=True)
+        return (p * (torch.log(p.clamp(min=eps_f)) - torch.log(q.clamp(min=eps_f)))).sum(dim=-1).mean()
 
     def update_eval_halting(
         self, step_idx: int, delta_r: torch.Tensor, q_prob: torch.Tensor, ponder_lambda: torch.Tensor, *,
@@ -540,13 +530,11 @@ class RecurrentReasoningCore(nn.Module):
 
     def _resolve_steps(self, fixed_steps: int | None, mean_depth: float | None, gen: torch.Generator | None) -> int:
         if fixed_steps is not None:
-            if int(fixed_steps) < 1:
-                raise ValueError(f"fixed_steps must be >= 1, got {fixed_steps}")
-            return int(fixed_steps)
+            return require_strict_int(fixed_steps, "fixed_steps", minimum=1)
         if self.training:
             r_max = self.cfg.hardware.r_max_train
             if self.cfg.reasoning.depth_sampling.enabled:
-                r_bar = max(1.0, float(r_max) / 2.0) if mean_depth is None else float(mean_depth)
+                r_bar = max(1.0, float(r_max) / 2.0) if mean_depth is None else require_finite_float(mean_depth, "mean_depth", minimum=0.0, exclusive_min=True)
                 return sample_recurrent_depth(r_bar, self.cfg.reasoning.depth_sampling.sigma, r_max, generator=gen)
             return r_max
         return self.cfg.hardware.r_max_eval
@@ -560,7 +548,7 @@ class RecurrentReasoningCore(nn.Module):
         if ext_mask is not None and ext_mask.shape[1] > k_max:
             ext_mask = ext_mask[:, :k_max]
         if ext_mask is not None and m_ext is not None:
-            ext_mask = _as_bool_mask(ext_mask, (bsz, m_ext.shape[1]), device, "ext_mask")
+            ext_mask = as_bool_mask(ext_mask, (bsz, m_ext.shape[1]), device, "ext_mask")
         return m_ext, ext_mask
 
     def _can_add_facts(self, m_ext: torch.Tensor | None, ext_mask: torch.Tensor | None) -> bool:
@@ -584,61 +572,75 @@ class RecurrentReasoningCore(nn.Module):
             raise ValueError(f"x_node expected [B, M, {self.cfg.preset.d_model}], got {tuple(x_node.shape)}")
         bsz, m_nodes, _ = x_node.shape
         dev = x_node.device
-        mask_b = _as_bool_mask(node_mask, (bsz, m_nodes), dev, "node_mask")
-        loc_b = _as_bool_mask(local_mask, (m_local.shape[0], m_local.shape[1]), dev, "local_mask") if (m_local is not None and local_mask is not None) else None
+        mask_b = as_bool_mask(node_mask, (bsz, m_nodes), dev, "node_mask")
+        has_local = local_window_attn is not None and m_local is not None
+        has_delta = delta_memory is not None and delta_state is not None
+        loc_b = as_bool_mask(local_mask, (m_local.shape[0], m_local.shape[1]), dev, "local_mask") if (has_local and m_local is not None and local_mask is not None) else None
+        m_local_safe = zero_masked(m_local, loc_b) if (has_local and m_local is not None) else None
         cur_m_ext, cur_ext_mask = self._cap_ext(m_ext, ext_mask, bsz, dev)
+        if e_type is None:
+            e_idx = torch.full((bsz, m_nodes, m_nodes), int(EdgeType.NO_EDGE), device=dev, dtype=torch.long) if m_nodes > 0 else None
+        else:
+            if tuple(e_type.shape) != (bsz, m_nodes, m_nodes):
+                raise ValueError(f"e_type expected {(bsz, m_nodes, m_nodes)}, got {tuple(e_type.shape)}")
+            e_idx = e_type if (e_type.device == dev and e_type.dtype == torch.long) else e_type.to(device=dev, dtype=torch.long)
 
         r_step = self._resolve_steps(fixed_steps, mean_depth, depth_generator)
-        tbptt_k = self.cfg.reasoning.tbptt_steps if tbptt_steps_override is None else int(tbptt_steps_override)
-        if tbptt_k < 0:
-            raise ValueError(f"tbptt_steps must be >= 0, got {tbptt_k}")
+        tbptt_k = self.cfg.reasoning.tbptt_steps if tbptt_steps_override is None else require_strict_int(tbptt_steps_override, "tbptt_steps_override", minimum=0)
         do_halt = (not self.training) and (fixed_steps is None) and self.cfg.variant.use_adaptive_recurrence if enable_halting is None else bool(enable_halting)
+        want_ret = self.active_retrieval_head is not None and enable_active_retrieval
+        can_halt_from = 2 if self.halting_gate.mode == "convergence" else 1
 
         outer_grad = torch.is_grad_enabled()
         n_no_grad = (r_step - tbptt_k) if (self.training and outer_grad and r_step > tbptt_k) else 0
+        x_safe = zero_masked(x_node, mask_b)
         with torch.set_grad_enabled(outer_grad and n_no_grad == 0):
-            z, y = self.shared_block.init_states(x_node, mask_b)
+            z, y = self.shared_block.init_states(x_safe, mask_b)
+            x_inj = self.shared_block.w_inj(x_safe) if self.shared_block.w_inj is not None else None
 
         deltas, q_logits_seq, q_probs_seq, ponder_seq = [], [], [], []
         ret_outputs: list[ActiveRetrievalOutput] = []
         ret_trace: list[dict[str, Any]] = []
         retrieval_hops = no_grad_exec = grad_exec = steps_run = 0
 
-        halted = torch.zeros((bsz,), device=dev, dtype=torch.bool)
-        halted_at = torch.full((bsz,), r_step, device=dev, dtype=torch.long)
-        stable_counts = torch.zeros((bsz,), device=dev, dtype=torch.long)
-        surv_prob = torch.ones((bsz,), device=dev, dtype=torch.float32)
-        cum_halt = torch.zeros((bsz,), device=dev, dtype=torch.float32)
-        frozen_z, frozen_y = z, y
-        frozen_p_halt = torch.zeros((bsz, 1), device=dev, dtype=torch.float32)
+        if do_halt:
+            halted = torch.zeros((bsz,), device=dev, dtype=torch.bool)
+            halted_at = torch.full((bsz,), r_step, device=dev, dtype=torch.long)
+            stable_counts = torch.zeros((bsz,), device=dev, dtype=torch.long)
+            surv_prob = torch.ones((bsz,), device=dev, dtype=torch.float32)
+            cum_halt = torch.zeros((bsz,), device=dev, dtype=torch.float32)
+            frozen_z, frozen_y = z, y
+            frozen_p_halt = torch.zeros((bsz, 1), device=dev, dtype=torch.float32)
 
         for r in range(1, r_step + 1):
             in_no_grad = r <= n_no_grad
-            if r == n_no_grad + 1 and n_no_grad > 0:
+            step_grad = outer_grad and not in_no_grad
+            enter_grad = r == n_no_grad + 1 and n_no_grad > 0
+            if enter_grad:
                 z, y = z.detach(), y.detach()
             z_prev = z
-            with torch.set_grad_enabled(outer_grad and not in_no_grad):
+            with torch.set_grad_enabled(step_grad):
+                if enter_grad and self.shared_block.w_inj is not None:
+                    x_inj = self.shared_block.w_inj(x_safe)
                 wm_ctx: torch.Tensor | None = None
-                has_local = local_window_attn is not None and m_local is not None
-                has_delta = delta_memory is not None and delta_state is not None
                 if has_local or has_delta:
                     # Include draft state y so r=1 (where Z_0=0, Y_0=norm_y0(X_node)) issues informative queries.
-                    wm_q = _zero_masked(z_prev + y, mask_b)
-                    if has_local and local_window_attn is not None and m_local is not None:
-                        wm_ctx = local_window_attn(wm_q, _zero_masked(m_local, loc_b), loc_b, query_mask=mask_b)
+                    wm_q = zero_masked(z_prev + y, mask_b)
+                    if has_local and local_window_attn is not None and m_local_safe is not None:
+                        wm_ctx = local_window_attn(wm_q, m_local_safe, loc_b, query_mask=mask_b)
                     if has_delta and delta_memory is not None and delta_state is not None:
-                        wm_d = _zero_masked(delta_memory.read_only(wm_q, delta_state), mask_b)
+                        wm_d = zero_masked(delta_memory.read_only(wm_q, delta_state), mask_b)
                         wm_ctx = wm_d if wm_ctx is None else (wm_ctx + wm_d)
                 z, y = self.shared_block(
-                    x_node, z_prev, y, r, e_type,
-                    node_mask=mask_b, m_ext=cur_m_ext, ext_mask=cur_ext_mask, wm_ctx=wm_ctx,
+                    x_safe, z_prev, y, r, e_idx,
+                    node_mask=mask_b, m_ext=cur_m_ext, ext_mask=cur_ext_mask, wm_ctx=wm_ctx, x_inj_cached=x_inj,
                 )
                 delta_r = self.halting_gate.compute_state_delta(z, z_prev, mask_b)
                 q_logit, q_prob, ponder_lam = self.halting_gate(z, y, mask_b)
-                ret_out = self.active_retrieval_head(z, mask_b) if (self.active_retrieval_head is not None and enable_active_retrieval) else None
+                ret_out = self.active_retrieval_head(z, mask_b) if (want_ret and self.active_retrieval_head is not None) else None
 
-            grad_exec += int(outer_grad and not in_no_grad)
-            no_grad_exec += int(not (outer_grad and not in_no_grad))
+            grad_exec += int(step_grad)
+            no_grad_exec += int(not step_grad)
             steps_run = r
             deltas.append(delta_r.detach() if in_no_grad else delta_r)
             q_logits_seq.append(q_logit)
@@ -648,33 +650,36 @@ class RecurrentReasoningCore(nn.Module):
                 ret_outputs.append(ret_out)
 
             if do_halt:
-                newly, halted, halted_at, stable_counts, surv_prob, cum_halt = self.halting_gate.update_eval_halting(
-                    r, delta_r.detach(), q_prob.detach(), ponder_lam.detach(),
-                    halted=halted, halted_at=halted_at, stable_counts=stable_counts, surv_prob=surv_prob, cum_halt_prob=cum_halt,
-                )
-                if bool(newly.any().item()):
-                    step_p = q_prob if self.halting_gate.mode == "convergence" else cum_halt.clamp(max=1.0).unsqueeze(-1)
-                    frozen_z = torch.where(newly[:, None, None], z, frozen_z)
-                    frozen_y = torch.where(newly[:, None, None], y, frozen_y)
-                    frozen_p_halt = torch.where(newly[:, None], step_p, frozen_p_halt)
-                if bool(halted.all().item()):
+                if bsz == 0:
                     break
+                if r >= can_halt_from:
+                    newly, halted, halted_at, stable_counts, surv_prob, cum_halt = self.halting_gate.update_eval_halting(
+                        r, delta_r.detach(), q_prob.detach(), ponder_lam.detach(),
+                        halted=halted, halted_at=halted_at, stable_counts=stable_counts, surv_prob=surv_prob, cum_halt_prob=cum_halt,
+                    )
+                    if bool(newly.any().item()):
+                        step_p = q_prob if self.halting_gate.mode == "convergence" else cum_halt.clamp(max=1.0).unsqueeze(-1)
+                        frozen_z = torch.where(newly[:, None, None], z, frozen_z)
+                        frozen_y = torch.where(newly[:, None, None], y, frozen_y)
+                        frozen_p_halt = torch.where(newly[:, None], step_p, frozen_p_halt)
+                        if bool(halted.all().item()):
+                            break
 
             if (
                 ret_out is not None and active_retrieval_fn is not None and r < r_step
                 and retrieval_hops < self.active_max_hops and self._can_add_facts(cur_m_ext, cur_ext_mask)
             ):
-                gate_hit = ret_out.g_ret.squeeze(-1) > self.active_gate_threshold
-                if do_halt:
-                    gate_hit = gate_hit & (~halted)
+                gates_1d = ret_out.g_ret.squeeze(-1)
+                gate_hit = (gates_1d > self.active_gate_threshold) & (~halted) if do_halt else (gates_1d > self.active_gate_threshold)
                 if bool(gate_hit.any().item()):
                     new_m, new_mask, num_added, hop_info = active_retrieval_fn(r, ret_out, z.detach(), cur_m_ext, cur_ext_mask)
                     cur_m_ext, cur_ext_mask = self._cap_ext(new_m, new_mask, bsz, dev)
                     retrieval_hops += 1
+                    active_gates = gates_1d[~halted] if do_halt else gates_1d
                     info = dict(hop_info) if hop_info else {}
                     info.setdefault("step", r)
                     info.setdefault("num_added", int(num_added))
-                    info.setdefault("max_gate", float(ret_out.g_ret.max().item()))
+                    info.setdefault("max_gate", float(active_gates.max().item()) if active_gates.numel() > 0 else 0.0)
                     ret_trace.append(info)
 
         if do_halt:

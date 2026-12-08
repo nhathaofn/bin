@@ -51,9 +51,15 @@ def _detect_surface_lang(obs: Observation) -> _G.Lang:
     return _G.Lang.VI if (obs.text and any(c in _VI_CHARS for c in _O.normalize_nfc(obs.text))) else _G.Lang.EN
 
 
-def _zero_masked(x: torch.Tensor, mask: torch.Tensor | None) -> torch.Tensor:
-    return x if mask is None else torch.where(mask.unsqueeze(-1), x, torch.zeros_like(x))
-
+def _to_additive_mask(mask: torch.Tensor | None, name: str) -> torch.Tensor | None:
+    """Convert ``torch.bool`` grammar mask to additive ``float32`` (``0.0`` / ``-inf``)."""
+    if mask is None:
+        return None
+    if mask.dtype == torch.bool:
+        return torch.where(mask, 0.0, float("-inf")).to(dtype=torch.float32)
+    if not mask.is_floating_point():
+        raise ValueError(f"{name} must be torch.bool or floating-point additive mask, got {mask.dtype}")
+    return mask
 
 def _pad_ptr_mask(pm: torch.Tensor, m_slots: int, total: int, ext_mask: torch.Tensor | None) -> torch.Tensor:
     """Extend a caller-supplied ``ptr_mask`` (bool or additive float) after active retrieval."""
@@ -61,26 +67,21 @@ def _pad_ptr_mask(pm: torch.Tensor, m_slots: int, total: int, ext_mask: torch.Te
     if cur >= total:
         return pm if cur == total else pm[..., :total]
     extra, dev = total - cur, pm.device
-    tail = (
-        ext_mask[:, cur - m_slots : total - m_slots].to(device=dev, dtype=torch.bool).unsqueeze(1)
-        if ext_mask is not None and cur >= m_slots
-        else None
-    )
+    tail = ext_mask[:, cur - m_slots : total - m_slots].to(device=dev, dtype=torch.bool).unsqueeze(1) if (ext_mask is not None and cur >= m_slots) else None
+    valid_fn = (lambda t: t) if pm.dtype == torch.bool else torch.isfinite
+    has_slot = valid_fn(pm[..., :m_slots]).any(dim=-1, keepdim=True) if m_slots > 0 else torch.zeros((*pm.shape[:-1], 1), device=dev, dtype=torch.bool)
+    has_ext = valid_fn(pm[..., m_slots:]).any(dim=-1, keepdim=True) if cur > m_slots else has_slot
+    allow = (has_ext | has_slot).expand(*pm.shape[:-1], extra)
     if pm.dtype == torch.bool:
-        allow = pm[..., m_slots:].any(dim=-1, keepdim=True) if cur > m_slots else torch.zeros((*pm.shape[:-1], 1), device=dev, dtype=torch.bool)
-        pad_b = allow.expand(*pm.shape[:-1], extra)
-        return torch.cat([pm, pad_b & tail if tail is not None else pad_b], dim=-1)
-    allow = torch.isfinite(pm[..., m_slots:]).any(dim=-1, keepdim=True) if cur > m_slots else torch.zeros((*pm.shape[:-1], 1), device=dev, dtype=torch.bool)
-    pad = torch.where(allow.expand(*pm.shape[:-1], extra), 0.0, float("-inf")).to(dtype=pm.dtype)
+        return torch.cat([pm, allow & tail if tail is not None else allow], dim=-1)
+    pad = torch.where(allow, 0.0, float("-inf")).to(dtype=pm.dtype)
     return torch.cat([pm, pad.masked_fill(~tail, float("-inf")) if tail is not None else pad], dim=-1)
-
 
 def _edge_id(rel_name: str) -> int:
     try:
         return int(_G.EdgeType[str(rel_name).strip().upper()])
     except KeyError:
         return int(_G.EdgeType.NO_EDGE)
-
 
 def _records(payload: Mapping[str, Any], *keys: str) -> list[Mapping[str, Any]]:
     out: list[Mapping[str, Any]] = []
@@ -113,15 +114,14 @@ class FactEncoder(nn.Module):
         w = self.pair_proj.weight
         dev = w.device
         if src_vecs.numel() == 0:
-            dt = torch.get_autocast_dtype(dev.type) if torch.is_autocast_enabled(dev.type) else w.dtype
-            return torch.empty((*src_vecs.shape[:-1], self.d_model), device=dev, dtype=dt)
-        mb = mask.to(device=dev, dtype=torch.bool) if mask is not None else None
-        pair = torch.cat([_zero_masked(src_vecs.to(dev), mb), _zero_masked(dst_vecs.to(dev), mb)], dim=-1)
+            return torch.empty((*src_vecs.shape[:-1], self.d_model), device=dev, dtype=_L.active_compute_dtype(w.dtype, dev))
+        mb = _L.as_bool_mask(mask, tuple(src_vecs.shape[:-1]), dev, "mask")
+        pair = torch.cat([_L.zero_masked(src_vecs.to(dev), mb), _L.zero_masked(dst_vecs.to(dev), mb)], dim=-1)
         proj = self.pair_proj(pair if torch.is_autocast_enabled(dev.type) else pair.to(dtype=w.dtype))
         h = proj + self.edge_type_embed(rel_ids.to(device=dev, dtype=torch.long)).to(dtype=proj.dtype)
         if polarity is not None:
             h = h * torch.where(polarity.to(dev) < 0, -1.0, 1.0).to(dtype=h.dtype).unsqueeze(-1)
-        return _zero_masked(self.norm(h), mb)
+        return _L.zero_masked(self.norm(h), mb)
 
 
 @dataclass(frozen=True)
@@ -170,9 +170,10 @@ class BinCoreModel(nn.Module):
     def __init__(
         self, cfg: EffectiveConfig | ModelConfig | None = None, *, preset: str | None = None, variant: str | None = None,
         profile: str | None = None, use_delta_state: bool | None = None, use_adaptive_recurrence: bool | None = None,
-        use_verifier_head: bool | None = None, d_ff_override: int | None = None, unshared_reason_layers: int | None = None,
-        use_active_retrieval: bool | None = None, use_world_model: bool = True, use_mup: bool = False,
-        d_base: int = 128, beta_scale_override: float | None = None, init_model_weights: bool = True,
+        use_verifier_head: bool | None = None, d_ff_override: int | None = None, core_d_ff_override: int | None = None,
+        unshared_reason_layers: int | None = None, use_active_retrieval: bool | None = None,
+        use_world_model: bool = True, use_mup: bool = False, d_base: int = 128,
+        beta_scale_override: float | None = None, init_model_weights: bool = True,
     ) -> None:
         super().__init__()
         eff = _L.ensure_effective_config(cfg, preset=preset, variant=variant, profile=profile)
@@ -183,15 +184,16 @@ class BinCoreModel(nn.Module):
             eff = dataclasses.replace(eff, variant=AblationVariant(eff.variant.description, df, rf, vf))
         if d_ff_override is not None and int(d_ff_override) < 1:
             raise ValueError(f"d_ff_override must be >= 1, got {d_ff_override!r}")
-
+        if core_d_ff_override is not None and int(core_d_ff_override) < 1:
+            raise ValueError(f"core_d_ff_override must be >= 1, got {core_d_ff_override!r}")
         self.cfg, p, r, st = eff, eff.preset, eff.reasoning, eff.structure
         self.use_delta_state, self.use_adaptive_recurrence, self.use_verifier_head = df, rf, vf
         self.use_active_retrieval = rf if use_active_retrieval is None else bool(use_active_retrieval)
         self.use_world_model, self.use_mup, self.d_base = bool(use_world_model), bool(use_mup), int(d_base)
         self.d_ff_override = None if d_ff_override is None else int(d_ff_override)
-        self.d_ff_used = p.d_ff if self.d_ff_override is None else self.d_ff_override
-
-        # Shared embeddings across ConceptEncoder, Prelude & FactEncoder (zero duplication)
+        self.core_d_ff_override = None if core_d_ff_override is None else int(core_d_ff_override)
+        core_dff = self.core_d_ff_override if self.core_d_ff_override is not None else self.d_ff_override
+        self.core_d_ff_used = self.d_ff_used = p.d_ff if core_dff is None else core_dff
         self.closed_embed = _D.ClosedClassEmbeddings(p.d_model, st.max_entity_slots)
         self.concept_encoder = _D.DynamicConceptEncoder(p.d_model, p.concept_vec_dim, st.max_entity_slots, norm_type=r.norm_type, norm_eps=r.norm_eps, slot_embed=self.closed_embed.slot_embed, modifier_proj=self.closed_embed.modifier_proj)
         self.byte_encoder = _D.ByteOOVEncoder(p.d_model, p.oov_byte_dim, norm_type=r.norm_type, norm_eps=r.norm_eps)
@@ -199,31 +201,25 @@ class BinCoreModel(nn.Module):
         self.local_window_attn = _W.LocalWindowCrossAttention.from_config(eff)
         self.delta_memory: _W.GatedDeltaMemory | None = _W.GatedDeltaMemory.from_config(eff, beta_scale=beta_scale_override) if df else None
         self.fact_encoder = FactEncoder(p.concept_vec_dim, p.d_model, edge_type_embed=self.closed_embed.edge_type_embed, norm_type=r.norm_type, norm_eps=r.norm_eps)
-
         self.reasoning_core: _R.RecurrentReasoningCore | nn.ModuleList
         self.fixed_norm_in: nn.Module | None = None
         self.fixed_norm_out: nn.Module | None = None
         self._fixed_world_model: _R.LatentWorldModel | None = None
         if rf:
-            self.reasoning_core = _R.RecurrentReasoningCore(eff, d_ff_override=self.d_ff_override, use_active_retrieval=self.use_active_retrieval, use_world_model=self.use_world_model)
+            self.reasoning_core = _R.RecurrentReasoningCore(eff, d_ff_override=core_dff, use_active_retrieval=self.use_active_retrieval, use_world_model=self.use_world_model)
             self.unshared_reason_layers = 0
         else:
             n_sub = p.reason_sublayers if unshared_reason_layers is None else int(unshared_reason_layers)
             if n_sub < 1:
                 raise ValueError(f"unshared_reason_layers must be >= 1, got {n_sub}")
             self.unshared_reason_layers = n_sub
-            self.reasoning_core = nn.ModuleList([_R.ReasonSublayer.from_config(eff, d_ff_override=self.d_ff_override) for _ in range(n_sub)])
-            self.fixed_norm_in = _L.build_norm(r.norm_type, p.d_model, eps=r.norm_eps)
-            self.fixed_norm_out = _L.build_norm(r.norm_type, p.d_model, eps=r.norm_eps)
+            self.reasoning_core = nn.ModuleList([_R.ReasonSublayer.from_config(eff, d_ff_override=core_dff) for _ in range(n_sub)])
+            self.fixed_norm_in, self.fixed_norm_out = _L.build_norm(r.norm_type, p.d_model, eps=r.norm_eps), _L.build_norm(r.norm_type, p.d_model, eps=r.norm_eps)
             self._fixed_world_model = _R.LatentWorldModel.from_config(eff, d_ff_override=self.d_ff_override) if self.use_world_model else None
-
         self.verifier: _C.VerifierHead | None = _C.VerifierHead(p.d_model) if vf else None
         self.coda = _C.PointerGeneratorCoda(eff, d_ff_override=self.d_ff_override)
         self.construction_scorer = _C.ConstructionScorer(p.d_model)
-        self.init_stats: dict[str, float] = (
-            _D.init_weights(self, eff, use_mup=self.use_mup, d_base=self.d_base, mean_recurrence=None if rf else self.unshared_reason_layers / max(1, p.reason_sublayers))
-            if init_model_weights else {}
-        )
+        self.init_stats: dict[str, float] = _D.init_weights(self, eff, use_mup=self.use_mup, d_base=self.d_base, mean_recurrence=None if rf else self.unshared_reason_layers / max(1, p.reason_sublayers)) if init_model_weights else {}
 
     @property
     def world_model(self) -> _R.LatentWorldModel | None:
@@ -250,15 +246,15 @@ class BinCoreModel(nn.Module):
         cem = ext_mask[:, :k_max] if (ext_mask is not None and ext_mask.shape[1] > k_max) else ext_mask
         wm_ctx: torch.Tensor | None = None
         if m_local is not None:
-            lb = local_mask.to(device=dev, dtype=torch.bool) if local_mask is not None else None
-            wm_ctx = self.local_window_attn(x_node, _zero_masked(m_local.to(dev, x_node.dtype), lb), lb, query_mask=nm)
+            lb = _L.as_bool_mask(local_mask, tuple(m_local.shape[:2]), dev, "local_mask")
+            wm_ctx = self.local_window_attn(x_node, _L.zero_masked(m_local.to(dev, x_node.dtype), lb), lb, query_mask=nm)
         if self.delta_memory is not None and delta_state is not None:
-            wd = _zero_masked(self.delta_memory.read_only(x_node, delta_state), nm)
+            wd = _L.zero_masked(self.delta_memory.read_only(x_node, delta_state), nm)
             wm_ctx = wd if wm_ctx is None else (wm_ctx + wd)
-        h = _zero_masked(self.fixed_norm_in(_zero_masked(x_node if wm_ctx is None else (x_node + wm_ctx), nm)), nm)
+        h = _L.zero_masked(self.fixed_norm_in(_L.zero_masked(x_node if wm_ctx is None else (x_node + wm_ctx), nm)), nm)
         for layer in self.reasoning_core:
             h = layer(h, eff_e, nm, cm, cem)
-        h = _zero_masked(self.fixed_norm_out(h), nm)
+        h = _L.zero_masked(self.fixed_norm_out(h), nm)
         g_on, ones = torch.is_grad_enabled(), torch.ones((bsz, 1, 1), device=dev, dtype=torch.float32)
         return _R.ReasoningOutput(h, h, 1, 0 if g_on else 1, 1 if g_on else 0, _R.HaltingGate.compute_state_delta(h, x_node, nm).unsqueeze(1), torch.zeros((bsz, 1, 1), device=dev, dtype=torch.float32), ones, ones.clone(), torch.ones((bsz, 1), device=dev, dtype=torch.float32), torch.ones((bsz,), device=dev, dtype=torch.long), (), 0, (), cm, cem)
 
@@ -277,40 +273,34 @@ class BinCoreModel(nn.Module):
         p_out = self.prelude(surf_bytes, surf_mask, cand_closed_ids, cand_concept_vecs, cand_mask=cand_mask, node_mask=node_mask) if prelude_out is None else prelude_out
         x_node, nm = p_out.x_node, p_out.node_mask
         dev, eff_e = x_node.device, self._resolve_e_type(e_type, p_out, nm)
-        em_in = ext_mask.to(device=dev, dtype=torch.bool) if ext_mask is not None else None
-        me_in = _zero_masked(m_ext.to(device=dev, dtype=x_node.dtype), em_in) if m_ext is not None else None
-        lm_in = local_mask.to(device=dev, dtype=torch.bool) if local_mask is not None else None
-        ml_in = _zero_masked(m_local.to(device=dev, dtype=x_node.dtype), lm_in) if m_local is not None else None
-
+        em_in = _L.as_bool_mask(ext_mask, tuple(m_ext.shape[:2]), dev, "ext_mask") if (m_ext is not None and ext_mask is not None) else (ext_mask.to(device=dev, dtype=torch.bool) if ext_mask is not None else None)
+        me_in = _L.zero_masked(m_ext.to(device=dev, dtype=x_node.dtype), em_in) if m_ext is not None else None
+        lm_in = _L.as_bool_mask(local_mask, tuple(m_local.shape[:2]), dev, "local_mask") if (m_local is not None and local_mask is not None) else (local_mask.to(device=dev, dtype=torch.bool) if local_mask is not None else None)
+        ml_in = _L.zero_masked(m_local.to(device=dev, dtype=x_node.dtype), lm_in) if m_local is not None else None
         new_delta = surp = None
         if self.delta_memory is not None:
             has_v = nm.any(dim=-1)
             dm = self.delta_memory.step(_L.masked_mean_pool(x_node, nm), state=delta_state, update=enable_delta_update, update_mask=has_v)
             new_delta, surp = dm.state, torch.where(has_v, dm.surprise_delta, torch.zeros_like(dm.surprise_delta))
-
         if isinstance(self.reasoning_core, _R.RecurrentReasoningCore):
             r_out = self.reasoning_core(x_node, eff_e, node_mask=nm, m_ext=me_in, ext_mask=em_in, fixed_steps=fixed_steps, tbptt_steps_override=tbptt_steps_override, enable_halting=enable_halting, enable_active_retrieval=self.use_active_retrieval, active_retrieval_fn=active_retrieval_fn if self.use_active_retrieval else None, local_window_attn=self.local_window_attn, m_local=ml_in, local_mask=lm_in, delta_memory=self.delta_memory, delta_state=new_delta)
         else:
             r_out = self._run_fixed_depth(x_node, eff_e, nm, m_local=ml_in, local_mask=lm_in, m_ext=me_in, ext_mask=em_in, delta_state=new_delta)
-
         vo = self.verifier(r_out.z_final, r_out.y_final, nm) if self.verifier is not None else None
         p_ver, v_logits = (vo.probs, vo.logits) if vo is not None else (None, None)
-
         z_next: torch.Tensor | None = None
         if world_action_vec is not None:
             wm = self.world_model
             if wm is None:
                 raise RuntimeError("world_action_vec passed but use_world_model=False")
-            z_next = wm(_L.masked_mean_pool(r_out.z_final, nm), world_action_vec) if world_action_vec.ndim == 2 else _zero_masked(wm(r_out.z_final, _zero_masked(world_action_vec.to(dev), nm)), nm)
-
+            z_next = wm(_L.masked_mean_pool(r_out.z_final, nm), world_action_vec) if world_action_vec.ndim == 2 else _L.zero_masked(wm(r_out.z_final, _L.zero_masked(world_action_vec.to(dev), nm)), nm)
         m_slots, k_fin = int(r_out.y_final.shape[1]), (0 if r_out.m_ext_final is None else int(r_out.m_ext_final.shape[1]))
-        gv, gp = grammar_vocab_mask, grammar_ptr_mask
+        gv, gp = _to_additive_mask(grammar_vocab_mask, "grammar_vocab_mask"), _to_additive_mask(grammar_ptr_mask, "grammar_ptr_mask")
         if grammar_phases is not None:
             ex_p = _pad_ptr_mask(gp, m_slots, m_slots + k_fin, r_out.ext_mask_final) if gp is not None else None
             gv, gp = _C.build_grammar_mask(self.coda.vocab, grammar_phases, m_slots, num_ext=k_fin, node_mask=nm, ext_mask=r_out.ext_mask_final, batch_size=int(r_out.y_final.shape[0]), device=dev, extra_vocab_mask=gv, extra_ptr_mask=ex_p)
         elif gp is not None and gp.shape[-1] != m_slots + k_fin:
             gp = _pad_ptr_mask(gp, m_slots, m_slots + k_fin, r_out.ext_mask_final)
-
         co = self.coda(r_out.y_final, node_mask=nm, m_ext=r_out.m_ext_final, ext_mask=r_out.ext_mask_final, dec_input_ids=dec_input_ids, grammar_vocab_mask=gv, grammar_ptr_mask=gp)
         return BinForwardOutput(p_out.h_surf, x_node, nm, eff_e, p_out.slot_attn, r_out.z_final, r_out.y_final, new_delta, surp, r_out.steps_run, r_out.no_grad_steps, r_out.grad_steps, r_out.state_deltas, r_out.p_halt, r_out.q_logits_seq, r_out.ponder_lambdas_seq, p_ver, v_logits, r_out.active_ret_outputs, r_out.retrieval_hops, r_out.retrieval_trace, co.logits_vocab, co.logits_ptr, co.g_copy, co.probs_combined, co.intent_logits, co.node_kind_logits, co.node_mod_logits, co.query_slot_logits, co.edge_logits, z_next, co, r_out, p_out)
 
@@ -378,9 +368,41 @@ class BinBrain(BrainInterface):
     def _proto(self, cache: dict[str, np.ndarray], cid: str) -> np.ndarray:
         vec = cache.get(cid)
         if vec is None:
-            vec = np.zeros((self.cfg.preset.concept_vec_dim,), dtype=np.float32) if self.store is None else self.model.concept_encoder.concept_prototype_d_c(self.store, cid)
+            d_c = int(self.cfg.preset.concept_vec_dim)
+            if self.store is None:
+                vec = np.zeros((d_c,), dtype=np.float32)
+            else:
+                try:
+                    vec = self.model.concept_encoder.concept_prototype_d_c(self.store, cid)
+                except ValueError:
+                    ce = self.model.concept_encoder
+                    vec = ce.onto_embed.weight[_D.stable_onto_bucket(cid, ce.num_onto_buckets)].detach().to(device="cpu", dtype=torch.float32).numpy().copy()
             cache[cid] = vec
         return vec
+
+    def _encode_obs_graph_slots(self, graph: _G.BinGraph, obs_nm: torch.Tensor) -> torch.Tensor:
+        """Encode nodes of a graph-only ``Observation(text='', graph=g)`` into ``[1, M, d]``."""
+        m_slots, d_m = int(obs_nm.shape[1]), int(self.cfg.preset.d_model)
+        ce, cl = self.model.concept_encoder, self.model.closed_embed
+        out = torch.zeros((1, m_slots, d_m), device=self.device, dtype=cl.node_kind_embed.weight.dtype)
+        nodes = [n for n in graph.nodes if 0 <= int(n.slot_id) < m_slots]
+        if not nodes:
+            return out
+        sids = torch.tensor([int(n.slot_id) for n in nodes], device=self.device, dtype=torch.long)
+        kids = torch.tensor([int(n.kind) for n in nodes], device=self.device, dtype=torch.long)
+        mod_bits = torch.tensor([[1.0 if (int(n.modifiers) & int(fl)) else 0.0 for fl in _G.MODIFIER_FLAG_BITS] for n in nodes], device=self.device, dtype=out.dtype)
+        c_vecs = torch.zeros((len(nodes), d_m), device=self.device, dtype=out.dtype)
+        cid_pairs = [(i, n.concept_id) for i, n in enumerate(nodes) if n.concept_id]
+        if cid_pairs:
+            if self.store is not None:
+                enc = ce.encode_concepts_from_store(self.store, [c for _, c in cid_pairs], device=self.device, dtype=out.dtype)
+            else:
+                bidxs = torch.tensor([_D.stable_onto_bucket(c, ce.num_onto_buckets) for _, c in cid_pairs], device=self.device, dtype=torch.long)
+                enc = ce.encode_prototype(ce.onto_embed(bidxs), None, None).to(device=self.device, dtype=out.dtype)
+            c_vecs[torch.tensor([i for i, _ in cid_pairs], device=self.device, dtype=torch.long)] = enc
+        emb = cl.node_kind_embed(kids) + cl.slot_embed(sids) + cl.embed_node_modifiers(mod_bits).to(dtype=out.dtype) + c_vecs
+        out[0, sids] = self.model.prelude.input_norm(emb).to(dtype=out.dtype)
+        return _L.zero_masked(out, obs_nm)
 
     def observe(self, obs: Observation) -> None:
         """Run soft surface frontend inside ``scoped_store_cache`` and stage input tensors."""
@@ -404,16 +426,14 @@ class BinBrain(BrainInterface):
                 cc_np[:] = (int(lang), int(_G.PosTag.OOV), int(ParticleHint.NONE), 1)
             cv_np = np.zeros((len(toks), _O.MAX_LATTICE_CANDIDATES, d_c), dtype=np.float32)
             cm_np = np.zeros((len(toks), _O.MAX_LATTICE_CANDIDATES), dtype=np.bool_)
-        obs_e = obs_nm = None
+        obs_e = obs_nm = obs_g = None
         if not obs.text.strip() and obs.graph is not None:
             gt = obs.graph.to_tensors(max_entity_slots=st.max_entity_slots, concept_vec_dim=d_c)
-            obs_e, obs_nm = torch.from_numpy(gt["E_type"]).unsqueeze(0).to(self.device), torch.from_numpy(gt["node_mask"]).unsqueeze(0).to(self.device)
+            obs_e, obs_nm, obs_g = torch.from_numpy(gt["E_type"]).unsqueeze(0).to(self.device), torch.from_numpy(gt["node_mask"]).unsqueeze(0).to(self.device), obs.graph
         self._pending_obs, self._last_analysis = obs, analysis
         self._pending_inputs = {
-            "lang": lang, "proto_cache": pcache, "obs_e_type": obs_e, "obs_node_mask": obs_nm,
-            **{k: torch.from_numpy(v).unsqueeze(0).to(self.device) for k, v in (
-                ("surf_bytes", sb_np), ("surf_mask", sm_np), ("cand_closed_ids", cc_np), ("cand_concept_vecs", cv_np), ("cand_mask", cm_np),
-            )},
+            "lang": lang, "proto_cache": pcache, "obs_e_type": obs_e, "obs_node_mask": obs_nm, "obs_graph": obs_g,
+            **{k: torch.from_numpy(v).unsqueeze(0).to(self.device) for k, v in (("surf_bytes", sb_np), ("surf_mask", sm_np), ("cand_closed_ids", cc_np), ("cand_concept_vecs", cv_np), ("cand_mask", cm_np))},
         }
         self._last_output = self._last_trace = self._last_pred_graph = self._last_action = None
 
@@ -424,9 +444,12 @@ class BinBrain(BrainInterface):
             return out, []
         attn_np, mask_np, gmass = slot_attn[0].detach().cpu().float().numpy(), nm[0].detach().cpu().numpy(), {}
         n_tok = min(attn_np.shape[0], len(analysis.cand_concept_ids))
+        slot_best: dict[int, tuple[float, str]] = {}
+        n_valid = 0
         for m in range(m_slots):
             if not bool(mask_np[m]):
                 continue
+            n_valid += 1
             sc: dict[str, float] = {}
             for i in range(n_tok):
                 w = float(attn_np[i, m])
@@ -436,7 +459,15 @@ class BinBrain(BrainInterface):
                     for c in cids:
                         sc[c], gmass[c] = sc.get(c, 0.0) + sh, gmass.get(c, 0.0) + sh
             if sc:
-                out[m] = max(sc.items(), key=lambda kv: (kv[1], kv[0]))[0]
+                slot_best[m] = (sum(sc.values()), max(sc.items(), key=lambda kv: (kv[1], kv[0]))[0])
+        if slot_best:
+            thresh = sum(v[0] for v in slot_best.values()) / float(max(1, n_valid))
+            for m, (tot, cid) in slot_best.items():
+                if tot > thresh + 1e-12:
+                    out[m] = cid
+            if not any(v is not None for v in out.values()):
+                bm = max(slot_best.items(), key=lambda kv: (kv[1][0], -kv[0]))[0]
+                out[bm] = slot_best[bm][1]
         ordered = [c for c, _ in sorted(gmass.items(), key=lambda kv: (-kv[1], kv[0]))]
         return out, ([c for c in ordered if not c.startswith("FUNC:")] or ordered)
 
@@ -456,15 +487,27 @@ class BinBrain(BrainInterface):
         if self.store is None or not self.model.use_active_retrieval:
             return None
         store_ref, step_k, k_max = self.store, int(self.cfg.memory.retrieval.active_step_k), int(self.cfg.memory.retrieval.max_total_facts)
+        tried_queries: set[tuple[str, str | None]] = set()
 
         def _cb(step_idx: int, ro: _R.ActiveRetrievalOutput, _zr: torch.Tensor, cur_m: torch.Tensor | None, cur_em: torch.Tensor | None) -> tuple[torch.Tensor | None, torch.Tensor | None, int, dict[str, Any]]:
-            b_slot = int(ro.pi_slot[0].argmax().item()) if ro.pi_slot.shape[1] > 0 else -1
             rid = int(ro.pi_rel[0].argmax().item())
             renum = _G.EdgeType(rid) if 0 <= rid < len(_G.EdgeType) else _G.EdgeType.NO_EDGE
-            b_cid, added, rem = slot_concepts.get(b_slot), [], k_max - len(fact_records)
+            q_rel = None if renum == _G.EdgeType.NO_EDGE else renum.name
+            b_slot, b_cid = -1, None
+            if ro.pi_slot.shape[1] > 0:
+                for cand_s in ro.pi_slot[0].argsort(descending=True).tolist():
+                    cid_s = slot_concepts.get(int(cand_s))
+                    if cid_s is not None and not cid_s.startswith("FUNC:") and (cid_s, q_rel) not in tried_queries:
+                        b_slot, b_cid = int(cand_s), cid_s
+                        break
+                if b_cid is None:
+                    b_slot = int(ro.pi_slot[0].argmax().item())
+            rem = k_max - len(fact_records)
+            added, skipped = [], (b_cid is None or rem <= 0)
             if b_cid is not None and rem > 0:
+                tried_queries.add((b_cid, q_rel))
                 cap = min(step_k, rem)
-                for row in store_ref.query_hop(b_cid, rel_type=None if renum == _G.EdgeType.NO_EDGE else renum.name, direction="both", active_only=True, limit=len(fact_keys) + cap, include_ontology=True):
+                for row in store_ref.query_hop(b_cid, rel_type=q_rel, direction="both", active_only=True, limit=len(fact_keys) + cap, include_ontology=True):
                     if len(added) >= cap:
                         break
                     fk = (str(row["src_id"]), str(row["rel_type"]), str(row["dst_id"]), int(row.get("polarity", 1)))
@@ -482,7 +525,7 @@ class BinBrain(BrainInterface):
                 else:
                     bem = torch.ones((1, cur_m.shape[1]), device=self.device, dtype=torch.bool) if cur_em is None else cur_em
                     nm_out, nem_out = torch.cat([cur_m, am], dim=1)[:, :k_max], torch.cat([bem, aem], dim=1)[:, :k_max]
-            return nm_out, nem_out, len(added), {"step": int(step_idx), "gate": float(ro.g_ret[0, 0].item()), "bridge_slot": b_slot, "bridge_concept": b_cid, "rel_type": renum.name, "num_added": len(added), "added_fact_ids": [int(r["fact_id"]) for r in added]}
+            return nm_out, nem_out, len(added), {"step": int(step_idx), "gate": float(ro.g_ret[0, 0].item()), "bridge_slot": b_slot, "bridge_concept": b_cid, "rel_type": renum.name, "num_added": len(added), "skipped": bool(skipped), "added_fact_ids": [int(r["fact_id"]) for r in added]}
 
         return _cb
 
@@ -502,7 +545,7 @@ class BinBrain(BrainInterface):
         for sid in active:
             kl = kl_all[sid].clone()
             kl[int(_G.NodeKind.PAD)] = float("-inf")
-            cid = copied_cid if (sid == top_sid and slot_concepts.get(sid) is None and copied_cid is not None) else slot_concepts.get(sid)
+            cid = copied_cid if (sid == top_sid and copied_cid is not None) else slot_concepts.get(sid)
             if cid is not None and (not cid.strip() or _G.is_arbitrary_var_name(cid)):
                 cid = None
             ml, mods = ml_all[sid].tolist(), 0
@@ -545,8 +588,18 @@ class BinBrain(BrainInterface):
         self.model.eval()
         try:
             with scoped_store_cache(self.store), torch.inference_mode(), ac:
-                p_out = self.model.prelude(inp["surf_bytes"], inp["surf_mask"], inp["cand_closed_ids"], inp["cand_concept_vecs"], cand_mask=inp["cand_mask"], node_mask=inp["obs_node_mask"])
-                slot_concepts, seeds = self._map_slots(p_out.slot_attn, p_out.node_mask, analysis)
+                obs_g: _G.BinGraph | None = inp.get("obs_graph")
+                if obs_g is not None and inp["obs_node_mask"] is not None:
+                    init_slots = self._encode_obs_graph_slots(obs_g, inp["obs_node_mask"])
+                    p_out = self.model.prelude(inp["surf_bytes"], inp["surf_mask"], inp["cand_closed_ids"], inp["cand_concept_vecs"], cand_mask=inp["cand_mask"], node_mask=inp["obs_node_mask"], init_slots=init_slots)
+                    slot_concepts = dict.fromkeys(range(int(p_out.node_mask.shape[1])), None)
+                    for gn in obs_g.nodes:
+                        if 0 <= int(gn.slot_id) < len(slot_concepts) and gn.concept_id:
+                            slot_concepts[int(gn.slot_id)] = gn.concept_id
+                    seeds = [c for c in dict.fromkeys(v for v in slot_concepts.values() if v is not None) if not c.startswith("FUNC:")]
+                else:
+                    p_out = self.model.prelude(inp["surf_bytes"], inp["surf_mask"], inp["cand_closed_ids"], inp["cand_concept_vecs"], cand_mask=inp["cand_mask"], node_mask=inp["obs_node_mask"])
+                    slot_concepts, seeds = self._map_slots(p_out.slot_attn, p_out.node_mask, analysis)
                 fact_records: list[dict[str, Any]] = []
                 fact_keys: set[tuple[str, str, str, int]] = set()
                 if self.store is not None and seeds:
@@ -590,11 +643,10 @@ class BinBrain(BrainInterface):
                 self.model.train()
 
         trace: dict[str, Any] = {
-            "preset": self.cfg.preset_name, "variant": self.cfg.variant_name, "domain": obs.domain.name,
-            "lang": lang.name, "steps_run": int(out.steps_run),
-            "state_deltas": [float(x) for x in out.state_deltas[0].detach().cpu().tolist()],
+            "preset": self.cfg.preset_name, "variant": self.cfg.variant_name, "domain": obs.domain.name, "lang": lang.name,
+            "steps_run": int(out.steps_run), "state_deltas": [float(x) for x in out.state_deltas[0].detach().cpu().tolist()],
             "halted_at": int(out.reasoning_out.halted_at[0].item()), "retrieval_tier1_count": tier1_n,
-            "retrieval_hops": int(out.retrieval_hops), "retrieval_trace": [dict(x) for x in out.retrieval_trace],
+            "retrieval_hops": sum(1 for x in out.retrieval_trace if not x.get("skipped", False)), "retrieval_trace": [dict(x) for x in out.retrieval_trace],
             "total_facts_buffered": len(fact_records), "p_known": pk, "p_consistent": pc, "p_grounded": pg,
             "verifier_decision": vdec.action, "conformal_set_size": int(vdec.conformal_set_size),
             "delta_state_norm": self.working_memory.delta_state_norm(),
@@ -603,8 +655,7 @@ class BinBrain(BrainInterface):
             "wrappers": [w.wrapper_id for w in analysis.wrappers] if analysis is not None else [],
             "oov_tokens": [t.text for t in analysis.tokens if t.is_oov] if analysis is not None else [],
             "predicted_intent": pred_g.intent.name, "selected_construction_id": sel_cx,
-            "slot_concepts": {str(k): v for k, v in sorted(slot_concepts.items()) if v is not None},
-            "graph": pred_g.to_dict(),
+            "slot_concepts": {str(k): v for k, v in sorted(slot_concepts.items()) if v is not None}, "graph": pred_g.to_dict(),
         }
         self._last_output, self._last_pred_graph, self._last_trace = out, pred_g, trace
         return trace
@@ -643,7 +694,7 @@ class BinBrain(BrainInterface):
         fb.validate(max_entity_slots=self.cfg.structure.max_entity_slots)
         raw_s = 1.0 if (fb.correction_text is not None or fb.correction_graph is not None or not fb.accepted or fb.correct is False) else max(0.0, -float(fb.reward))
         mom = float(self.cfg.memory.surprise_momentum)
-        self.working_memory.surprise_ema = mom * self.working_memory.surprise_ema + (1.0 - mom) * raw_s
+        new_ema = mom * self.working_memory.surprise_ema + (1.0 - mom) * raw_s
         if fb.teach_payload is not None and self.store is not None:
             p = fb.teach_payload
             with self.store.transaction():
@@ -658,7 +709,8 @@ class BinBrain(BrainInterface):
                     self.store.upsert_lexicon_vi(str(lx["surface"]), str(lx.get("pos", "NOUN")), str(lx["concept_id"]), classifier=lx.get("classifier"), sense_rank=int(lx.get("sense_rank", 1)), prior_prob=float(lx.get("prior_prob", 1.0)), features=lx.get("features"), status=str(lx.get("status", "VERIFIED")))
                 for fct in _records(p, "fact", "facts", "semantic_facts"):
                     self.store.add_semantic_fact(str(fct["src_id"]), str(fct["rel_type"]), str(fct["dst_id"]), fact_kind=str(fct.get("fact_kind", "TRANSIENT")), polarity=int(fct.get("polarity", 1)), confidence=float(fct.get("confidence", 1.0)), valid_from_tick=int(fct.get("valid_from_tick", fb.tick)), source=str(fct.get("source", "teach")), status=str(fct.get("status", "VERIFIED")), embed=fct.get("embed"), metadata=fct.get("metadata"))
-        self.feedback_log.append({"tick": int(fb.tick), "reward": float(fb.reward), "accepted": bool(fb.accepted), "correct": fb.correct, "done": bool(fb.done), "has_teach": fb.teach_payload is not None, "surprise_ema": float(self.working_memory.surprise_ema)})
+        self.working_memory.surprise_ema = new_ema
+        self.feedback_log.append({"tick": int(fb.tick), "reward": float(fb.reward), "accepted": bool(fb.accepted), "correct": fb.correct, "done": bool(fb.done), "has_teach": fb.teach_payload is not None, "surprise_ema": float(new_ema)})
 
     def reset(self, episode_id: str | None = None) -> None:
         """Reset transient working memory, pending observation, and last trace."""

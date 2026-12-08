@@ -4,19 +4,35 @@ from __future__ import annotations
 
 import dataclasses
 import math
+import pathlib
 import time
+from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 from src import core as C
-from src.config import EffectiveConfig, get_default_model_config, resolve_effective_config
+from src.config import (
+    AblationVariant,
+    EffectiveConfig,
+    get_default_model_config,
+    resolve_effective_config,
+)
+from src.core.brain import _pad_ptr_mask
+from src.env.interface import Feedback, Observation
+from src.memory.store import MemoryStore, pack_embed
 from src.representation.graph import (
     NUM_MODIFIER_BITS,
+    BinGraph,
+    Domain,
     EdgeType,
+    GraphEdge,
+    GraphNode,
     Intent,
+    Lang,
     NodeKind,
     PosTag,
     closed_vocab_sizes,
@@ -694,3 +710,141 @@ def test_full_m1_100pct_parameter_gradient_coverage() -> None:
     covered = len(named) - len(missing) - len(non_fin) - len(zero)
     print(f"[grad-coverage] {covered}/{len(named)} (100.0%)")
     assert not missing and not non_fin and not zero, f"missing={missing} non_fin={non_fin} zero={zero}"
+
+
+def test_bool_grammar_masks_produce_neg_inf_logits() -> None:
+    """P1 #7: bool grammar_vocab_mask / grammar_ptr_mask yield -inf logits and 0.0 probs."""
+    cfg = _cpu_cfg("bin-nano", "M1")
+    model = C.BinCoreModel(cfg, use_active_retrieval=False).eval()
+    m_slots, k_ext, v = cfg.structure.max_entity_slots, 2, model.coda.vocab
+    batch, dec_ids = _make_batch(cfg, 1, 4, seed=71), torch.tensor([[v.bos_id, v.copy_slot_marker_id]], dtype=torch.long)
+    gv, gp = torch.zeros((1, 2, v.vocab_size), dtype=torch.bool), torch.zeros((1, 2, m_slots + k_ext), dtype=torch.bool)
+    gv[0, 0, v.intent_slice.start] = gv[0, 1, v.eos_id] = gp[0, 1, 0] = gp[0, 1, m_slots] = True
+    nm, em = torch.ones((1, m_slots), dtype=torch.bool), torch.ones((1, k_ext), dtype=torch.bool)
+    with torch.no_grad():
+        out = _fwd(model, batch, node_mask=nm, m_ext=torch.randn((1, k_ext, cfg.preset.d_model)), ext_mask=em, dec_input_ids=dec_ids, grammar_vocab_mask=gv, grammar_ptr_mask=gp, fixed_steps=1)
+    assert torch.isfinite(out.logits_vocab[gv]).all() and torch.isneginf(out.logits_vocab[~gv]).all()
+    assert torch.isfinite(out.logits_ptr[gp]).all() and torch.isneginf(out.logits_ptr[~gp]).all()
+    assert float(out.probs_combined[..., : v.vocab_size][~gv].abs().max()) == 0.0 and float(out.probs_combined[..., v.vocab_size :][~gp].abs().max()) == 0.0
+    with pytest.raises(ValueError, match="grammar_vocab_mask"):
+        _fwd(model, batch, node_mask=nm, dec_input_ids=dec_ids, grammar_vocab_mask=gv.to(torch.int32), fixed_steps=1)
+
+def test_pad_ptr_mask_k0_zero_and_all_padded_allows_tier2() -> None:
+    """P1 #8: _pad_ptr_mask exposes Tier-2 facts on pointer steps when K_0==0 or all-padded."""
+    m_slots, ext_b, pm_b = 4, torch.tensor([[True, True, False]]), torch.zeros((1, 2, 4), dtype=torch.bool)
+    pm_b[0, 1, 0] = True
+    out_b = _pad_ptr_mask(pm_b, m_slots, 7, ext_b)
+    out_f = _pad_ptr_mask(torch.where(pm_b, 0.0, float("-inf")), m_slots, 7, ext_b)
+    assert not out_b[0, 0].any() and out_b[0, 1, m_slots:].tolist() == [True, True, False]
+    assert torch.isneginf(out_f[0, 0]).all() and torch.isfinite(out_f[0, 1, m_slots:]).tolist() == [True, True, False]
+    pm2 = torch.full((1, 2, 6), float("-inf"))
+    pm2[0, 1, 1] = 0.0
+    out2 = _pad_ptr_mask(pm2, m_slots, 8, torch.tensor([[False, False, True, False]]))
+    assert torch.isneginf(out2[0, 0]).all() and torch.isfinite(out2[0, 1, 6:]).tolist() == [True, False]
+
+def test_decode_graph_ptr_copy_and_slot_mass_filter() -> None:
+    """P1 #9: pointer copy >= M overrides top_sid concept_id; _map_slots filters low-mass slots."""
+    brain = C.BinBrain(C.BinCoreModel(_cpu_cfg("bin-nano", "M1"), use_active_retrieval=False), force_no_abstain=True)
+    obs = Observation(text="cat mat", domain=Domain.NL, lang=Lang.EN)
+    brain.observe(obs)
+    brain.think()
+    out = brain._last_output
+    assert out is not None
+    m_slots, pres = int(out.node_mask.shape[1]), out.prelude_out.slot_presence_logits[0].detach().cpu().float().tolist()
+    valid = [m for m, ok in enumerate(out.node_mask[0].tolist()) if ok]
+    top_sid = max([m for m in valid if pres[m] > 0.0] or [max(valid, key=lambda m: pres[m])], key=lambda m: pres[m])
+    g = brain._decode_graph(out, obs, Lang.EN, Lang.EN, {m: f"ENT:ORIG_{m}" for m in valid}, [{"dst_id": "ENT:COPIED_FACT"}], m_slots)
+    assert {n.slot_id: n.concept_id for n in g.nodes}[top_sid] == "ENT:COPIED_FACT"
+    nm = torch.tensor([[True, True, True, True, False]])
+    mapped, seeds = brain._map_slots(torch.tensor([[[0.70, 0.0, 0.02, 0.02, 0.0], [0.0, 0.26, 0.0, 0.0, 0.0]]]), nm, SimpleNamespace(cand_concept_ids=[["ENT:A", None], ["ENT:B", None]]))  # type: ignore[arg-type]
+    assert mapped[0] == "ENT:A" and mapped[1] == "ENT:B" and mapped[2] is None and mapped[3] is None and seeds[0] == "ENT:A"
+    assert brain._map_slots(torch.tensor([[[0.25, 0.25, 0.25, 0.25, 0.0]]]), nm, SimpleNamespace(cand_concept_ids=[["ENT:TIE"]]))[0][0] == "ENT:TIE"  # type: ignore[arg-type]
+
+def test_graph_only_observation_preserves_active_nodes() -> None:
+    """P1 #11: graph-only Observation(text='', graph=g) keeps active slots non-zero end-to-end."""
+    brain = C.BinBrain(C.BinCoreModel(_cpu_cfg("bin-nano", "M1")), force_no_abstain=True)
+    g = BinGraph(Domain.NL, Intent.ASSERT, (GraphNode(0, NodeKind.ENTITY, "ENT:CAT"), GraphNode(1, NodeKind.ENTITY, "ENT:MAT")), (GraphEdge(0, 1, EdgeType.AT_IN),), source_lang=Lang.EN, target_lang=Lang.EN)
+    brain.observe(Observation(text="", domain=Domain.NL, lang=Lang.EN, graph=g))
+    brain.think()
+    act = brain.act()
+    assert brain._last_output is not None and int(brain._last_output.node_mask.sum().item()) == 2
+    assert float(brain._last_output.x_node[0, :2].abs().sum().item()) > 0.0 and float(brain._last_output.x_node[0, 2:].abs().sum().item()) == 0.0
+    assert act.graph is not None and len(act.graph.nodes) >= 1
+
+def test_verifier_decide_action_fails_closed_on_nan_inf() -> None:
+    """P1 #12: VerifierHead.decide_action returns abstain (set_size=0) on any NaN/Inf input."""
+    th = _cpu_cfg("bin-nano", "M1").reasoning.verifier_thresholds
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        for idx in range(3):
+            pv = torch.tensor([0.99, 0.99, 0.99])
+            pv[idx] = bad
+            assert C.VerifierHead.decide_action(pv, th) == C.VerifierDecision("abstain", 0)
+        assert C.VerifierHead.decide_action(torch.tensor([0.99, 0.99, 0.99]), th, conformal_q_hat=bad) == C.VerifierDecision("abstain", 0)
+
+def test_concept_vec_dim_mismatch_store_no_crash(tmp_path: pathlib.Path) -> None:
+    """P1 #13: bin-nano (d_c=32) Brain on a d_c=64 MemoryStore w/ non-NULL BLOB never crashes."""
+    store = MemoryStore(tmp_path / "base.db", tmp_path / "user.db")
+    try:
+        store.upsert_concept("ENT:FLORB", "ENTITY", gloss_en="florb", embed=pack_embed(np.ones((store.concept_vec_dim,), dtype=np.float32)))
+        store.upsert_lexicon_en("florb", "florb", "NOUN", "ENT:FLORB")
+        brain = C.BinBrain(C.build_variant_model(preset="bin-nano", variant="M1", match_param_budget=False), store=store, force_no_abstain=True)
+        assert brain.cfg.preset.concept_vec_dim != store.concept_vec_dim
+        brain.observe(Observation(text="florb", domain=Domain.NL, lang=Lang.EN))
+        brain.think()
+        assert brain.act().graph is not None and brain._last_output is not None and bool(torch.isfinite(brain._last_output.x_node).all())
+    finally:
+        store.close()
+
+def test_standalone_prelude_and_edge_logits_nan_pad_safe() -> None:
+    """P1 #14: standalone SurfaceAttention, SurfaceEncoderLayer & predict_edge_logits block NaN pads."""
+    cfg = _cpu_cfg("bin-nano", "M1")
+    d_m, prelude = cfg.preset.d_model, C.BinCoreModel(cfg).prelude.train()
+    layer, mask = prelude.surface_encoder.layers[0], torch.tensor([[True, True, False, False], [True, False, False, False]])
+    for fn, chk_zero in ((layer.attn, True), (layer, True), (prelude.predict_edge_logits, False)):
+        xp = torch.randn((2, 4, d_m)).masked_fill(~mask.unsqueeze(-1), float("nan")).detach().requires_grad_(True)
+        out = fn(xp, mask)
+        assert bool(torch.isfinite(out).all()) and (not chk_zero or float(out[~mask].abs().max()) == 0.0)
+        (out[mask] if chk_zero else out).pow(2).sum().backward()
+        assert xp.grad is not None and bool(torch.isfinite(xp.grad[mask]).all())
+
+def test_encode_prototype_consistent_3d_pooling() -> None:
+    """P1 #15: DynamicConceptEncoder.encode_prototype pools 3D axes consistently when K_o==K_p."""
+    cfg = _cpu_cfg("bin-nano", "M1")
+    d_m, d_c = cfg.preset.d_model, cfg.preset.concept_vec_dim
+    ce = C.DynamicConceptEncoder(d_m, d_c, cfg.structure.max_entity_slots)
+    o3, p3, p4 = torch.randn(2, 3, d_c), torch.randn(2, 3, d_c), torch.randn(2, 4, d_c)
+    y_eq, y_ne = ce.encode_prototype(o3, p3, None), ce.encode_prototype(o3, p4, None)
+    assert y_eq.shape == (2, d_m) and y_ne.shape == (2, d_m) and bool(torch.isfinite(y_eq).all())
+    assert ce.encode_prototype(o3, p3, None, pool_axes=False).shape == (2, 3, d_m)
+
+def test_m1_ref_cache_atomic_feedback_wm_and_tier2_cb(tmp_path: pathlib.Path) -> None:
+    """P1 #16 & P2: _M1_REF_CACHE isolation, atomic feedback/push_turn, Tier-2 FUNC skip & dedup."""
+    cfg = _cpu_cfg("bin-nano", "M1")
+    canon_n = C.BinCoreModel(cfg).parameter_breakdown()["total"]
+    _ = C.build_variant_model(dataclasses.replace(cfg, variant=AblationVariant("mod", False, True, True)), variant="M1", match_param_budget=True)
+    assert C.measure_variant_budgets(("bin-nano",), ("M1",))["bin-nano"]["M1"]["params"] == canon_n
+    store = MemoryStore(tmp_path / "base.db", tmp_path / "user.db")
+    try:
+        store.upsert_concept("ENT:DOG", "ENTITY", gloss_en="dog")
+        store.upsert_concept("ENT:PARK", "ENTITY", gloss_en="park")
+        store.add_semantic_fact("ENT:DOG", "AT_IN", "ENT:PARK")
+        brain = C.BinBrain(C.BinCoreModel(cfg), store=store)
+        prev_ema = brain.working_memory.surprise_ema
+        with pytest.raises(KeyError):
+            brain.feedback(Feedback(tick=1, reward=-1.0, accepted=False, teach_payload={"concepts": [{"concept_id": "ENT:ROLLBACK_ME"}, {"onto_type": "ENTITY"}]}))
+        assert store.get_concept("ENT:ROLLBACK_ME") is None and brain.working_memory.surprise_ema == prev_ema and not brain.feedback_log
+        cb = brain._make_active_cb({0: "FUNC:THE", 1: "ENT:DOG"}, [], set(), {}, torch.float32)
+        assert cb is not None
+        pi_r = F.one_hot(torch.tensor([int(EdgeType.AT_IN)]), len(EdgeType)).float()
+        ro = SimpleNamespace(g_ret=torch.tensor([[0.95]]), pi_slot=torch.tensor([[0.9, 0.1]]), pi_rel=pi_r)
+        m1, em1, n1, info1 = cb(1, ro, torch.zeros(1, 2, cfg.preset.d_model), None, None)  # type: ignore[arg-type]
+        _, _, n2, info2 = cb(2, ro, torch.zeros(1, 2, cfg.preset.d_model), m1, em1)  # type: ignore[arg-type]
+        assert info1["bridge_concept"] == "ENT:DOG" and not info1["skipped"] and n1 == 1 and info2["skipped"] and n2 == 0
+    finally:
+        store.close()
+    wm = C.WorkingMemoryBuffer.from_config(cfg, batch_size=1)
+    wm.push_turn(torch.ones(1, cfg.preset.d_model), surprise=0.5)
+    ema1 = wm.surprise_ema
+    with pytest.raises(ValueError):
+        wm.push_turn(torch.ones(1, cfg.preset.d_model), surprise=9.0, delta_state=torch.zeros(1, 1, 1, 1))
+    assert len(wm) == 1 and wm.turn_count == 1 and wm.surprise_ema == ema1

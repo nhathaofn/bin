@@ -9,6 +9,7 @@ for immutable frozen dataclasses (note: in CPython 3.13 ``copy.deepcopy`` does n
 from __future__ import annotations
 
 import json
+import math
 import unicodedata
 from collections.abc import Mapping, Sequence
 from enum import IntEnum
@@ -31,6 +32,47 @@ def is_strict_int(val: Any) -> bool:
 def is_strict_number(val: Any) -> bool:
     """Return True if *val* is an ``int`` or ``float`` and not a ``bool``."""
     return isinstance(val, (int, float)) and not isinstance(val, bool)
+
+
+def require_strict_int(
+    val: Any,
+    name: str,
+    *,
+    minimum: int | None = None,
+    maximum: int | None = None,
+) -> int:
+    """Validate that *val* is strictly an ``int`` (not ``bool``) within optional inclusive bounds."""
+    if not is_strict_int(val):
+        raise ValueError(f"{name} must be an int (not bool), got {val!r}")
+    if minimum is not None and val < minimum:
+        raise ValueError(f"{name} must be >= {minimum}, got {val!r}")
+    if maximum is not None and val > maximum:
+        raise ValueError(f"{name} must be <= {maximum}, got {val!r}")
+    return int(val)
+
+
+def require_finite_float(
+    val: Any,
+    name: str,
+    *,
+    minimum: float | None = None,
+    maximum: float | None = None,
+    exclusive_min: bool = False,
+    exclusive_max: bool = False,
+) -> float:
+    """Validate that *val* is a finite ``int``/``float`` (not ``bool``) within optional bounds."""
+    if not is_strict_number(val):
+        raise ValueError(f"{name} must be a real number (not bool), got {val!r}")
+    out = float(val)
+    if not math.isfinite(out):
+        raise ValueError(f"{name} must be finite, got {val!r}")
+    if minimum is not None and (out <= minimum if exclusive_min else out < minimum):
+        op = ">" if exclusive_min else ">="
+        raise ValueError(f"{name} must be {op} {minimum}, got {val!r}")
+    if maximum is not None and (out >= maximum if exclusive_max else out > maximum):
+        op = "<" if exclusive_max else "<="
+        raise ValueError(f"{name} must be {op} {maximum}, got {val!r}")
+    return out
 
 
 def parse_bool(raw: Any, field_name: str) -> bool:
@@ -181,6 +223,8 @@ __all__ = [
     "parse_bool",
     "parse_enum",
     "parse_metadata",
+    "require_finite_float",
+    "require_strict_int",
     "strip_vi_accents",
     "unfreeze_value",
 ]

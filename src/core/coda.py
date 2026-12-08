@@ -20,12 +20,15 @@ from src.config import EffectiveConfig, ModelConfig, VerifierThresholds
 from src.core.layers import (
     QKNorm,
     SwiGLU,
+    as_bool_mask,
     build_norm,
     ensure_effective_config,
+    linear_f32,
     mark_hidden_linear,
     mark_readout_head,
     mark_residual_proj,
     masked_mean_pool,
+    zero_masked,
 )
 from src.representation.graph import (
     MODIFIER_FLAG_BITS,
@@ -38,6 +41,7 @@ from src.representation.graph import (
     PosTag,
     closed_vocab_sizes,
 )
+from src.utils import require_strict_int
 
 __all__ = [
     "ClosedOutputVocab", "CodaDecoderLayer", "CodaOutput", "ConstructionScorer",
@@ -49,32 +53,19 @@ _SPECIAL_TOKENS: tuple[str, ...] = ("PAD", "BOS", "EOS", "SEP", "COPY_SLOT_MARKE
 _DEFAULT_CX_FEAT_DIM = 8
 
 
-def _as_bool_mask(
-    mask: torch.Tensor | None, expected: tuple[int, ...], device: torch.device, name: str
-) -> torch.Tensor | None:
-    if mask is None:
-        return None
-    if tuple(mask.shape) != expected:
-        raise ValueError(f"{name} expected shape {expected}, got {tuple(mask.shape)}")
-    if mask.dtype.is_floating_point or mask.dtype.is_complex:
-        raise ValueError(f"{name} must be bool/int mask, got dtype {mask.dtype}")
-    return mask.to(device=device, dtype=torch.bool)
-
-
-def _zero_masked(x: torch.Tensor, mask: torch.Tensor | None) -> torch.Tensor:
-    return x if mask is None else torch.where(mask.unsqueeze(-1), x, torch.zeros_like(x))
-
-
 def _safe_softmax_f32(logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     finite = torch.isfinite(logits)
     has_valid = finite.any(dim=-1, keepdim=True)
     return F.softmax(torch.where(has_valid, logits, torch.zeros_like(logits)), dim=-1) * finite.float(), has_valid
 
 
-def _linear_f32(x_f32: torch.Tensor, layer: nn.Linear, scale: float = 1.0) -> torch.Tensor:
-    bias = layer.bias.float() if layer.bias is not None else None
-    out = F.linear(x_f32, layer.weight.float(), bias)
-    return out * scale if scale != 1.0 else out
+def _apply_grammar_mask(logits: torch.Tensor, mask: torch.Tensor, name: str) -> torch.Tensor:
+    """Apply a ``torch.bool`` allow-mask or floating additive ``{0.0, -inf}`` mask; reject int masks."""
+    if mask.dtype == torch.bool:
+        return logits.masked_fill(~mask.to(device=logits.device), float("-inf"))
+    if mask.dtype.is_floating_point:
+        return logits + mask.to(device=logits.device, dtype=logits.dtype)
+    raise ValueError(f"{name} must be torch.bool or floating-point additive mask, got dtype {mask.dtype}")
 
 
 class ClosedOutputVocab:
@@ -242,23 +233,24 @@ def build_grammar_mask(
         for t, phase in enumerate(batched[b]):
             _allow_phase(vocab, phase, v_mask[b, t], p_mask[b, t], num_slots, num_ext)
     if node_mask is not None and num_slots > 0:
-        nm_b = _as_bool_mask(node_mask, (bsz, num_slots), dev, "node_mask")
-        assert nm_b is not None
+        nm_b = as_bool_mask(node_mask, (bsz, num_slots), dev, "node_mask")
         p_mask[:, :, :num_slots] = p_mask[:, :, :num_slots].masked_fill(~nm_b.unsqueeze(1), float("-inf"))
     if ext_mask is not None and num_ext > 0:
-        em_b = _as_bool_mask(ext_mask, (bsz, num_ext), dev, "ext_mask")
-        assert em_b is not None
+        em_b = as_bool_mask(ext_mask, (bsz, num_ext), dev, "ext_mask")
         p_mask[:, :, num_slots:total_ptr] = p_mask[:, :, num_slots:total_ptr].masked_fill(~em_b.unsqueeze(1), float("-inf"))
     if extra_vocab_mask is not None:
-        ev = extra_vocab_mask.to(device=dev)
-        v_mask = v_mask.masked_fill(~ev, float("-inf")) if ev.dtype == torch.bool else (v_mask + ev.to(dtype=dtype))
-    if extra_ptr_mask is not None and total_ptr > 0:
-        ep = extra_ptr_mask.to(device=dev)
-        p_mask = p_mask.masked_fill(~ep, float("-inf")) if ep.dtype == torch.bool else (p_mask + ep.to(dtype=dtype))
+        v_mask = _apply_grammar_mask(v_mask, extra_vocab_mask, "extra_vocab_mask")
+    if extra_ptr_mask is not None:
+        if total_ptr > 0:
+            p_mask = _apply_grammar_mask(p_mask, extra_ptr_mask, "extra_ptr_mask")
+        elif extra_ptr_mask.dtype != torch.bool and not extra_ptr_mask.dtype.is_floating_point:
+            raise ValueError(f"extra_ptr_mask must be torch.bool or floating-point additive mask, got dtype {extra_ptr_mask.dtype}")
     if t_out > 0:
         empty_v = ~torch.isfinite(v_mask).any(dim=-1)
-        if bool(empty_v.any().item()):
-            v_mask[:, :, vocab.eos_id] = torch.where(empty_v, torch.zeros((bsz, t_out), device=dev, dtype=dtype), v_mask[:, :, vocab.eos_id])
+        empty_p = ~torch.isfinite(p_mask).any(dim=-1) if total_ptr > 0 else torch.ones((bsz, t_out), device=dev, dtype=torch.bool)
+        empty_both = empty_v & empty_p
+        if bool(empty_both.any().item()):
+            v_mask[:, :, vocab.eos_id] = torch.where(empty_both, torch.zeros((bsz, t_out), device=dev, dtype=dtype), v_mask[:, :, vocab.eos_id])
     return v_mask, p_mask
 
 
@@ -292,13 +284,13 @@ class VerifierHead(nn.Module):
     def forward(self, z_r: torch.Tensor, y_r: torch.Tensor, node_mask: torch.Tensor | None = None) -> VerifierOutput:
         with torch.amp.autocast(device_type=z_r.device.type, enabled=False):
             if z_r.ndim == 3:
-                nm = _as_bool_mask(node_mask, (z_r.shape[0], z_r.shape[1]), z_r.device, "node_mask")
+                nm = as_bool_mask(node_mask, (z_r.shape[0], z_r.shape[1]), z_r.device, "node_mask")
                 z_p, y_p = masked_mean_pool(z_r.float(), nm), masked_mean_pool(y_r.float(), nm)
             elif z_r.ndim == 2 and y_r.ndim == 2:
                 z_p, y_p = z_r.float(), y_r.float()
             else:
                 raise ValueError(f"Expected [B, M, d] or [B, d], got {tuple(z_r.shape)} and {tuple(y_r.shape)}")
-            logits = _linear_f32(F.silu(_linear_f32(torch.cat([z_p, y_p], dim=-1), self.fc1)), self.fc2, float(self.mup_logit_scale))
+            logits = linear_f32(self.fc2, F.silu(linear_f32(self.fc1, torch.cat([z_p, y_p], dim=-1))), scale=float(self.mup_logit_scale))
             probs = torch.sigmoid(logits)
         return VerifierOutput(probs, logits, probs[:, 0], probs[:, 1], probs[:, 2])
 
@@ -307,14 +299,23 @@ class VerifierHead(nn.Module):
         p_ver: torch.Tensor | Sequence[float], thresholds: VerifierThresholds,
         conformal_q_hat: float | None = None, *, candidate_probs: torch.Tensor | Sequence[float] | None = None,
     ) -> VerifierDecision:
+        """Select ``answer`` / ``clarify`` / ``abstain``; fail-CLOSED to ``abstain`` on any non-finite input."""
         vals = p_ver.detach().float().reshape(-1).tolist() if isinstance(p_ver, torch.Tensor) else [float(v) for v in p_ver]
         if len(vals) != 3:
             raise ValueError(f"Expected 3 verifier probabilities, got {len(vals)}")
         p_known, p_consistent, p_grounded = vals
+        if not (math.isfinite(p_known) and math.isfinite(p_consistent) and math.isfinite(p_grounded)):
+            return VerifierDecision("abstain", 0)
         if conformal_q_hat is not None:
+            if isinstance(conformal_q_hat, bool):
+                return VerifierDecision("abstain", 0)
             q_hat = float(conformal_q_hat)
+            if not math.isfinite(q_hat):
+                return VerifierDecision("abstain", 0)
             if candidate_probs is not None:
                 cp = candidate_probs.detach().float().reshape(-1).tolist() if isinstance(candidate_probs, torch.Tensor) else [float(x) for x in candidate_probs]
+                if not all(math.isfinite(x) for x in cp):
+                    return VerifierDecision("abstain", 0)
                 set_size = sum(1 for p in cp if (1.0 - p) <= q_hat)
             else:
                 in_k, in_u = (1.0 - p_known) <= q_hat, p_known <= q_hat
@@ -353,7 +354,7 @@ class _CodaAttention(nn.Module):
         t_k = kv_in.shape[1]
         if t_q == 0 or t_k == 0:
             return q_in * 0.0 if q_in.requires_grad else torch.zeros_like(q_in)
-        kv_s = _zero_masked(kv_in, key_mask)
+        kv_s = zero_masked(kv_in, key_mask)
         q = self.w_q(q_in).view(bsz, t_q, self.n_heads, self.d_head).transpose(1, 2)
         k = self.w_k(kv_s).view(bsz, t_k, self.n_heads, self.d_head).transpose(1, 2)
         v = self.w_v(kv_s).view(bsz, t_k, self.n_heads, self.d_head).transpose(1, 2)
@@ -392,11 +393,11 @@ class CodaDecoderLayer(nn.Module):
     def forward(
         self, x: torch.Tensor, context: torch.Tensor, *, tgt_mask: torch.Tensor | None = None, context_mask: torch.Tensor | None = None
     ) -> torch.Tensor:
-        x = _zero_masked(x, tgt_mask)
+        x = zero_masked(x, tgt_mask)
         hs = self.norm_self(x)
         x = x + self.self_attn(hs, hs, key_mask=tgt_mask, causal=True)
         x = x + self.cross_attn(self.norm_cross(x), context, key_mask=context_mask, causal=False)
-        return _zero_masked(x + self.ffn(self.norm_ffn(x)), tgt_mask)
+        return zero_masked(x + self.ffn(self.norm_ffn(x)), tgt_mask)
 
 
 @dataclass(frozen=True)
@@ -426,9 +427,7 @@ class PointerGeneratorCoda(nn.Module):
         eff = ensure_effective_config(cfg)
         d, n_heads = eff.preset.d_model, eff.preset.n_heads
         d_ff = eff.preset.d_ff if d_ff_override is None else int(d_ff_override)
-        n_layers = eff.preset.reason_sublayers if num_layers is None else int(num_layers)
-        if n_layers < 1:
-            raise ValueError(f"num_layers must be >= 1, got {n_layers}")
+        n_layers = max(2, eff.preset.reason_sublayers) if num_layers is None else require_strict_int(num_layers, "num_layers", minimum=1)
         self.d_model, self.vocab = d, ClosedOutputVocab() if vocab is None else vocab
         self.mup_logit_scale, self.ptr_scale = 1.0, 1.0 / math.sqrt(d)
 
@@ -452,6 +451,14 @@ class PointerGeneratorCoda(nn.Module):
         self.edge_dst_proj = mark_hidden_linear(nn.Linear(d, eh, bias=False))
         self.edge_cls = mark_readout_head(nn.Linear(eh, sizes["EdgeType"], bias=False))
 
+    @classmethod
+    def from_config(
+        cls, cfg: EffectiveConfig | ModelConfig | None = None, *, vocab: ClosedOutputVocab | None = None,
+        num_layers: int | None = None, d_ff_override: int | None = None, edge_hidden_dim: int = 64,
+    ) -> PointerGeneratorCoda:
+        """Construct Coda from config (defaults ``num_layers = max(2, preset.reason_sublayers)`` per §4.6)."""
+        return cls(cfg, vocab=vocab, num_layers=num_layers, d_ff_override=d_ff_override, edge_hidden_dim=edge_hidden_dim)
+
     def _build_context(
         self, y_s: torch.Tensor, nm: torch.Tensor | None, m_ext: torch.Tensor | None, ext_mask: torch.Tensor | None
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
@@ -459,8 +466,8 @@ class PointerGeneratorCoda(nn.Module):
             return y_s, nm
         bsz, m_nodes, _ = y_s.shape
         k_ext = m_ext.shape[1]
-        em = _as_bool_mask(ext_mask, (bsz, k_ext), y_s.device, "ext_mask")
-        ctx = torch.cat([y_s, _zero_masked(m_ext.to(device=y_s.device, dtype=y_s.dtype), em)], dim=1)
+        em = as_bool_mask(ext_mask, (bsz, k_ext), y_s.device, "ext_mask")
+        ctx = torch.cat([y_s, zero_masked(m_ext.to(device=y_s.device, dtype=y_s.dtype), em)], dim=1)
         if nm is None and em is None:
             return ctx, None
         nm_f = torch.ones((bsz, m_nodes), device=y_s.device, dtype=torch.bool) if nm is None else nm
@@ -477,49 +484,51 @@ class PointerGeneratorCoda(nn.Module):
             raise ValueError(f"y_r expected [B, M, {self.d_model}], got {tuple(y_r.shape)}")
         bsz, m_nodes, _ = y_r.shape
         dev = y_r.device
-        nm = _as_bool_mask(node_mask, (bsz, m_nodes), dev, "node_mask")
-        y_s = _zero_masked(y_r, nm)
+        nm = as_bool_mask(node_mask, (bsz, m_nodes), dev, "node_mask")
+        y_s = zero_masked(y_r, nm)
         dec_ids = torch.full((bsz, 1), self.vocab.bos_id, device=dev, dtype=torch.long) if dec_input_ids is None else dec_input_ids.to(device=dev, dtype=torch.long)
         t_out = dec_ids.shape[1]
-        tm = _as_bool_mask(tgt_mask, (bsz, t_out), dev, "tgt_mask")
+        tm = as_bool_mask(tgt_mask, (bsz, t_out), dev, "tgt_mask")
         context, ctx_mask = self._build_context(y_s, nm, m_ext, ext_mask)
 
         dec_h = self.token_embed(dec_ids).to(dtype=y_r.dtype)
         for layer in self.layers:
             dec_h = layer(dec_h, context, tgt_mask=tm, context_mask=ctx_mask)
-        dec_h = _zero_masked(self.norm_out(dec_h), tm)
+        dec_h = zero_masked(self.norm_out(dec_h), tm)
 
         with torch.amp.autocast(device_type=dev.type, enabled=False):
             scale = float(self.mup_logit_scale)
             d_f, c_f, y_f = dec_h.float(), context.float(), y_s.float()
-            logits_vocab = _linear_f32(d_f, self.w_vocab, scale)
+            logits_vocab = linear_f32(self.w_vocab, d_f, scale=scale)
             if grammar_vocab_mask is not None:
-                logits_vocab = logits_vocab + grammar_vocab_mask.to(device=dev, dtype=torch.float32)
+                logits_vocab = _apply_grammar_mask(logits_vocab, grammar_vocab_mask, "grammar_vocab_mask")
 
             if context.shape[1] > 0:
-                logits_ptr = torch.bmm(_linear_f32(d_f, self.w_ptr), c_f.transpose(1, 2)) * (self.ptr_scale * scale)
+                logits_ptr = torch.bmm(linear_f32(self.w_ptr, d_f), c_f.transpose(1, 2)) * (self.ptr_scale * scale)
                 if ctx_mask is not None:
                     logits_ptr = logits_ptr.masked_fill(~ctx_mask.unsqueeze(1), float("-inf"))
                 if grammar_ptr_mask is not None:
-                    logits_ptr = logits_ptr + grammar_ptr_mask.to(device=dev, dtype=torch.float32)
+                    logits_ptr = _apply_grammar_mask(logits_ptr, grammar_ptr_mask, "grammar_ptr_mask")
                 attn_ptr, has_ptr = _safe_softmax_f32(logits_ptr)
                 c_t = torch.bmm(attn_ptr, c_f)
             else:
+                if grammar_ptr_mask is not None and grammar_ptr_mask.dtype != torch.bool and not grammar_ptr_mask.dtype.is_floating_point:
+                    raise ValueError(f"grammar_ptr_mask must be torch.bool or floating-point additive mask, got dtype {grammar_ptr_mask.dtype}")
                 logits_ptr = torch.empty((bsz, t_out, 0), device=dev, dtype=torch.float32)
                 attn_ptr, has_ptr = logits_ptr.clone(), torch.zeros((bsz, t_out, 1), device=dev, dtype=torch.bool)
                 c_t = torch.zeros_like(d_f)
 
-            g_copy = torch.sigmoid(_linear_f32(torch.cat([d_f, c_t], dim=-1), self.w_copy))
+            g_copy = torch.sigmoid(linear_f32(self.w_copy, torch.cat([d_f, c_t], dim=-1), scale=scale))
             p_vocab, has_vocab = _safe_softmax_f32(logits_vocab)
             g_eff = torch.where(has_vocab & has_ptr, g_copy, torch.where(has_ptr, torch.ones_like(g_copy), torch.zeros_like(g_copy)))
             probs_combined = torch.cat([(1.0 - g_eff) * p_vocab, g_eff * attn_ptr], dim=-1)
 
-            intent_logits = _linear_f32(masked_mean_pool(y_f, nm), self.intent_head, scale)
-            node_kind_logits = _linear_f32(y_f, self.node_kind_head, scale)
-            node_mod_logits = _linear_f32(y_f, self.node_mod_head, scale)
-            query_slot_logits = _linear_f32(y_f, self.query_slot_head, scale).squeeze(-1)
-            pair = F.silu(_linear_f32(y_f, self.edge_src_proj).unsqueeze(2) + _linear_f32(y_f, self.edge_dst_proj).unsqueeze(1))
-            edge_logits = _linear_f32(pair, self.edge_cls, scale)
+            intent_logits = linear_f32(self.intent_head, masked_mean_pool(y_f, nm), scale=scale)
+            node_kind_logits = linear_f32(self.node_kind_head, y_f, scale=scale)
+            node_mod_logits = linear_f32(self.node_mod_head, y_f, scale=scale)
+            query_slot_logits = linear_f32(self.query_slot_head, y_f, scale=scale).squeeze(-1)
+            pair = F.silu(linear_f32(self.edge_src_proj, y_f).unsqueeze(2) + linear_f32(self.edge_dst_proj, y_f).unsqueeze(1))
+            edge_logits = linear_f32(self.edge_cls, pair, scale=scale)
 
         return CodaOutput(
             logits_vocab, logits_ptr, g_copy, probs_combined, dec_h,
@@ -548,7 +557,7 @@ class ConstructionScorer(nn.Module):
         cand_mask: torch.Tensor | None = None, node_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if pooled_y.ndim == 3:
-            nm = _as_bool_mask(node_mask, (pooled_y.shape[0], pooled_y.shape[1]), pooled_y.device, "node_mask")
+            nm = as_bool_mask(node_mask, (pooled_y.shape[0], pooled_y.shape[1]), pooled_y.device, "node_mask")
             y_vec = masked_mean_pool(pooled_y.float(), nm)
         elif pooled_y.ndim == 2:
             y_vec = pooled_y.float()
@@ -558,19 +567,19 @@ class ConstructionScorer(nn.Module):
             raise ValueError(f"cand_features expected [B, N_cx, {self.feat_dim}], got {tuple(cand_features.shape)}")
         bsz, n_cx, _ = cand_features.shape
         dev = pooled_y.device
-        cm = _as_bool_mask(cand_mask, (bsz, n_cx), dev, "cand_mask")
+        cm = as_bool_mask(cand_mask, (bsz, n_cx), dev, "cand_mask")
         if n_cx == 0:
             return torch.empty((bsz, 0), device=dev, dtype=torch.float32)
         with torch.amp.autocast(device_type=dev.type, enabled=False):
-            ctx = _linear_f32(y_vec, self.ctx_proj)
+            ctx = linear_f32(self.ctx_proj, y_vec)
             if intent_emb is not None:
                 ie = intent_emb.to(device=dev, dtype=torch.float32)
-                ctx = ctx + (_linear_f32(ie, self.ctx_proj) if ie.shape[-1] == self.d_model else ie)
+                ctx = ctx + (linear_f32(self.ctx_proj, ie) if ie.shape[-1] == self.d_model else ie)
             elif intent_ids is not None:
                 ctx = ctx + self.intent_embed(intent_ids.to(device=dev, dtype=torch.long)).float()
-            cf_safe = _zero_masked(cand_features.to(device=dev, dtype=torch.float32), cm)
-            h = F.silu(_linear_f32(cf_safe, self.feat_proj) + ctx.unsqueeze(1))
-            scores = _linear_f32(h, self.score_head, float(self.mup_logit_scale)).squeeze(-1)
+            cf_safe = zero_masked(cand_features.to(device=dev, dtype=torch.float32), cm)
+            h = F.silu(linear_f32(self.feat_proj, cf_safe) + ctx.unsqueeze(1))
+            scores = linear_f32(self.score_head, h, scale=float(self.mup_logit_scale)).squeeze(-1)
             if cm is not None:
                 scores = scores.masked_fill(~cm, float("-inf"))
         return scores

@@ -36,14 +36,18 @@ def _is_rej(row: dict[str, Any] | None) -> bool:
     return row is not None and str(row.get("status", "SEED")).upper() == "REJECTED"
 
 
-def _unpack_embed_ro(blob: Any, store: Any, dim: int) -> tuple[np.ndarray, bool]:
+def _unpack_embed_ro(blob: Any, store: Any, dim: int) -> tuple[np.ndarray, bool] | None:
     if blob is None:
-        vec, nz = np.zeros((dim,), dtype=np.float32), False
-    else:
-        if int(getattr(store, "concept_vec_dim", dim)) != dim:
-            raise ValueError(f"Store concept_vec_dim != encoder concept_vec_dim={dim}")
+        vec = np.zeros((dim,), dtype=np.float32)
+        vec.flags.writeable = False
+        return vec, False
+    if int(getattr(store, "concept_vec_dim", dim)) != dim:
+        return None
+    try:
         vec = unpack_embed(blob, dim=dim, dtype=getattr(store, "embed_storage_dtype", None))
-        nz = bool(np.linalg.norm(vec) > _NORM_EPS_ZERO)
+    except ValueError:
+        return None
+    nz = bool(np.linalg.norm(vec) > _NORM_EPS_ZERO)
     vec.flags.writeable = False
     return vec, nz
 
@@ -80,9 +84,9 @@ def _stored_embeds(store: Any, ids: Sequence[str], dim: int) -> dict[str, np.nda
     for cid in ids:
         row = cached_get_concept(store, cid)
         if row and row.get("embed") is not None:
-            vec, nz = _unpack_embed_ro(row["embed"], store, dim)
-            if nz:
-                out[cid] = vec
+            unpacked = _unpack_embed_ro(row["embed"], store, dim)
+            if unpacked is not None and unpacked[1]:
+                out[cid] = unpacked[0]
     return out
 
 
@@ -119,13 +123,13 @@ class ClosedClassEmbeddings(nn.Module):
             raise RuntimeError("embed_surface_hints requires include_surface_hints=True")
         if cand_closed_ids.shape[-1] != 4:
             raise ValueError(f"Expected cand_closed_ids trailing dim 4, got {tuple(cand_closed_ids.shape)}")
-        ids = cand_closed_ids.to(device=self.lang_embed.weight.device, dtype=torch.long)
+        dev = self.lang_embed.weight.device
+        sm = _L.as_bool_mask(surf_mask, tuple(cand_closed_ids.shape[:-1]), dev, "surf_mask")
+        ids = cand_closed_ids.to(device=dev, dtype=torch.long)
+        if sm is not None:
+            ids = torch.where(sm.unsqueeze(-1), ids, torch.zeros_like(ids))
         out = self.lang_embed(ids[..., 0]) + self.pos_embed(ids[..., 1]) + self.particle_embed(ids[..., 2]) + self.oov_embed(ids[..., 3])
-        if surf_mask is not None:
-            if surf_mask.shape != cand_closed_ids.shape[:-1]:
-                raise ValueError(f"surf_mask shape {tuple(surf_mask.shape)} != {tuple(cand_closed_ids.shape[:-1])}")
-            out = out * surf_mask.to(device=out.device, dtype=out.dtype).unsqueeze(-1)
-        return out
+        return _L.zero_masked(out, sm)
 
     def embed_node_modifiers(self, node_modifiers: torch.Tensor) -> torch.Tensor:
         """Project binary/float modifier flags `[..., NUM_MODIFIER_BITS]` -> `[..., d_model]`."""
@@ -146,7 +150,7 @@ class ClosedClassEmbeddings(nn.Module):
 class DynamicConceptEncoder(nn.Module):
     """Compositional prototype encoder `Norm(W_onto * A(c) + W_prop * P(c) + W_id * v_c)` (§4.3(1))."""
 
-    def __init__(self, d_model: int, concept_vec_dim: int, max_entity_slots: int, *, norm_type: str = "rmsnorm", norm_eps: float = 1e-6, num_onto_buckets: int = 32, slot_embed: nn.Embedding | None = None, modifier_proj: nn.Linear | None = None) -> None:
+    def __init__(self, d_model: int, concept_vec_dim: int, max_entity_slots: int, *, norm_type: str = "rmsnorm", norm_eps: float = 1e-6, num_onto_buckets: int = 128, slot_embed: nn.Embedding | None = None, modifier_proj: nn.Linear | None = None) -> None:
         super().__init__()
         if min(d_model, concept_vec_dim, max_entity_slots, num_onto_buckets) < 1:
             raise ValueError("Dimensions and num_onto_buckets must all be >= 1")
@@ -175,25 +179,37 @@ class DynamicConceptEncoder(nn.Module):
             return _L.masked_mean_pool(vecs, mask)
         raise ValueError(f"{name} shape {tuple(vecs.shape)} incompatible with batch {bshape}")
 
-    def encode_prototype(self, onto_vecs: torch.Tensor | None, prop_vecs: torch.Tensor | None, id_vecs: torch.Tensor | None, *, onto_mask: torch.Tensor | None = None, prop_mask: torch.Tensor | None = None) -> torch.Tensor:
+    def encode_prototype(self, onto_vecs: torch.Tensor | None, prop_vecs: torch.Tensor | None, id_vecs: torch.Tensor | None, *, onto_mask: torch.Tensor | None = None, prop_mask: torch.Tensor | None = None, pool_axes: bool | None = None) -> torch.Tensor:
         """Compute `e(c) = Norm(W_onto * mean(onto) + W_prop * mean(prop) + W_id * v_c)`."""
         ref = next((t for t in (id_vecs, onto_mask, prop_mask) if t is not None), None)
         if ref is not None:
             bshape = tuple(ref.shape[:-1])
+        elif onto_vecs is None and prop_vecs is None:
+            raise ValueError("At least one of onto_vecs, prop_vecs, or id_vecs must be provided")
+        elif pool_axes is not None:
+            lead_t = onto_vecs if onto_vecs is not None else prop_vecs
+            assert lead_t is not None
+            if pool_axes and lead_t.ndim < 2:
+                raise ValueError(f"pool_axes=True requires ndim >= 2, got {tuple(lead_t.shape)}")
+            bshape = tuple(lead_t.shape[:-2] if pool_axes else lead_t.shape[:-1])
         elif onto_vecs is not None and prop_vecs is not None:
             ol, pl = tuple(onto_vecs.shape[:-1]), tuple(prop_vecs.shape[:-1])
-            if ol == pl or (len(pl) == len(ol) + 1 and pl[:-1] == ol):
+            if len(pl) == len(ol) + 1 and pl[:-1] == ol:
                 bshape = ol
             elif len(ol) == len(pl) + 1 and ol[:-1] == pl:
                 bshape = pl
-            elif len(ol) == len(pl) >= 1 and ol[:-1] == pl[:-1]:
-                bshape = ol[:-1]
+            elif len(ol) == len(pl) >= 2 and ol[:-1] == pl[:-1]:
+                bshape = ol[:-1]  # consistently pool dim=-2 for 3D+ [..., K, d_c]
+            elif ol == pl:
+                bshape = ol  # preserve 1D [d_c] -> [d] and 2D [B, d_c] -> [B, d]
+            elif len(ol) == len(pl) == 1:
+                bshape = ()  # unbatched [K_o, d_c] + [K_p, d_c] with K_o != K_p
             else:
                 raise ValueError(f"Incompatible onto_vecs {tuple(onto_vecs.shape)} and prop_vecs {tuple(prop_vecs.shape)}")
-        elif (single := onto_vecs if onto_vecs is not None else prop_vecs) is not None:
-            bshape = tuple(single.shape[:-1])
         else:
-            raise ValueError("At least one of onto_vecs, prop_vecs, or id_vecs must be provided")
+            single = onto_vecs if onto_vecs is not None else prop_vecs
+            assert single is not None
+            bshape = tuple(single.shape[:-2] if single.ndim >= 3 else single.shape[:-1])
         o_p = self._pool_component(onto_vecs, onto_mask, bshape, "onto_vecs")
         p_p = self._pool_component(prop_vecs, prop_mask, bshape, "prop_vecs")
         if id_vecs is not None and id_vecs.shape[-1] != self.concept_vec_dim:
@@ -232,7 +248,12 @@ class DynamicConceptEncoder(nn.Module):
             root_rej = _is_rej(root)
             root_ok = root is not None and not root_rej
             onto_type = str(root["onto_type"]).strip().upper() if (root_ok and root and root.get("onto_type")) else None
-            id_vec, has_id = _unpack_embed_ro(root.get("embed") if (root_ok and root) else None, store, self.concept_vec_dim)
+            unpacked = _unpack_embed_ro(root.get("embed") if (root_ok and root) else None, store, self.concept_vec_dim)
+            if unpacked is None:
+                id_vec, has_id = np.zeros((self.concept_vec_dim,), dtype=np.float32), False
+                id_vec.flags.writeable = False
+            else:
+                id_vec, has_id = unpacked
             ancestors, properties, props_seen = [], [], set()
             if not root_rej:
                 neg_props = _rel_dsts(store, concept_id, _G.EdgeType.HAS_PROP.name, include_rels=False, sign=-1)
@@ -327,12 +348,13 @@ class ByteOOVEncoder(nn.Module):
         if surf_bytes.ndim != 3:
             raise ValueError(f"surf_bytes must be 3D [B, L, C_byte], got {tuple(surf_bytes.shape)}")
         bsz, seq_len, c_byte = surf_bytes.shape
-        if surf_mask is not None and surf_mask.shape != (bsz, seq_len):
-            raise ValueError(f"surf_mask shape {tuple(surf_mask.shape)} != ({bsz}, {seq_len})")
         w_dev, w_dt = self.byte_embed.weight.device, self.byte_embed.weight.dtype
+        sm = _L.as_bool_mask(surf_mask, (bsz, seq_len), w_dev, "surf_mask")
         if min(bsz, seq_len, c_byte) == 0:
-            return torch.zeros((bsz, seq_len, self.d_model), device=w_dev, dtype=w_dt)
+            return torch.zeros((bsz, seq_len, self.d_model), device=w_dev, dtype=_L.active_compute_dtype(w_dt, w_dev))
         ids = surf_bytes.to(device=w_dev, dtype=torch.long)
+        if sm is not None:
+            ids = torch.where(sm.unsqueeze(-1), ids, torch.full_like(ids, PAD_ID))
         valid = ids.ne(PAD_ID).reshape(bsz * seq_len, c_byte)
         has_byte = valid.any(dim=-1, keepdim=True)
         hc = self.byte_embed(ids).reshape(bsz * seq_len, c_byte, self.oov_byte_dim).transpose(1, 2)
@@ -344,10 +366,8 @@ class ByteOOVEncoder(nn.Module):
         attn = torch.softmax(scores.masked_fill(~safe, float("-inf")), dim=-1) * valid.to(torch.float32)
         pooled = torch.bmm(attn.unsqueeze(1), h.to(torch.float32)).squeeze(1).to(dtype=h.dtype)
         out = self.out_norm(self.proj(pooled)).reshape(bsz, seq_len, self.d_model)
-        tok_mask = has_byte.reshape(bsz, seq_len)
-        if surf_mask is not None:
-            tok_mask = tok_mask & surf_mask.to(device=out.device, dtype=torch.bool)
-        return out * tok_mask.unsqueeze(-1).to(dtype=out.dtype)
+        tok_mask = has_byte.reshape(bsz, seq_len) if sm is None else (has_byte.reshape(bsz, seq_len) & sm)
+        return _L.zero_masked(out, tok_mask)
 
 
 def compute_effective_depth(encoder_layers: int, reason_sublayers: int, mean_recurrence: float) -> float:
@@ -369,7 +389,7 @@ def init_weights(module: nn.Module, cfg: EffectiveConfig, *, use_mup: bool = Fal
     """Initialize weights with Residual Projection Scaling, optional muP & Delta gate biases."""
     if not math.isfinite(sigma_0) or sigma_0 <= 0.0:
         raise ValueError(f"sigma_0 must be finite and > 0, got {sigma_0}")
-    r_bar = (max(1.0, cfg.hardware.r_max_train / 2.0) if cfg.variant.use_adaptive_recurrence else 1.0) if mean_recurrence is None else float(mean_recurrence)
+    r_bar = (4.0 if cfg.variant.use_adaptive_recurrence else 1.0) if mean_recurrence is None else float(mean_recurrence)
     n_eff = compute_effective_depth(cfg.preset.encoder_layers, cfg.preset.reason_sublayers, r_bar)
     resid_scale, width_mult = 1.0 / math.sqrt(2.0 * max(n_eff, 1.0)), mup_width_mult(cfg.preset.d_model, d_base=d_base)
     counts = dict.fromkeys(("num_linears", "num_embeddings", "num_residual_projs", "num_readout_heads", "num_delta_alpha", "num_delta_beta"), 0.0)
@@ -387,6 +407,10 @@ def init_weights(module: nn.Module, cfg: EffectiveConfig, *, use_mup: bool = Fal
             nn.init.zeros_(b)
 
     for m in module.modules():
+        if _L.should_skip_init(m):
+            for p in m.parameters(recurse=True):
+                _claim(p)
+            continue
         role, dkind = _L.get_init_role(m), _L.get_delta_bias_kind(m)
         if hasattr(m, "mup_logit_scale"):
             sc = (1.0 / width_mult) if use_mup else 1.0
@@ -423,7 +447,8 @@ def init_weights(module: nn.Module, cfg: EffectiveConfig, *, use_mup: bool = Fal
                     nn.init.zeros_(p) if "bias" in pn else nn.init.normal_(p, 0.0, (1.0 / math.sqrt(max(1, p.shape[-1]))) if use_mup else sigma_0)
         elif dkind in delta_vals and isinstance(getattr(m, "bias", None), nn.Parameter) and _claim(m.bias):
             _set_bias(m.bias, dkind)
-    return {"n_eff": n_eff, "mean_recurrence": r_bar, "resid_scale": resid_scale, "width_mult": width_mult, "sigma_0": float(sigma_0), "residual_proj_std": float(sigma_0 * resid_scale), "use_mup": 1.0 if use_mup else 0.0, **counts}
+    resid_proj_std = (resid_scale / math.sqrt(cfg.preset.d_model)) if use_mup else (sigma_0 * resid_scale)
+    return {"n_eff": n_eff, "mean_recurrence": r_bar, "resid_scale": resid_scale, "width_mult": width_mult, "sigma_0": float(sigma_0), "residual_proj_std": float(resid_proj_std), "use_mup": 1.0 if use_mup else 0.0, **counts}
 
 
 def build_mup_lr_multipliers(module: nn.Module, d_model: int, *, d_base: int = 128, use_mup: bool = True) -> dict[str, float]:

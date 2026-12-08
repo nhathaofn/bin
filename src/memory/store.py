@@ -70,7 +70,15 @@ from src.memory.seed_loader import (
     load_seed_dir_impl,
     nfc_recursive,
 )
-from src.utils import is_strict_int, json_dumps, json_loads, normalize_nfc, strip_vi_accents
+from src.utils import (
+    is_strict_int,
+    json_dumps,
+    json_loads,
+    normalize_nfc,
+    require_finite_float,
+    require_strict_int,
+    strip_vi_accents,
+)
 
 SCHEMA_VERSION = 1
 BASE_SCHEMA_MARKER = "-- === BASE_KNOWLEDGE_SCHEMA ==="
@@ -2114,6 +2122,18 @@ class MemoryStore:
         ).fetchall()
         return [_row_to_replay(r) for r in rows]
 
+    def get_replay_item_meta(self, item_id: int) -> dict[str, Any] | None:
+        """Fetch replay item metadata without loading its `teacher_logits` BLOB."""
+        self._ensure_open()
+        iid = require_strict_int(item_id, "item_id")
+        row = self.conn.execute(
+            "SELECT item_id, episode_id, bucket, level, payload_json, surprise_score, "
+            "teacher_logits_shape, teacher_logits_dtype, priority, archived, created_tick "
+            "FROM user_mem.replay_buffer WHERE item_id = ?",
+            (iid,),
+        ).fetchone()
+        return _row_to_replay(row) if row is not None else None
+
     def sample_replay_mix(
         self,
         batch_size: int,
@@ -2123,44 +2143,73 @@ class MemoryStore:
         rng: random.Random | None = None,
         include_archived: bool = False,
         prioritized: bool = True,
+        mix_weights: tuple[float, float, float] | None = None,
     ) -> list[dict[str, Any]]:
-        """Sample a Sleep DER++ replay batch respecting `memory_config.replay_mix` (40/40/20).
+        """Sample a Sleep DER++ replay batch respecting `mix_weights` or `replay_mix` (40/40/20).
 
-        Uses deterministic top-priority selection when both `seed` and `rng` are `None`,
-        or deterministic private-RNG sampling without replacement otherwise (never mutates
-        global RNG state). Shortfalls in any quota backfill from remaining unpicked items.
+        Uses two-phase ID-then-row sampling (never loads unselected `teacher_logits` BLOBs or
+        `payload_json`), deterministic top-priority selection when both `seed` and `rng` are
+        `None`, or private-RNG sampling without replacement otherwise. When `current_level` is
+        specified, strictly excludes future `level > current_level` rows (including backfill).
         """
         self._ensure_open()
-        k = int(batch_size)
-        if k <= 0:
-            return []
-        mix = self.memory_config.replay_mix
-        q_new, q_mw, q_rev = _allocate_quotas(
-            k,
-            (
+        k = require_strict_int(batch_size, "batch_size")
+        lvl = (
+            None
+            if current_level is None
+            else require_strict_int(current_level, "current_level")
+        )
+        if mix_weights is None:
+            mix = self.memory_config.replay_mix
+            weights = (
                 float(mix.new_and_corrections),
                 float(mix.mini_world_current),
                 float(mix.older_levels_review),
-            ),
-        )
+            )
+        else:
+            if len(mix_weights) != 3:
+                raise ValueError(
+                    f"mix_weights must have length 3, got {len(mix_weights)}"
+                )
+            weights = (
+                require_finite_float(mix_weights[0], "mix_weights[0]", minimum=0.0),
+                require_finite_float(mix_weights[1], "mix_weights[1]", minimum=0.0),
+                require_finite_float(mix_weights[2], "mix_weights[2]", minimum=0.0),
+            )
+            if sum(weights) <= 0.0:
+                raise ValueError(
+                    f"mix_weights must have positive sum, got {weights}"
+                )
+        if k <= 0:
+            return []
+        q_new, q_mw, q_rev = _allocate_quotas(k, weights)
         local_rng = rng if rng is not None else (random.Random(seed) if seed is not None else None)
-        arch_sql = "" if include_archived else "WHERE archived = 0"
+        clauses: list[str] = []
+        params: list[Any] = []
+        if not include_archived:
+            clauses.append("archived = 0")
+        if lvl is not None:
+            clauses.append("level <= ?")
+            params.append(lvl)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        # Phase 1: lightweight metadata scan (no teacher_logits BLOB or payload_json).
         all_items = [
-            _row_to_replay(r)
+            dict(r)
             for r in self.conn.execute(
-                f"SELECT * FROM user_mem.replay_buffer {arch_sql} "
-                "ORDER BY priority DESC, item_id DESC"
+                "SELECT item_id, bucket, level, priority, surprise_score "
+                f"FROM user_mem.replay_buffer {where_sql} "
+                "ORDER BY priority DESC, item_id DESC",
+                params,
             ).fetchall()
         ]
         if not all_items:
             return []
 
         pool_new = [it for it in all_items if it["bucket"] in {"new", "correction"}]
-        if current_level is None:
+        if lvl is None:
             pool_mw = [it for it in all_items if it["bucket"] == "mini_world"]
             pool_rev = [it for it in all_items if it["bucket"] == "review"]
         else:
-            lvl = int(current_level)
             pool_mw = [
                 it for it in all_items if it["bucket"] == "mini_world" and int(it["level"]) == lvl
             ]
@@ -2181,12 +2230,57 @@ class MemoryStore:
                 picked.append(it)
 
         if len(picked) < k:
-            rem_pool = [it for it in all_items if int(it["item_id"]) not in picked_ids]
+            rem_pool = [
+                it
+                for it in all_items
+                if int(it["item_id"]) not in picked_ids
+                and (lvl is None or int(it["level"]) <= lvl)
+            ]
             extra = _sample_without_replacement(
                 rem_pool, k - len(picked), rng=local_rng, prioritized=prioritized
             )
             picked.extend(extra)
-        return picked
+
+        selected_ids = [int(it["item_id"]) for it in picked]
+        if not selected_ids:
+            return []
+        # Phase 2: fetch full rows ONLY for selected IDs, preserving exact sampled order.
+        rows_by_id: dict[int, dict[str, Any]] = {}
+        for start in range(0, len(selected_ids), 500):
+            chunk = selected_ids[start : start + 500]
+            ph = ", ".join("?" for _ in chunk)
+            for row in self.conn.execute(
+                f"SELECT * FROM user_mem.replay_buffer WHERE item_id IN ({ph})",
+                chunk,
+            ).fetchall():
+                decoded = _row_to_replay(row)
+                rows_by_id[int(decoded["item_id"])] = decoded
+        return [rows_by_id[iid] for iid in selected_ids if iid in rows_by_id]
+
+    def purge_archived_replay_items(
+        self,
+        *,
+        max_created_tick: int | None = None,
+        bucket: str | None = None,
+    ) -> int:
+        """Delete archived (`archived = 1`) replay rows to reclaim BLOB storage; returns count."""
+        self._ensure_open()
+        clauses: list[str] = ["archived = 1"]
+        params: list[Any] = []
+        if max_created_tick is not None:
+            clauses.append("created_tick <= ?")
+            params.append(require_strict_int(max_created_tick, "max_created_tick"))
+        if bucket is not None:
+            if bucket not in VALID_REPLAY_BUCKETS:
+                raise ValueError(f"Invalid bucket {bucket!r}")
+            clauses.append("bucket = ?")
+            params.append(bucket)
+        with self.transaction():
+            cur = self.conn.execute(
+                f"DELETE FROM user_mem.replay_buffer WHERE {' AND '.join(clauses)}",
+                params,
+            )
+            return int(cur.rowcount)
 
     def archive_replay_items(
         self,

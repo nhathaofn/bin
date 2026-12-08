@@ -23,6 +23,12 @@ from src.env.curriculum.catalogs import (
     DEFAULT_UNKNOWN_RATE,
     DEFAULT_VARIATION_BOUNDS,
 )
+from src.env.curriculum.g3_eval import (
+    AssociativeRecallEpisode,
+    VerifierExample,
+    generate_associative_recall_episode,
+    generate_verifier_dataset,
+)
 from src.env.curriculum.levels import _LevelsMixin
 from src.env.curriculum.mlc import _MLCMixin
 from src.env.curriculum.models import (
@@ -834,107 +840,26 @@ class CurriculumGenerator(_VariationsMixin, _MLCMixin, _LevelsMixin):
             reserved_sigs: set[str] = set()
             used_oov: set[str] = set()
 
-            # ---------------- TRAIN ----------------
-            tr_l13_var = _l13_rate(t_counts)
-            tr_l0_ex, tr_l0_p = self.generate_level_0(
-                int(t_counts.get(0, 0)),
-                split="train",
-                seed=base_seed,
-                reserved_signatures=reserved_sigs,
-                used_oov_words=used_oov,
-                forbidden_combo_keys=held_out_set,
-            )
-            tr_l1_ex, tr_l1_p = self.generate_level_1(
-                int(t_counts.get(1, 0)),
-                split="train",
-                seed=base_seed,
-                variation_rate=tr_l13_var,
-                reserved_signatures=reserved_sigs,
-                forbidden_combo_keys=held_out_set,
-            )
-            tr_l2_ex, tr_l2_p, tr_mlc = self._generate_level_2_from_specs(
-                tr_specs,
-                int(t_counts.get(2, 0)),
-                split="train",
-                seed=base_seed,
-                is_ood=False,
-                include_cross_lingual=True,
-                variation_rate=tr_l13_var,
-                variation_bounds=DEFAULT_VARIATION_BOUNDS,
-                mlc_episode_count=mlc_train_episodes,
-                reserved_signatures=reserved_sigs,
-                used_oov_words=used_oov,
-                forbidden_combo_keys=held_out_set,
-            )
-            tr_l3_ex, tr_l3_p = self.generate_level_3(
-                int(t_counts.get(3, 0)),
-                split="train",
-                seed=base_seed,
-                variation_rate=tr_l13_var,
-                unknown_rate=eff_unk,
-                distractor_count=eff_dist,
-                sync_store=sync_store,
-                reserved_signatures=reserved_sigs,
-                forbidden_combo_keys=held_out_set,
-                include_world_snapshots=eff_snap,
-            )
-            train_split = CurriculumSplit(
-                name="train",
-                examples=tuple(tr_l0_ex + tr_l1_ex + tr_l2_ex + tr_l3_ex),
-                pairs=tuple(tr_l0_p + tr_l1_p + tr_l2_p + tr_l3_p),
-                mlc_episodes=tuple(tr_mlc),
-            )
+            def _build_id_split(
+                name: str, counts: Mapping[int, int], specs: Any, mlc_count: int
+            ) -> CurriculumSplit:
+                vrate = _l13_rate(counts)
+                l0_ex, l0_p = self.generate_level_0(int(counts.get(0, 0)), split=name, seed=base_seed, reserved_signatures=reserved_sigs, used_oov_words=used_oov, forbidden_combo_keys=held_out_set)
+                l1_ex, l1_p = self.generate_level_1(int(counts.get(1, 0)), split=name, seed=base_seed, variation_rate=vrate, reserved_signatures=reserved_sigs, forbidden_combo_keys=held_out_set)
+                l2_ex, l2_p, mlc_ep = self._generate_level_2_from_specs(
+                    specs, int(counts.get(2, 0)), split=name, seed=base_seed, is_ood=False, include_cross_lingual=True,
+                    variation_rate=vrate, variation_bounds=DEFAULT_VARIATION_BOUNDS, mlc_episode_count=mlc_count,
+                    reserved_signatures=reserved_sigs, used_oov_words=used_oov, forbidden_combo_keys=held_out_set,
+                )
+                l3_ex, l3_p = self.generate_level_3(
+                    int(counts.get(3, 0)), split=name, seed=base_seed, variation_rate=vrate, unknown_rate=eff_unk,
+                    distractor_count=eff_dist, sync_store=sync_store, reserved_signatures=reserved_sigs,
+                    forbidden_combo_keys=held_out_set, include_world_snapshots=eff_snap,
+                )
+                return CurriculumSplit(name=name, examples=tuple(l0_ex + l1_ex + l2_ex + l3_ex), pairs=tuple(l0_p + l1_p + l2_p + l3_p), mlc_episodes=tuple(mlc_ep) if mlc_count else ())
 
-            # ---------------- EVAL_ID ----------------
-            eid_l13_var = _l13_rate(e_counts)
-            eid_l0_ex, eid_l0_p = self.generate_level_0(
-                int(e_counts.get(0, 0)),
-                split="eval_id",
-                seed=base_seed,
-                reserved_signatures=reserved_sigs,
-                used_oov_words=used_oov,
-                forbidden_combo_keys=held_out_set,
-            )
-            eid_l1_ex, eid_l1_p = self.generate_level_1(
-                int(e_counts.get(1, 0)),
-                split="eval_id",
-                seed=base_seed,
-                variation_rate=eid_l13_var,
-                reserved_signatures=reserved_sigs,
-                forbidden_combo_keys=held_out_set,
-            )
-            eid_l2_ex, eid_l2_p, _ = self._generate_level_2_from_specs(
-                eid_specs,
-                int(e_counts.get(2, 0)),
-                split="eval_id",
-                seed=base_seed,
-                is_ood=False,
-                include_cross_lingual=True,
-                variation_rate=eid_l13_var,
-                variation_bounds=DEFAULT_VARIATION_BOUNDS,
-                mlc_episode_count=0,
-                reserved_signatures=reserved_sigs,
-                used_oov_words=used_oov,
-                forbidden_combo_keys=held_out_set,
-            )
-            eid_l3_ex, eid_l3_p = self.generate_level_3(
-                int(e_counts.get(3, 0)),
-                split="eval_id",
-                seed=base_seed,
-                variation_rate=eid_l13_var,
-                unknown_rate=eff_unk,
-                distractor_count=eff_dist,
-                sync_store=sync_store,
-                reserved_signatures=reserved_sigs,
-                forbidden_combo_keys=held_out_set,
-                include_world_snapshots=eff_snap,
-            )
-            eval_id_split = CurriculumSplit(
-                name="eval_id",
-                examples=tuple(eid_l0_ex + eid_l1_ex + eid_l2_ex + eid_l3_ex),
-                pairs=tuple(eid_l0_p + eid_l1_p + eid_l2_p + eid_l3_p),
-                mlc_episodes=(),
-            )
+            train_split = _build_id_split("train", t_counts, tr_specs, mlc_train_episodes)
+            eval_id_split = _build_id_split("eval_id", e_counts, eid_specs, 0)
 
             # Restrict eval_ood specs to atoms in train and triples absent from train/eval_id
             train_atoms = train_split.atomic_concepts
@@ -1016,4 +941,29 @@ class CurriculumGenerator(_VariationsMixin, _MLCMixin, _LevelsMixin):
             held_out_combo_keys=frozenset(sp.combo_key for sp in ood_specs),
             calibration_combo_keys=frozenset(sp.combo_key for sp in cal_specs),
             audit=audit,
+        )
+
+    def generate_associative_recall(
+        self, *, num_turns: int = 80, num_queries: int = 8, lang: Lang = Lang.EN,
+        cross_lingual: bool = False, seed: int | None = None,
+        include_world_snapshots: bool | None = None, allow_short_debug: bool = False,
+    ) -> AssociativeRecallEpisode:
+        """Delegate Gate G3 50–200 turn associative recall rollout with this generator's store."""
+        snap = self.include_world_snapshots if include_world_snapshots is None else bool(include_world_snapshots)
+        return generate_associative_recall_episode(
+            num_turns=num_turns, num_queries=num_queries, lang=lang, cross_lingual=cross_lingual,
+            seed=self.seed if seed is None else int(seed), include_world_snapshots=snap,
+            store=self.store, model_config=self.model_config, allow_short_debug=allow_short_debug,
+        )
+
+    def generate_verifier_examples(
+        self, *, num_positive: int = 16, num_unknown: int = 12, num_contradiction: int = 16,
+        num_ungrounded: int = 16, seed: int | None = None,
+        langs: tuple[Lang, ...] = (Lang.EN, Lang.VI), shuffle: bool = True,
+    ) -> list[VerifierExample]:
+        """Delegate Gate G3 balanced Verifier dataset generation with this generator's store."""
+        return generate_verifier_dataset(
+            num_positive=num_positive, num_unknown=num_unknown, num_contradiction=num_contradiction,
+            num_ungrounded=num_ungrounded, seed=self.seed if seed is None else int(seed),
+            langs=langs, store=self.store, model_config=self.model_config, shuffle=shuffle,
         )

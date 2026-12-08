@@ -16,6 +16,7 @@ import json
 import re
 import threading
 import weakref
+from collections import OrderedDict
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -191,27 +192,101 @@ _POS_ALIASES: dict[str, str] = {
 # ---------------------------------------------------------------------------
 
 
+DEFAULT_LEXICON_CACHE_MAXSIZE: int = 2048
+
+
+class _BoundedCache[K, V](OrderedDict[K, V]):
+    """LRU-bounded ``dict`` subclass capping memory growth on unbounded OOV lookups."""
+
+    __slots__ = ("max_entries",)
+
+    def __init__(self, max_entries: int = DEFAULT_LEXICON_CACHE_MAXSIZE) -> None:
+        if isinstance(max_entries, bool) or not isinstance(max_entries, int) or max_entries < 1:
+            raise ValueError(f"max_entries must be a positive int, got {max_entries!r}")
+        super().__init__()
+        self.max_entries = max_entries
+
+    def __getitem__(self, key: K) -> V:
+        val = super().__getitem__(key)
+        self.move_to_end(key)
+        return val
+
+    def get(self, key: K, default: Any = None) -> Any:
+        if key in self:
+            val = super().__getitem__(key)
+            self.move_to_end(key)
+            return val
+        return default
+
+    def __setitem__(self, key: K, value: V) -> None:
+        super().__setitem__(key, value)
+        self.move_to_end(key)
+        while len(self) > self.max_entries:
+            self.popitem(last=False)
+
+    def set(self, key: K, value: V) -> None:
+        self[key] = value
+
+    def resize(self, max_entries: int) -> None:
+        if isinstance(max_entries, bool) or not isinstance(max_entries, int) or max_entries < 1:
+            raise ValueError(f"max_entries must be a positive int, got {max_entries!r}")
+        self.max_entries = max_entries
+        while len(self) > self.max_entries:
+            self.popitem(last=False)
+
+
 @dataclass(slots=True)
 class StoreReadCache:
     """In-memory lookup cache bound to a store's ``knowledge_epoch`` stamp."""
 
     epoch: Any
+    max_entries: int = DEFAULT_LEXICON_CACHE_MAXSIZE
     wrappers_sorted: dict[str, tuple[dict[str, Any], ...]] = field(default_factory=dict)
     wrappers_by_id: dict[str, dict[str, dict[str, Any]]] = field(default_factory=dict)
     wrappers_by_prio: dict[str, tuple[tuple[dict[str, Any], frozenset[str]], ...]] = field(
         default_factory=dict
     )
-    en_lexicon: dict[tuple[str, bool], tuple[dict[str, Any], ...]] = field(default_factory=dict)
-    vi_lexicon_exact: dict[str, tuple[dict[str, Any], ...]] = field(default_factory=dict)
-    vi_lexicon_noacc: dict[str, tuple[dict[str, Any], ...]] = field(default_factory=dict)
-    irreg_lemma: dict[str, tuple[tuple[str, str, str], ...]] = field(default_factory=dict)
-    irreg_inflected: dict[tuple[str, str, str], str | None] = field(default_factory=dict)
-    surface_rows: dict[tuple[str, str, str | None], tuple[dict[str, Any], ...]] = field(
-        default_factory=dict
+    en_lexicon: _BoundedCache[tuple[str, bool], tuple[dict[str, Any], ...]] = field(
+        default_factory=_BoundedCache
     )
-    concepts: dict[str, dict[str, Any] | None] = field(default_factory=dict)
+    vi_lexicon_exact: _BoundedCache[str, tuple[dict[str, Any], ...]] = field(
+        default_factory=_BoundedCache
+    )
+    vi_lexicon_noacc: _BoundedCache[str, tuple[dict[str, Any], ...]] = field(
+        default_factory=_BoundedCache
+    )
+    irreg_lemma: _BoundedCache[str, tuple[tuple[str, str, str], ...]] = field(
+        default_factory=_BoundedCache
+    )
+    irreg_inflected: _BoundedCache[tuple[str, str, str], str | None] = field(
+        default_factory=_BoundedCache
+    )
+    surface_rows: _BoundedCache[tuple[str, str, str | None], tuple[dict[str, Any], ...]] = field(
+        default_factory=_BoundedCache
+    )
+    concepts: _BoundedCache[str, dict[str, Any] | None] = field(default_factory=_BoundedCache)
     constructions: dict[tuple[str, str], tuple[Any, ...]] = field(default_factory=dict)
     construction_by_id: dict[str, dict[str, Any] | None] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        self.set_max_entries(self.max_entries)
+
+    def set_max_entries(self, max_entries: int) -> None:
+        """Update the per-bucket LRU cap on all bounded lexicon/concept tables."""
+        if isinstance(max_entries, bool) or not isinstance(max_entries, int) or max_entries < 1:
+            raise ValueError(f"max_entries must be a positive int, got {max_entries!r}")
+        self.max_entries = max_entries
+        for bucket in (
+            self.en_lexicon,
+            self.vi_lexicon_exact,
+            self.vi_lexicon_noacc,
+            self.irreg_lemma,
+            self.irreg_inflected,
+            self.surface_rows,
+            self.concepts,
+        ):
+            if isinstance(bucket, _BoundedCache):
+                bucket.resize(max_entries)
 
     def reset(self, new_epoch: Any) -> None:
         self.epoch = new_epoch
@@ -233,12 +308,14 @@ _STORE_CACHES: weakref.WeakKeyDictionary[Any, StoreReadCache] = weakref.WeakKeyD
 _PINNED_CACHE = threading.local()
 
 
-def get_store_cache(store: Any) -> StoreReadCache | None:
+def get_store_cache(store: Any, *, max_entries: int | None = None) -> StoreReadCache | None:
     """Return the active epoch-matched cache for *store*, or ``None`` if uncached/untracked."""
     if store is None:
         return None
     pinned = getattr(_PINNED_CACHE, "entry", None)
     if pinned is not None and pinned[0] is store:
+        if max_entries is not None and pinned[1] is not None:
+            pinned[1].set_max_entries(max_entries)
         return pinned[1]
     epoch = getattr(store, "knowledge_epoch", None)
     if epoch is None:
@@ -248,7 +325,8 @@ def get_store_cache(store: Any) -> StoreReadCache | None:
     except TypeError:
         return None
     if cache is None:
-        cache = StoreReadCache(epoch=epoch)
+        cap = DEFAULT_LEXICON_CACHE_MAXSIZE if max_entries is None else max_entries
+        cache = StoreReadCache(epoch=epoch, max_entries=cap)
         try:
             _STORE_CACHES[store] = cache
         except TypeError:
@@ -256,6 +334,8 @@ def get_store_cache(store: Any) -> StoreReadCache | None:
         return cache
     if cache.epoch != epoch:
         cache.reset(epoch)
+    if max_entries is not None:
+        cache.set_max_entries(max_entries)
     return cache
 
 
@@ -1489,6 +1569,7 @@ def render_embedded_clause(realizer_obj: Any, store: MemoryStore, frame: Semanti
 
 
 __all__ = [
+    "DEFAULT_LEXICON_CACHE_MAXSIZE",
     "FUNCTION_POS",
     "FUNCTION_TAG_TO_PARTICLE_ID",
     "ParsedConstruction",
