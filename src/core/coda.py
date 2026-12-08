@@ -1,0 +1,611 @@
+"""Coda output modules: unified closed output vocab, XGrammar-style schema mask,
+VerifierHead, causal Pointer-Generator decoder, and procedural ConstructionScorer.
+
+Implements `docs/AI_RESEARCH_FOUNDATIONS.md` §4.2, §4.3(9), §4.4(8), and §4.6.
+All closed-class vocabulary sizes are derived dynamically from `closed_vocab_sizes()`.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any, NamedTuple
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from src.config import EffectiveConfig, ModelConfig, VerifierThresholds
+from src.core.layers import (
+    QKNorm,
+    SwiGLU,
+    build_norm,
+    ensure_effective_config,
+    mark_hidden_linear,
+    mark_readout_head,
+    mark_residual_proj,
+    masked_mean_pool,
+)
+from src.representation.graph import (
+    MODIFIER_FLAG_BITS,
+    BinGraph,
+    Domain,
+    EdgeType,
+    Intent,
+    Lang,
+    NodeKind,
+    PosTag,
+    closed_vocab_sizes,
+)
+
+__all__ = [
+    "ClosedOutputVocab", "CodaDecoderLayer", "CodaOutput", "ConstructionScorer",
+    "PointerGeneratorCoda", "VerifierDecision", "VerifierHead", "VerifierOutput",
+    "build_grammar_mask", "default_graph_phases",
+]
+
+_SPECIAL_TOKENS: tuple[str, ...] = ("PAD", "BOS", "EOS", "SEP", "COPY_SLOT_MARKER")
+_DEFAULT_CX_FEAT_DIM = 8
+
+
+def _as_bool_mask(
+    mask: torch.Tensor | None, expected: tuple[int, ...], device: torch.device, name: str
+) -> torch.Tensor | None:
+    if mask is None:
+        return None
+    if tuple(mask.shape) != expected:
+        raise ValueError(f"{name} expected shape {expected}, got {tuple(mask.shape)}")
+    if mask.dtype.is_floating_point or mask.dtype.is_complex:
+        raise ValueError(f"{name} must be bool/int mask, got dtype {mask.dtype}")
+    return mask.to(device=device, dtype=torch.bool)
+
+
+def _zero_masked(x: torch.Tensor, mask: torch.Tensor | None) -> torch.Tensor:
+    return x if mask is None else torch.where(mask.unsqueeze(-1), x, torch.zeros_like(x))
+
+
+def _safe_softmax_f32(logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    finite = torch.isfinite(logits)
+    has_valid = finite.any(dim=-1, keepdim=True)
+    return F.softmax(torch.where(has_valid, logits, torch.zeros_like(logits)), dim=-1) * finite.float(), has_valid
+
+
+def _linear_f32(x_f32: torch.Tensor, layer: nn.Linear, scale: float = 1.0) -> torch.Tensor:
+    bias = layer.bias.float() if layer.bias is not None else None
+    out = F.linear(x_f32, layer.weight.float(), bias)
+    return out * scale if scale != 1.0 else out
+
+
+class ClosedOutputVocab:
+    """Deterministic unified closed-class output vocabulary derived from ``closed_vocab_sizes()``."""
+
+    def __init__(self) -> None:
+        sizes = closed_vocab_sizes()
+        self.source_sizes: dict[str, int] = dict(sizes)
+        tokens: list[str] = list(_SPECIAL_TOKENS)
+        self.pad_id, self.bos_id, self.eos_id, self.sep_id, self.copy_slot_marker_id = 0, 1, 2, 3, 4
+        self.special_slice = slice(0, len(_SPECIAL_TOKENS))
+
+        def _add(prefix: str, names: Sequence[str], expected: int) -> slice:
+            start = len(tokens)
+            if len(names) != expected:
+                raise RuntimeError(f"{prefix} count {len(names)} != closed_vocab_sizes {expected}")
+            tokens.extend(f"{prefix}:{n}" for n in names)
+            return slice(start, len(tokens))
+
+        self.domain_slice = _add("DOMAIN", [m.name for m in Domain], sizes["Domain"])
+        self.lang_slice = _add("LANG", [m.name for m in Lang], sizes["Lang"])
+        self.intent_slice = _add("INTENT", [m.name for m in Intent], sizes["Intent"])
+        self.node_kind_slice = _add("NODE_KIND", [m.name for m in NodeKind], sizes["NodeKind"])
+        self.edge_type_slice = _add("EDGE_TYPE", [m.name for m in EdgeType], sizes["EdgeType"])
+        self.modifier_slice = _add("MOD", [m.name or f"BIT_{i}" for i, m in enumerate(MODIFIER_FLAG_BITS)], sizes["ModifierFlag"])
+        self.pos_slice = _add("POS", [m.name for m in PosTag], sizes["PosTag"])
+        self.id_to_token: tuple[str, ...] = tuple(tokens)
+        self.token_to_id: dict[str, int] = {tok: idx for idx, tok in enumerate(self.id_to_token)}
+        self.vocab_size: int = len(self.id_to_token)
+
+    def encode_token(self, token: str) -> int:
+        if token not in self.token_to_id:
+            raise KeyError(f"Unknown closed output token: {token!r}")
+        return self.token_to_id[token]
+
+    def decode_token(self, token_id: int) -> str:
+        if not (0 <= token_id < self.vocab_size):
+            raise IndexError(f"token_id {token_id} out of range [0, {self.vocab_size})")
+        return self.id_to_token[token_id]
+
+    def encode_enum(self, value: Domain | Lang | Intent | NodeKind | EdgeType | PosTag) -> int:
+        for enum_cls, sl in (
+            (Domain, self.domain_slice), (Lang, self.lang_slice), (Intent, self.intent_slice),
+            (NodeKind, self.node_kind_slice), (EdgeType, self.edge_type_slice), (PosTag, self.pos_slice),
+        ):
+            if isinstance(value, enum_cls):
+                return sl.start + int(value)
+        raise TypeError(f"Unsupported closed-vocab enum type: {type(value).__name__}")
+
+    def encode_modifier_bit(self, bit_index: int) -> int:
+        n_bits = self.source_sizes["ModifierFlag"]
+        if not (0 <= bit_index < n_bits):
+            raise IndexError(f"Modifier bit index {bit_index} out of range [0, {n_bits})")
+        return self.modifier_slice.start + int(bit_index)
+
+    def decode_enum(self, token_id: int) -> tuple[str, Any]:
+        if not (0 <= token_id < self.vocab_size):
+            raise IndexError(f"token_id {token_id} out of range [0, {self.vocab_size})")
+        if token_id < self.special_slice.stop:
+            return ("SPECIAL", self.id_to_token[token_id])
+        for label, sl, enum_cls in (
+            ("DOMAIN", self.domain_slice, Domain), ("LANG", self.lang_slice, Lang),
+            ("INTENT", self.intent_slice, Intent), ("NODE_KIND", self.node_kind_slice, NodeKind),
+            ("EDGE_TYPE", self.edge_type_slice, EdgeType),
+        ):
+            if token_id < sl.stop:
+                return (label, enum_cls(token_id - sl.start))
+        if token_id < self.modifier_slice.stop:
+            return ("MOD", MODIFIER_FLAG_BITS[token_id - self.modifier_slice.start])
+        return ("POS", PosTag(token_id - self.pos_slice.start))
+
+    def encode_graph_sequence(self, graph: BinGraph, *, add_bos: bool = True, add_eos: bool = True) -> tuple[list[int], list[str]]:
+        ids: list[int] = [self.bos_id] if add_bos else []
+        phases: list[str] = ["BOS"] if add_bos else []
+        ids.extend([self.encode_enum(graph.intent), self.encode_enum(graph.target_lang or Lang.UNKNOWN)])
+        phases.extend(["INTENT", "TARGET_LANG"])
+        for node in graph.nodes:
+            ids.extend([self.encode_enum(node.kind), self.copy_slot_marker_id])
+            phases.extend(["NODE_KIND_OR_EOS", "PTR_SLOT"])
+        ids.append(self.sep_id)
+        phases.append("NODE_KIND_OR_EOS")
+        for edge in graph.edges:
+            ids.extend([self.encode_enum(edge.edge_type), self.copy_slot_marker_id, self.copy_slot_marker_id])
+            phases.extend(["EDGE_TYPE_OR_EOS", "PTR_SRC", "PTR_DST"])
+        if add_eos:
+            ids.append(self.eos_id)
+            phases.append("EDGE_TYPE_OR_EOS")
+        return ids, phases
+
+
+def default_graph_phases(seq_len: int) -> list[str]:
+    if seq_len < 0:
+        raise ValueError(f"seq_len must be >= 0, got {seq_len}")
+    head = ("INTENT", "TARGET_LANG", "NODE_KIND_OR_EOS", "PTR_SLOT")
+    tail = ("EDGE_TYPE_OR_EOS", "PTR_SRC", "PTR_DST")
+    return [head[i] if i < len(head) else tail[(i - len(head)) % len(tail)] for i in range(seq_len)]
+
+
+def _allow_phase(vocab: ClosedOutputVocab, phase: str, v_row: torch.Tensor, p_row: torch.Tensor, num_slots: int, num_ext: int) -> None:
+    key, total_ptr = phase.strip().upper(), num_slots + num_ext
+    simple = {"BOS": vocab.bos_id, "EOS": vocab.eos_id, "SEP": vocab.sep_id}
+    slices = {"DOMAIN": vocab.domain_slice, "INTENT": vocab.intent_slice, "TARGET_LANG": vocab.lang_slice, "LANG": vocab.lang_slice, "POS": vocab.pos_slice}
+    if key in simple:
+        v_row[simple[key]] = 0.0
+    elif key in slices:
+        v_row[slices[key]] = 0.0
+    elif key in {"NODE_KIND", "NODE_KIND_OR_EOS", "NODE_KIND/EOS"}:
+        v_row[vocab.node_kind_slice] = 0.0
+        v_row[vocab.node_kind_slice.start + int(NodeKind.PAD)] = float("-inf")
+        if key != "NODE_KIND":
+            v_row[vocab.eos_id] = v_row[vocab.sep_id] = 0.0
+    elif key in {"MODIFIER", "MODIFIER_OR_SEP", "MODIFIER/EOS"}:
+        v_row[vocab.modifier_slice] = 0.0
+        if key != "MODIFIER":
+            v_row[vocab.sep_id] = v_row[vocab.eos_id] = 0.0
+    elif key in {"EDGE_TYPE", "EDGE_TYPE_OR_EOS", "EDGE_TYPE/EOS"}:
+        v_row[vocab.edge_type_slice] = 0.0
+        v_row[vocab.edge_type_slice.start + int(EdgeType.NO_EDGE)] = float("-inf")
+        if key != "EDGE_TYPE":
+            v_row[vocab.eos_id] = v_row[vocab.sep_id] = 0.0
+    elif key in {"PTR_SLOT", "PTR_ANY", "PTR_NODE", "PTR_SRC", "PTR_DST", "PTR_EXT"}:
+        v_row[vocab.copy_slot_marker_id] = 0.0
+        if key in {"PTR_SLOT", "PTR_ANY"} and total_ptr > 0:
+            p_row[:total_ptr] = 0.0
+        elif key in {"PTR_NODE", "PTR_SRC", "PTR_DST"} and num_slots > 0:
+            p_row[:num_slots] = 0.0
+        elif key == "PTR_EXT" and num_ext > 0:
+            p_row[num_slots:total_ptr] = 0.0
+    elif key in {"FREE", "ANY"}:
+        v_row[:] = 0.0
+        v_row[vocab.pad_id] = float("-inf")
+        if total_ptr > 0:
+            p_row[:total_ptr] = 0.0
+    else:
+        raise ValueError(f"Unknown Coda grammar phase: {phase!r}")
+
+
+def build_grammar_mask(
+    vocab: ClosedOutputVocab, phases: Sequence[str] | Sequence[Sequence[str]], num_slots: int, *,
+    num_ext: int = 0, node_mask: torch.Tensor | None = None, ext_mask: torch.Tensor | None = None,
+    batch_size: int | None = None, device: torch.device | str | None = None, dtype: torch.dtype = torch.float32,
+    extra_vocab_mask: torch.Tensor | None = None, extra_ptr_mask: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Build XGrammar-style ``(vocab_mask [B, T, V], ptr_mask [B, T, M+K])`` in ``{0.0, -inf}``."""
+    if num_slots < 0 or num_ext < 0:
+        raise ValueError(f"num_slots and num_ext must be >= 0, got {(num_slots, num_ext)}")
+    if len(phases) > 0 and not isinstance(phases[0], str):
+        batched: list[list[str]] = [list(s) for s in phases]  # type: ignore[arg-type]
+        bsz, t_out = len(batched), len(batched[0])
+        if any(len(s) != t_out for s in batched):
+            raise ValueError("All batched phase sequences must have equal length T_out")
+    else:
+        single = list(phases)  # type: ignore[arg-type]
+        t_out = len(single)
+        bsz = int(batch_size if batch_size is not None else (node_mask.shape[0] if node_mask is not None else (ext_mask.shape[0] if ext_mask is not None else 1)))
+        batched = [single for _ in range(bsz)]
+    if batch_size is not None and int(batch_size) != bsz:
+        raise ValueError(f"batch_size={batch_size} mismatches inferred batch {bsz}")
+
+    dev = torch.device(device) if device is not None else (node_mask.device if node_mask is not None else (ext_mask.device if ext_mask is not None else torch.device("cpu")))
+    total_ptr = int(num_slots) + int(num_ext)
+    v_mask = torch.full((bsz, t_out, vocab.vocab_size), float("-inf"), device=dev, dtype=dtype)
+    p_mask = torch.full((bsz, t_out, total_ptr), float("-inf"), device=dev, dtype=dtype)
+    for b in range(bsz):
+        for t, phase in enumerate(batched[b]):
+            _allow_phase(vocab, phase, v_mask[b, t], p_mask[b, t], num_slots, num_ext)
+    if node_mask is not None and num_slots > 0:
+        nm_b = _as_bool_mask(node_mask, (bsz, num_slots), dev, "node_mask")
+        assert nm_b is not None
+        p_mask[:, :, :num_slots] = p_mask[:, :, :num_slots].masked_fill(~nm_b.unsqueeze(1), float("-inf"))
+    if ext_mask is not None and num_ext > 0:
+        em_b = _as_bool_mask(ext_mask, (bsz, num_ext), dev, "ext_mask")
+        assert em_b is not None
+        p_mask[:, :, num_slots:total_ptr] = p_mask[:, :, num_slots:total_ptr].masked_fill(~em_b.unsqueeze(1), float("-inf"))
+    if extra_vocab_mask is not None:
+        ev = extra_vocab_mask.to(device=dev)
+        v_mask = v_mask.masked_fill(~ev, float("-inf")) if ev.dtype == torch.bool else (v_mask + ev.to(dtype=dtype))
+    if extra_ptr_mask is not None and total_ptr > 0:
+        ep = extra_ptr_mask.to(device=dev)
+        p_mask = p_mask.masked_fill(~ep, float("-inf")) if ep.dtype == torch.bool else (p_mask + ep.to(dtype=dtype))
+    if t_out > 0:
+        empty_v = ~torch.isfinite(v_mask).any(dim=-1)
+        if bool(empty_v.any().item()):
+            v_mask[:, :, vocab.eos_id] = torch.where(empty_v, torch.zeros((bsz, t_out), device=dev, dtype=dtype), v_mask[:, :, vocab.eos_id])
+    return v_mask, p_mask
+
+
+class VerifierDecision(NamedTuple):
+    action: str  # "answer" | "abstain" | "clarify"
+    conformal_set_size: int
+
+
+@dataclass(frozen=True)
+class VerifierOutput:
+    probs: torch.Tensor  # [B, 3] float32 (p_known, p_consistent, p_grounded)
+    logits: torch.Tensor  # [B, 3] float32
+    p_known: torch.Tensor  # [B]
+    p_consistent: torch.Tensor  # [B]
+    p_grounded: torch.Tensor  # [B]
+
+
+class VerifierHead(nn.Module):
+    """Compact 2-layer MLP (``2d -> d//2 -> 3``) predicting ``(p_known, p_consistent, p_grounded)``."""
+
+    def __init__(self, d_model: int, *, hidden_dim: int | None = None) -> None:
+        super().__init__()
+        if d_model < 2:
+            raise ValueError(f"d_model must be >= 2, got {d_model}")
+        self.d_model = int(d_model)
+        self.hidden_dim = max(1, self.d_model // 2) if hidden_dim is None else int(hidden_dim)
+        self.mup_logit_scale: float = 1.0
+        self.fc1 = mark_hidden_linear(nn.Linear(2 * self.d_model, self.hidden_dim, bias=True))
+        self.fc2 = mark_readout_head(nn.Linear(self.hidden_dim, 3, bias=True))
+
+    def forward(self, z_r: torch.Tensor, y_r: torch.Tensor, node_mask: torch.Tensor | None = None) -> VerifierOutput:
+        with torch.amp.autocast(device_type=z_r.device.type, enabled=False):
+            if z_r.ndim == 3:
+                nm = _as_bool_mask(node_mask, (z_r.shape[0], z_r.shape[1]), z_r.device, "node_mask")
+                z_p, y_p = masked_mean_pool(z_r.float(), nm), masked_mean_pool(y_r.float(), nm)
+            elif z_r.ndim == 2 and y_r.ndim == 2:
+                z_p, y_p = z_r.float(), y_r.float()
+            else:
+                raise ValueError(f"Expected [B, M, d] or [B, d], got {tuple(z_r.shape)} and {tuple(y_r.shape)}")
+            logits = _linear_f32(F.silu(_linear_f32(torch.cat([z_p, y_p], dim=-1), self.fc1)), self.fc2, float(self.mup_logit_scale))
+            probs = torch.sigmoid(logits)
+        return VerifierOutput(probs, logits, probs[:, 0], probs[:, 1], probs[:, 2])
+
+    @staticmethod
+    def decide_action(
+        p_ver: torch.Tensor | Sequence[float], thresholds: VerifierThresholds,
+        conformal_q_hat: float | None = None, *, candidate_probs: torch.Tensor | Sequence[float] | None = None,
+    ) -> VerifierDecision:
+        vals = p_ver.detach().float().reshape(-1).tolist() if isinstance(p_ver, torch.Tensor) else [float(v) for v in p_ver]
+        if len(vals) != 3:
+            raise ValueError(f"Expected 3 verifier probabilities, got {len(vals)}")
+        p_known, p_consistent, p_grounded = vals
+        if conformal_q_hat is not None:
+            q_hat = float(conformal_q_hat)
+            if candidate_probs is not None:
+                cp = candidate_probs.detach().float().reshape(-1).tolist() if isinstance(candidate_probs, torch.Tensor) else [float(x) for x in candidate_probs]
+                set_size = sum(1 for p in cp if (1.0 - p) <= q_hat)
+            else:
+                in_k, in_u = (1.0 - p_known) <= q_hat, p_known <= q_hat
+                set_size = 2 if (in_k and in_u) else (1 if in_k else 0)
+            if set_size == 0:
+                return VerifierDecision("abstain", 0)
+            if set_size > 1:
+                return VerifierDecision("clarify", set_size)
+        elif p_known < thresholds.p_known_min:
+            return VerifierDecision("abstain", 0)
+        if p_consistent < thresholds.p_consistent_min:
+            return VerifierDecision("clarify", 2)
+        if p_grounded < thresholds.p_grounded_min:
+            return VerifierDecision("abstain", 0)
+        return VerifierDecision("answer", 1)
+
+
+class _CodaAttention(nn.Module):
+    def __init__(
+        self, d_model: int, n_heads: int, *, qk_norm: bool = True,
+        norm_type: str = "rmsnorm", norm_eps: float = 1e-6, dropout: float = 0.0,
+    ) -> None:
+        super().__init__()
+        self.d_model, self.n_heads, self.d_head = int(d_model), int(n_heads), int(d_model) // int(n_heads)
+        self.scale, self.dropout = 1.0 / math.sqrt(self.d_head), float(dropout)
+        self.w_q = mark_hidden_linear(nn.Linear(self.d_model, self.d_model, bias=False))
+        self.w_k = mark_hidden_linear(nn.Linear(self.d_model, self.d_model, bias=False))
+        self.w_v = mark_hidden_linear(nn.Linear(self.d_model, self.d_model, bias=False))
+        self.w_o = mark_residual_proj(nn.Linear(self.d_model, self.d_model, bias=False))
+        self.qk_norm = QKNorm(self.d_head, eps=norm_eps, norm_type=norm_type) if qk_norm else None
+
+    def forward(
+        self, q_in: torch.Tensor, kv_in: torch.Tensor, *, key_mask: torch.Tensor | None = None, causal: bool = False
+    ) -> torch.Tensor:
+        bsz, t_q, _ = q_in.shape
+        t_k = kv_in.shape[1]
+        if t_q == 0 or t_k == 0:
+            return q_in * 0.0 if q_in.requires_grad else torch.zeros_like(q_in)
+        kv_s = _zero_masked(kv_in, key_mask)
+        q = self.w_q(q_in).view(bsz, t_q, self.n_heads, self.d_head).transpose(1, 2)
+        k = self.w_k(kv_s).view(bsz, t_k, self.n_heads, self.d_head).transpose(1, 2)
+        v = self.w_v(kv_s).view(bsz, t_k, self.n_heads, self.d_head).transpose(1, 2)
+        if self.qk_norm is not None:
+            q, k = self.qk_norm(q, k)
+        with torch.amp.autocast(device_type=q_in.device.type, enabled=False):
+            scores = torch.matmul(q.float(), k.float().transpose(-2, -1)) * self.scale
+            if causal:
+                future = torch.triu(torch.ones((t_q, t_k), device=q_in.device, dtype=torch.bool), diagonal=1)
+                scores = scores.masked_fill(future[None, None, :, :], float("-inf"))
+            if key_mask is not None:
+                scores = scores.masked_fill(~key_mask[:, None, None, :], float("-inf"))
+            weights, _ = _safe_softmax_f32(scores)
+            if self.dropout > 0.0 and self.training:
+                weights = F.dropout(weights, p=self.dropout, training=True)
+            ctx = torch.matmul(weights, v.float())
+        return self.w_o(ctx.transpose(1, 2).contiguous().view(bsz, t_q, self.d_model).to(dtype=q_in.dtype))
+
+
+class CodaDecoderLayer(nn.Module):
+    """Causal Pre-Norm decoder layer cross-attending over ``C = [Y_R ; M_ext]``."""
+
+    def __init__(
+        self, d_model: int, n_heads: int, d_ff: int, *, d_ff_override: int | None = None,
+        qk_norm: bool = True, norm_type: str = "rmsnorm", norm_eps: float = 1e-6, dropout: float = 0.0,
+    ) -> None:
+        super().__init__()
+        eff_ff = int(d_ff if d_ff_override is None else d_ff_override)
+        self.norm_self = build_norm(norm_type, d_model, eps=norm_eps)
+        self.self_attn = _CodaAttention(d_model, n_heads, qk_norm=qk_norm, norm_type=norm_type, norm_eps=norm_eps, dropout=dropout)
+        self.norm_cross = build_norm(norm_type, d_model, eps=norm_eps)
+        self.cross_attn = _CodaAttention(d_model, n_heads, qk_norm=qk_norm, norm_type=norm_type, norm_eps=norm_eps, dropout=dropout)
+        self.norm_ffn = build_norm(norm_type, d_model, eps=norm_eps)
+        self.ffn = SwiGLU(d_model, eff_ff, dropout=dropout)
+
+    def forward(
+        self, x: torch.Tensor, context: torch.Tensor, *, tgt_mask: torch.Tensor | None = None, context_mask: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        x = _zero_masked(x, tgt_mask)
+        hs = self.norm_self(x)
+        x = x + self.self_attn(hs, hs, key_mask=tgt_mask, causal=True)
+        x = x + self.cross_attn(self.norm_cross(x), context, key_mask=context_mask, causal=False)
+        return _zero_masked(x + self.ffn(self.norm_ffn(x)), tgt_mask)
+
+
+@dataclass(frozen=True)
+class CodaOutput:
+    """Outputs of :class:`PointerGeneratorCoda` in ``float32`` (§4.2 & §4.3(9))."""
+
+    logits_vocab: torch.Tensor  # [B, T_out, V_closed] float32
+    logits_ptr: torch.Tensor  # [B, T_out, M+K] float32
+    g_copy: torch.Tensor  # [B, T_out, 1] float32 in (0, 1)
+    probs_combined: torch.Tensor  # [B, T_out, V_closed + M + K] float32
+    decoder_hidden: torch.Tensor  # [B, T_out, d]
+    intent_logits: torch.Tensor  # [B, len(Intent)] float32
+    node_kind_logits: torch.Tensor  # [B, M, len(NodeKind)] float32
+    node_mod_logits: torch.Tensor  # [B, M, NUM_MODIFIER_BITS] float32
+    query_slot_logits: torch.Tensor  # [B, M] float32
+    edge_logits: torch.Tensor  # [B, M, M, len(EdgeType)] float32
+
+
+class PointerGeneratorCoda(nn.Module):
+    """Grammar-constrained Pointer-Generator decoder + direct ``BinGraph`` readout heads (§4.3(9))."""
+
+    def __init__(
+        self, cfg: EffectiveConfig | ModelConfig | None = None, *, vocab: ClosedOutputVocab | None = None,
+        num_layers: int | None = None, d_ff_override: int | None = None, edge_hidden_dim: int = 64,
+    ) -> None:
+        super().__init__()
+        eff = ensure_effective_config(cfg)
+        d, n_heads = eff.preset.d_model, eff.preset.n_heads
+        d_ff = eff.preset.d_ff if d_ff_override is None else int(d_ff_override)
+        n_layers = eff.preset.reason_sublayers if num_layers is None else int(num_layers)
+        if n_layers < 1:
+            raise ValueError(f"num_layers must be >= 1, got {n_layers}")
+        self.d_model, self.vocab = d, ClosedOutputVocab() if vocab is None else vocab
+        self.mup_logit_scale, self.ptr_scale = 1.0, 1.0 / math.sqrt(d)
+
+        self.token_embed = nn.Embedding(self.vocab.vocab_size, d, padding_idx=self.vocab.pad_id)
+        self.layers = nn.ModuleList([
+            CodaDecoderLayer(d, n_heads, d_ff, qk_norm=eff.reasoning.qk_norm, norm_type=eff.reasoning.norm_type,
+                             norm_eps=eff.reasoning.norm_eps, dropout=eff.preset.reasoning_dropout)
+            for _ in range(n_layers)
+        ])
+        self.norm_out = build_norm(eff.reasoning.norm_type, d, eps=eff.reasoning.norm_eps)
+        self.w_vocab = mark_readout_head(nn.Linear(d, self.vocab.vocab_size, bias=False))
+        self.w_ptr = mark_readout_head(nn.Linear(d, d, bias=False))
+        self.w_copy = mark_readout_head(nn.Linear(2 * d, 1, bias=True))
+
+        sizes, eh = closed_vocab_sizes(), int(edge_hidden_dim)
+        self.intent_head = mark_readout_head(nn.Linear(d, sizes["Intent"], bias=False))
+        self.node_kind_head = mark_readout_head(nn.Linear(d, sizes["NodeKind"], bias=False))
+        self.node_mod_head = mark_readout_head(nn.Linear(d, sizes["ModifierFlag"], bias=True))
+        self.query_slot_head = mark_readout_head(nn.Linear(d, 1, bias=True))
+        self.edge_src_proj = mark_hidden_linear(nn.Linear(d, eh, bias=False))
+        self.edge_dst_proj = mark_hidden_linear(nn.Linear(d, eh, bias=False))
+        self.edge_cls = mark_readout_head(nn.Linear(eh, sizes["EdgeType"], bias=False))
+
+    def _build_context(
+        self, y_s: torch.Tensor, nm: torch.Tensor | None, m_ext: torch.Tensor | None, ext_mask: torch.Tensor | None
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        if m_ext is None or m_ext.shape[1] == 0:
+            return y_s, nm
+        bsz, m_nodes, _ = y_s.shape
+        k_ext = m_ext.shape[1]
+        em = _as_bool_mask(ext_mask, (bsz, k_ext), y_s.device, "ext_mask")
+        ctx = torch.cat([y_s, _zero_masked(m_ext.to(device=y_s.device, dtype=y_s.dtype), em)], dim=1)
+        if nm is None and em is None:
+            return ctx, None
+        nm_f = torch.ones((bsz, m_nodes), device=y_s.device, dtype=torch.bool) if nm is None else nm
+        em_f = torch.ones((bsz, k_ext), device=y_s.device, dtype=torch.bool) if em is None else em
+        return ctx, torch.cat([nm_f, em_f], dim=1)
+
+    def forward(
+        self, y_r: torch.Tensor, *, node_mask: torch.Tensor | None = None,
+        m_ext: torch.Tensor | None = None, ext_mask: torch.Tensor | None = None,
+        dec_input_ids: torch.Tensor | None = None, tgt_mask: torch.Tensor | None = None,
+        grammar_vocab_mask: torch.Tensor | None = None, grammar_ptr_mask: torch.Tensor | None = None,
+    ) -> CodaOutput:
+        if y_r.ndim != 3 or y_r.shape[-1] != self.d_model:
+            raise ValueError(f"y_r expected [B, M, {self.d_model}], got {tuple(y_r.shape)}")
+        bsz, m_nodes, _ = y_r.shape
+        dev = y_r.device
+        nm = _as_bool_mask(node_mask, (bsz, m_nodes), dev, "node_mask")
+        y_s = _zero_masked(y_r, nm)
+        dec_ids = torch.full((bsz, 1), self.vocab.bos_id, device=dev, dtype=torch.long) if dec_input_ids is None else dec_input_ids.to(device=dev, dtype=torch.long)
+        t_out = dec_ids.shape[1]
+        tm = _as_bool_mask(tgt_mask, (bsz, t_out), dev, "tgt_mask")
+        context, ctx_mask = self._build_context(y_s, nm, m_ext, ext_mask)
+
+        dec_h = self.token_embed(dec_ids).to(dtype=y_r.dtype)
+        for layer in self.layers:
+            dec_h = layer(dec_h, context, tgt_mask=tm, context_mask=ctx_mask)
+        dec_h = _zero_masked(self.norm_out(dec_h), tm)
+
+        with torch.amp.autocast(device_type=dev.type, enabled=False):
+            scale = float(self.mup_logit_scale)
+            d_f, c_f, y_f = dec_h.float(), context.float(), y_s.float()
+            logits_vocab = _linear_f32(d_f, self.w_vocab, scale)
+            if grammar_vocab_mask is not None:
+                logits_vocab = logits_vocab + grammar_vocab_mask.to(device=dev, dtype=torch.float32)
+
+            if context.shape[1] > 0:
+                logits_ptr = torch.bmm(_linear_f32(d_f, self.w_ptr), c_f.transpose(1, 2)) * (self.ptr_scale * scale)
+                if ctx_mask is not None:
+                    logits_ptr = logits_ptr.masked_fill(~ctx_mask.unsqueeze(1), float("-inf"))
+                if grammar_ptr_mask is not None:
+                    logits_ptr = logits_ptr + grammar_ptr_mask.to(device=dev, dtype=torch.float32)
+                attn_ptr, has_ptr = _safe_softmax_f32(logits_ptr)
+                c_t = torch.bmm(attn_ptr, c_f)
+            else:
+                logits_ptr = torch.empty((bsz, t_out, 0), device=dev, dtype=torch.float32)
+                attn_ptr, has_ptr = logits_ptr.clone(), torch.zeros((bsz, t_out, 1), device=dev, dtype=torch.bool)
+                c_t = torch.zeros_like(d_f)
+
+            g_copy = torch.sigmoid(_linear_f32(torch.cat([d_f, c_t], dim=-1), self.w_copy))
+            p_vocab, has_vocab = _safe_softmax_f32(logits_vocab)
+            g_eff = torch.where(has_vocab & has_ptr, g_copy, torch.where(has_ptr, torch.ones_like(g_copy), torch.zeros_like(g_copy)))
+            probs_combined = torch.cat([(1.0 - g_eff) * p_vocab, g_eff * attn_ptr], dim=-1)
+
+            intent_logits = _linear_f32(masked_mean_pool(y_f, nm), self.intent_head, scale)
+            node_kind_logits = _linear_f32(y_f, self.node_kind_head, scale)
+            node_mod_logits = _linear_f32(y_f, self.node_mod_head, scale)
+            query_slot_logits = _linear_f32(y_f, self.query_slot_head, scale).squeeze(-1)
+            pair = F.silu(_linear_f32(y_f, self.edge_src_proj).unsqueeze(2) + _linear_f32(y_f, self.edge_dst_proj).unsqueeze(1))
+            edge_logits = _linear_f32(pair, self.edge_cls, scale)
+
+        return CodaOutput(
+            logits_vocab, logits_ptr, g_copy, probs_combined, dec_h,
+            intent_logits, node_kind_logits, node_mod_logits, query_slot_logits, edge_logits,
+        )
+
+
+class ConstructionScorer(nn.Module):
+    """Lightweight neural scorer ranking SQLite procedural constructions & collocations."""
+
+    def __init__(self, d_model: int, *, feat_dim: int = _DEFAULT_CX_FEAT_DIM, hidden_dim: int | None = None) -> None:
+        super().__init__()
+        if d_model < 1 or feat_dim < 1:
+            raise ValueError(f"Invalid d_model={d_model}, feat_dim={feat_dim}")
+        self.d_model, self.feat_dim = int(d_model), int(feat_dim)
+        self.hidden_dim = max(16, self.d_model // 4) if hidden_dim is None else int(hidden_dim)
+        self.mup_logit_scale: float = 1.0
+        self.ctx_proj = mark_hidden_linear(nn.Linear(self.d_model, self.hidden_dim, bias=False))
+        self.intent_embed = nn.Embedding(closed_vocab_sizes()["Intent"], self.hidden_dim)
+        self.feat_proj = mark_hidden_linear(nn.Linear(self.feat_dim, self.hidden_dim, bias=True))
+        self.score_head = mark_readout_head(nn.Linear(self.hidden_dim, 1, bias=True))
+
+    def forward(
+        self, pooled_y: torch.Tensor, cand_features: torch.Tensor, *,
+        intent_ids: torch.Tensor | None = None, intent_emb: torch.Tensor | None = None,
+        cand_mask: torch.Tensor | None = None, node_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if pooled_y.ndim == 3:
+            nm = _as_bool_mask(node_mask, (pooled_y.shape[0], pooled_y.shape[1]), pooled_y.device, "node_mask")
+            y_vec = masked_mean_pool(pooled_y.float(), nm)
+        elif pooled_y.ndim == 2:
+            y_vec = pooled_y.float()
+        else:
+            raise ValueError(f"pooled_y expected [B, d] or [B, M, d], got {tuple(pooled_y.shape)}")
+        if cand_features.ndim != 3 or cand_features.shape[-1] != self.feat_dim:
+            raise ValueError(f"cand_features expected [B, N_cx, {self.feat_dim}], got {tuple(cand_features.shape)}")
+        bsz, n_cx, _ = cand_features.shape
+        dev = pooled_y.device
+        cm = _as_bool_mask(cand_mask, (bsz, n_cx), dev, "cand_mask")
+        if n_cx == 0:
+            return torch.empty((bsz, 0), device=dev, dtype=torch.float32)
+        with torch.amp.autocast(device_type=dev.type, enabled=False):
+            ctx = _linear_f32(y_vec, self.ctx_proj)
+            if intent_emb is not None:
+                ie = intent_emb.to(device=dev, dtype=torch.float32)
+                ctx = ctx + (_linear_f32(ie, self.ctx_proj) if ie.shape[-1] == self.d_model else ie)
+            elif intent_ids is not None:
+                ctx = ctx + self.intent_embed(intent_ids.to(device=dev, dtype=torch.long)).float()
+            cf_safe = _zero_masked(cand_features.to(device=dev, dtype=torch.float32), cm)
+            h = F.silu(_linear_f32(cf_safe, self.feat_proj) + ctx.unsqueeze(1))
+            scores = _linear_f32(h, self.score_head, float(self.mup_logit_scale)).squeeze(-1)
+            if cm is not None:
+                scores = scores.masked_fill(~cm, float("-inf"))
+        return scores
+
+    @staticmethod
+    def extract_row_features(
+        rows: Sequence[Mapping[str, Any]], *, target_lang: str | Lang | None = None,
+        target_intent: str | Intent | None = None, collocation_scores: Sequence[float] | None = None,
+        device: torch.device | str | None = None,
+    ) -> torch.Tensor:
+        ln = target_lang.name if isinstance(target_lang, Lang) else (target_lang.upper() if isinstance(target_lang, str) else None)
+        it = target_intent.name if isinstance(target_intent, Intent) else (target_intent.upper() if isinstance(target_intent, str) else None)
+        if not rows:
+            return torch.empty((1, 0, _DEFAULT_CX_FEAT_DIM), device=device, dtype=torch.float32)
+        feats = [[
+            math.log1p(max(float(r.get("priority", 1.0) or 0.0), 0.0)),
+            math.tanh(float(r.get("mdl_gain", 0.0) or 0.0) / 10.0),
+            math.log1p(max(float(r.get("usage_count", 0.0) or 0.0), 0.0)) / 10.0,
+            1.0 if str(r.get("status", "SEED")).upper() in {"SEED", "VERIFIED"} else 0.0,
+            1.0 if str(r.get("status", "SEED")).upper() == "CANDIDATE" else 0.0,
+            1.0 if (ln is not None and str(r.get("lang", "")).upper() == ln) else 0.0,
+            1.0 if (it is not None and str(r.get("intent", "")).upper() == it) else 0.0,
+            math.tanh(float(collocation_scores[i]) if collocation_scores is not None else 0.0),
+        ] for i, r in enumerate(rows)]
+        return torch.tensor([feats], device=device, dtype=torch.float32)
+
+    def score_rows(
+        self, pooled_y: torch.Tensor, rows: Sequence[Mapping[str, Any]], *, intent_id: int | Intent | None = None,
+        target_lang: str | Lang | None = None, target_intent: str | Intent | None = None,
+        collocation_scores: Sequence[float] | None = None,
+    ) -> tuple[torch.Tensor, int | None]:
+        y_in = pooled_y.unsqueeze(0) if pooled_y.ndim == 1 else pooled_y[:1]
+        feats = self.extract_row_features(rows, target_lang=target_lang, target_intent=target_intent, collocation_scores=collocation_scores, device=y_in.device)
+        if feats.shape[1] == 0:
+            return torch.empty((0,), device=y_in.device, dtype=torch.float32), None
+        ids = torch.tensor([int(intent_id)], device=y_in.device, dtype=torch.long) if intent_id is not None else None
+        scores = self.forward(y_in, feats, intent_ids=ids).squeeze(0)
+        return scores, int(torch.argmax(scores).item())
