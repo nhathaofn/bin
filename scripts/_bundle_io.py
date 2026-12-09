@@ -58,6 +58,10 @@ TIED_EMA_PREFIXES: tuple[tuple[str, str], ...] = (
 
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+_WIN_RESERVED_RE = re.compile(
+    r"^(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[0-9¹²³]|LPT[0-9¹²³])(\.|$)",
+    re.IGNORECASE,
+)
 _FORBIDDEN_WIN_CHARS = frozenset('<>:"/\\|?*')
 _DOS_DIR_ATTR = 0x10
 _WIN_REPARSE_ATTR = 0x400
@@ -138,6 +142,26 @@ def _norm_key(path: pathlib.Path) -> str:
     return os.path.normcase(str(path.resolve()))
 
 
+def _is_windows_reserved_name(name: str) -> bool:
+    """Return ``True`` if *name* uses a Windows reserved device name (Python 3.12+ safe)."""
+    is_res = getattr(ntpath, "isreserved", None)
+    if callable(is_res):
+        return bool(is_res(name))
+    if not name:
+        return False
+    if pathlib.PureWindowsPath(name).is_reserved():
+        return True
+    tail = ntpath.splitdrive(name)[1]
+    for part in re.split(r"[/\\]", tail):
+        cleaned = part.split(":", 1)[0].rstrip(" .")
+        if not cleaned:
+            continue
+        stem = cleaned.split(".", 1)[0].rstrip(" .")
+        if _WIN_RESERVED_RE.match(cleaned) or (stem and _WIN_RESERVED_RE.match(stem)):
+            return True
+    return False
+
+
 def _safe_name(name: str, label: str) -> str:
     """Validate a single filename/path component against POSIX & Windows hazards."""
     _req(isinstance(name, str) and bool(name), f"Unsafe empty {label}: {name!r}")
@@ -150,7 +174,10 @@ def _safe_name(name: str, label: str) -> str:
         f"Forbidden path/Windows character in {label}: {name!r}",
     )
     _req(name not in {".", ".."} and not name.endswith((" ", ".")), f"Unsafe {label}: {name!r}")
-    _req(not ntpath.isreserved(name), f"Windows reserved device name forbidden in {label}: {name!r}")
+    _req(
+        not _is_windows_reserved_name(name),
+        f"Windows reserved device name forbidden in {label}: {name!r}",
+    )
     return name
 
 

@@ -22,6 +22,7 @@ from src.memory import (
     MULTI_VALUED_REL_TYPES,
     SCHEMA_VERSION,
     MemoryStore,
+    RetrievedFact,
     load_schema_parts,
     normalize_vi_nfc,
     pack_embed,
@@ -2123,4 +2124,305 @@ def test_p1_m3_sleep_apis_indexes_lang_guards_and_seed_polish(tmp_path: pathlib.
             assert (row.get("features") or {}).get("compound") is True, f"Missing compound flag: {surf!r}"
     for surf, ranks in ranks_by_surf.items():
         assert len(ranks) == len(set(ranks)), f"Duplicate sense_rank on VI surface {surf!r}: {ranks}"
+
+
+def test_v_p0_03_candidate_filtering_cache_isolation_and_pack_shadowing(
+    tmp_path: pathlib.Path,
+) -> None:
+    cfg = _base_model_config()
+    d_c = cfg.presets["bin-base"].concept_vec_dim
+    v_main = _unit_vec(d_c, 3)
+    v_pack = _unit_vec(d_c, 4)
+    v_cand = _unit_vec(d_c, 5)
+
+    default_rf = RetrievedFact(1, "A", "REL", "B", "TRANSIENT", 1, 1.0, 0.5, 0.5, 0.0, "main", 0, None, 0)
+    assert default_rf.status == "VERIFIED"
+
+    pdir = tmp_path / "cand_pack_src"
+    with MemoryStore(pdir / "b.db", pdir / "u.db", model_config=cfg, preset_name="bin-base") as ps:
+        ps.upsert_concept("CONCEPT:shadow", "ENTITY", gloss_en="pack verified", status="VERIFIED")
+        ps.add_concept_relation("CONCEPT:shadow", "IS_A", "CONCEPT:entity", weight=0.9, status="VERIFIED")
+        ps.upsert_lexicon_en("shadowword", "shadowword", "NOUN", "CONCEPT:shadow", prior_prob=0.8, status="VERIFIED")
+        ps.upsert_lexicon_vi("bóng", "NOUN", "CONCEPT:shadow", prior_prob=0.8, status="VERIFIED")
+        ps.upsert_construction(
+            "CX_SHADOW",
+            "EN",
+            "ASSERT",
+            "pack_cx",
+            [{"kind": "literal", "text": "pack"}],
+            {},
+            priority=1.0,
+            status="VERIFIED",
+        )
+        ps.add_semantic_fact(
+            "CONCEPT:shadow",
+            "AT_IN",
+            "CONCEPT:vault",
+            fact_kind="DEFINITIONAL",
+            confidence=0.9,
+            source="pack",
+            status="VERIFIED",
+            embed=v_pack,
+        )
+        pack_snap = ps.safe_snapshot(tmp_path / "cand_pack_ro.db", which="base")
+
+    with _make_store(tmp_path, "cand_main", model_config=cfg, preset_name="bin-base") as store:
+        store.upsert_concept("CONCEPT:ok", "ENTITY", gloss_en="ok", status="SEED")
+        store.upsert_concept("CONCEPT:cand_only", "ENTITY", gloss_en="cand", status="CANDIDATE")
+        store.upsert_concept("CONCEPT:rej_only", "ENTITY", gloss_en="rej", status="REJECTED")
+        store.add_concept_relation("CONCEPT:ok", "IS_A", "CONCEPT:root", status="SEED")
+        store.add_concept_relation("CONCEPT:ok", "HAS_PROP", "CONCEPT:tentative", status="CANDIDATE")
+        store.upsert_lexicon_en("okword", "okword", "NOUN", "CONCEPT:ok", status="SEED")
+        store.upsert_lexicon_en("candword", "candword", "NOUN", "CONCEPT:cand_only", status="CANDIDATE")
+        store.upsert_lexicon_vi("tốt", "NOUN", "CONCEPT:ok", status="SEED")
+        store.upsert_lexicon_vi("nháp", "NOUN", "CONCEPT:cand_only", status="CANDIDATE")
+        store.upsert_construction(
+            "CX_OK", "EN", "ASSERT", "ok_cx", [{"kind": "literal", "text": "ok"}], {}, status="SEED"
+        )
+        store.upsert_construction(
+            "CX_CAND",
+            "EN",
+            "ASSERT",
+            "cand_cx",
+            [{"kind": "literal", "text": "cand"}],
+            {},
+            status="CANDIDATE",
+        )
+        store.upsert_pragmatic_wrapper(
+            "WRP_OK", "VI", "SUFFIX", "polite", suffix_text="ạ", status="SEED"
+        )
+        store.upsert_pragmatic_wrapper(
+            "WRP_CAND", "VI", "SUFFIX", "draft", suffix_text="nhé", status="CANDIDATE"
+        )
+        store.upsert_collocation("EN", "CONCEPT:ok", "CONCEPT:good", status="SEED")
+        store.upsert_collocation("EN", "CONCEPT:ok", "CONCEPT:draft", status="CANDIDATE")
+        store.add_semantic_fact(
+            "CONCEPT:ok",
+            "AT_IN",
+            "CONCEPT:room",
+            fact_kind="TRANSIENT",
+            status="VERIFIED",
+            embed=v_main,
+        )
+        store.add_semantic_fact(
+            "CONCEPT:ok",
+            "AT_IN",
+            "CONCEPT:attic",
+            fact_kind="TRANSIENT",
+            status="CANDIDATE",
+            embed=v_cand,
+        )
+        store.conn.execute(
+            "INSERT INTO main.semantic_facts "
+            "(src_id, rel_type, dst_id, fact_kind, polarity, confidence, valid_from_tick, "
+            "valid_to_tick, conflict_flag, conflict_group, source, status) "
+            "VALUES ('CONCEPT:ok', 'IS_A', 'CONCEPT:draft_type', 'DEFINITIONAL', 1, 1.0, 0, "
+            "NULL, 1, 'CONCEPT:ok|IS_A', 'user', 'CANDIDATE')"
+        )
+        store.conn.commit()
+        cand_q_id = store.add_induction_candidate(
+            "EN", "ASSERT", [{"kind": "literal", "text": "draft"}], mdl_gain=2.0, status="CANDIDATE"
+        )
+        rej_q_id = store.add_induction_candidate(
+            "EN", "ASSERT", [{"kind": "literal", "text": "bad"}], mdl_gain=1.0, status="REJECTED"
+        )
+
+        # (a) CANDIDATE excluded by default across all knowledge read paths.
+        assert [f["dst_id"] for f in store.get_active_facts(src_id="CONCEPT:ok", rel_type="AT_IN")] == ["CONCEPT:room"]
+        assert store.get_conflicting_facts(conflict_group="CONCEPT:ok|IS_A") == []
+        assert [r["dst_id"] for r in store.query_hop("CONCEPT:ok", "AT_IN", direction="out")] == ["CONCEPT:room"]
+        assert store.query_hop("CONCEPT:ok", "HAS_PROP", direction="out", include_ontology=True) == []
+        ret_default = store.hybrid_retrieve(
+            seed_entities=("CONCEPT:ok",), query_embed=v_cand, top_k=10, include_ontology=True
+        )
+        assert {(h.rel_type, h.dst_id): h.status for h in ret_default} == {
+            ("AT_IN", "CONCEPT:room"): "VERIFIED",
+            ("IS_A", "CONCEPT:root"): "SEED",
+        }
+        assert store.lookup_lexicon_en("candword") == []
+        assert len(store.lookup_lexicon_en("okword")) == 1
+        assert store.lookup_lexicon_vi("nháp") == []
+        assert store.lookup_lexicon_vi("nhap", allow_no_accent=True) == []
+        assert len(store.lookup_lexicon_vi("tốt")) == 1
+        assert store.lookup_surface_for_concept("CONCEPT:cand_only", "EN") == []
+        assert store.lookup_surface_for_concept("CONCEPT:cand_only", "VI") == []
+        assert [c["concept_id"] for c in store.list_concepts()] == ["CONCEPT:ok"]
+        assert [r["dst_id"] for r in store.get_concept_relations(src_id="CONCEPT:ok")] == ["CONCEPT:root"]
+        assert [c["construction_id"] for c in store.get_constructions(lang="EN")] == ["CX_OK"]
+        assert [w["wrapper_id"] for w in store.get_pragmatic_wrappers(lang="VI")] == ["WRP_OK"]
+        assert [c["dep_id"] for c in store.get_collocations(lang="EN")] == ["CONCEPT:good"]
+
+        # list_induction_candidates keeps showing CANDIDATE by default (excluding REJECTED).
+        assert [r["candidate_id"] for r in store.list_induction_candidates()] == [cand_q_id]
+        assert [r["candidate_id"] for r in store.list_induction_candidates(status="REJECTED")] == [rej_q_id]
+
+        # (b) Explicit include_candidates=True & status=... surface CANDIDATE with status preserved.
+        assert {
+            f["dst_id"]
+            for f in store.get_active_facts(
+                src_id="CONCEPT:ok", rel_type="AT_IN", include_candidates=True
+            )
+        } == {"CONCEPT:room", "CONCEPT:attic"}
+        cf_c = store.get_conflicting_facts(conflict_group="CONCEPT:ok|IS_A", include_candidates=True)
+        assert len(cf_c) == 1 and cf_c[0]["status"] == "CANDIDATE"
+        assert {
+            r["dst_id"]
+            for r in store.query_hop("CONCEPT:ok", "AT_IN", direction="out", include_candidates=True)
+        } == {"CONCEPT:room", "CONCEPT:attic"}
+        hop_ont_c = store.query_hop(
+            "CONCEPT:ok", "HAS_PROP", direction="out", include_ontology=True, include_candidates=True
+        )
+        assert len(hop_ont_c) == 1 and hop_ont_c[0]["status"] == "CANDIDATE"
+        ret_with_cand = store.hybrid_retrieve(
+            seed_entities=("CONCEPT:ok",),
+            query_embed=v_cand,
+            top_k=10,
+            include_ontology=True,
+            include_candidates=True,
+        )
+        by_edge = {(h.rel_type, h.dst_id): h.status for h in ret_with_cand}
+        assert by_edge == {
+            ("AT_IN", "CONCEPT:room"): "VERIFIED",
+            ("AT_IN", "CONCEPT:attic"): "CANDIDATE",
+            ("IS_A", "CONCEPT:draft_type"): "CANDIDATE",
+            ("IS_A", "CONCEPT:root"): "SEED",
+            ("HAS_PROP", "CONCEPT:tentative"): "CANDIDATE",
+        }
+
+        # _GraphCache isolates include_candidates=False vs True (no cross-poisoning).
+        c_no = store._get_graph_cache(
+            active_only=True, include_packs=True, include_ontology=True, include_candidates=False
+        )
+        c_yes = store._get_graph_cache(
+            active_only=True, include_packs=True, include_ontology=True, include_candidates=True
+        )
+        assert c_no is not c_yes and c_no.stamp != c_yes.stamp
+        assert c_no.n_facts == 2 and c_yes.n_facts == 5
+        ret_again = store.hybrid_retrieve(
+            seed_entities=("CONCEPT:ok",), query_embed=v_cand, top_k=10, include_ontology=True
+        )
+        assert all(h.status in ACTIVE_FACT_STATUSES for h in ret_again)
+
+        assert len(store.lookup_lexicon_en("candword", include_candidates=True)) == 1
+        assert len(store.lookup_lexicon_vi("nháp", include_candidates=True)) == 1
+        assert len(store.lookup_lexicon_vi("nhap", allow_no_accent=True, include_candidates=True)) == 1
+        assert len(store.lookup_surface_for_concept("CONCEPT:cand_only", "EN", include_candidates=True)) == 1
+        assert len(store.lookup_surface_for_concept("CONCEPT:cand_only", "VI", include_candidates=True)) == 1
+        assert [c["concept_id"] for c in store.list_concepts(include_candidates=True)] == [
+            "CONCEPT:cand_only",
+            "CONCEPT:ok",
+        ]
+        assert [c["concept_id"] for c in store.list_concepts(status="CANDIDATE")] == ["CONCEPT:cand_only"]
+        assert [c["concept_id"] for c in store.list_concepts(status=("SEED",), include_candidates=True)] == ["CONCEPT:ok"]
+        assert {
+            r["dst_id"] for r in store.get_concept_relations(src_id="CONCEPT:ok", include_candidates=True)
+        } == {"CONCEPT:root", "CONCEPT:tentative"}
+        assert {
+            c["construction_id"] for c in store.get_constructions(lang="EN", include_candidates=True)
+        } == {"CX_OK", "CX_CAND"}
+        assert [c["construction_id"] for c in store.get_constructions(lang="EN", status="CANDIDATE")] == ["CX_CAND"]
+        assert {
+            w["wrapper_id"] for w in store.get_pragmatic_wrappers(lang="VI", include_candidates=True)
+        } == {"WRP_OK", "WRP_CAND"}
+        assert {
+            c["dep_id"] for c in store.get_collocations(lang="EN", include_candidates=True)
+        } == {"CONCEPT:good", "CONCEPT:draft"}
+
+        # (c) main CANDIDATE must NOT shadow an attached RO-pack VERIFIED row when include_candidates=False.
+        store.upsert_concept("CONCEPT:shadow", "ENTITY", gloss_en="main candidate", status="CANDIDATE")
+        store.add_concept_relation("CONCEPT:shadow", "IS_A", "CONCEPT:entity", weight=0.1, status="CANDIDATE")
+        store.upsert_lexicon_en("shadowword", "shadowword", "NOUN", "CONCEPT:shadow", prior_prob=0.1, status="CANDIDATE")
+        store.upsert_lexicon_vi("bóng", "NOUN", "CONCEPT:shadow", prior_prob=0.1, status="CANDIDATE")
+        store.upsert_construction(
+            "CX_SHADOW",
+            "EN",
+            "ASSERT",
+            "main_cand_cx",
+            [{"kind": "literal", "text": "main"}],
+            {},
+            priority=9.0,
+            status="CANDIDATE",
+        )
+        store.add_semantic_fact(
+            "CONCEPT:shadow",
+            "AT_IN",
+            "CONCEPT:vault",
+            fact_kind="DEFINITIONAL",
+            confidence=0.1,
+            source="user",
+            status="CANDIDATE",
+            embed=v_cand,
+        )
+        store.attach_pack(pack_snap, alias="pack_ro")
+
+        af = store.get_active_facts(src_id="CONCEPT:shadow", rel_type="AT_IN")
+        assert len(af) == 1 and af[0]["source_db"] == "pack_ro" and af[0]["status"] == "VERIFIED"
+        hp = store.query_hop("CONCEPT:shadow", "AT_IN", direction="out")
+        assert len(hp) == 1 and hp[0]["source_db"] == "pack_ro" and hp[0]["status"] == "VERIFIED"
+        hp_ont = store.query_hop("CONCEPT:shadow", "IS_A", direction="out", include_ontology=True)
+        assert len(hp_ont) == 1 and hp_ont[0]["source_db"] == "pack_ro" and hp_ont[0]["status"] == "VERIFIED"
+        hr = store.hybrid_retrieve(
+            seed_entities=("CONCEPT:shadow",), query_embed=v_pack, top_k=10, include_ontology=True
+        )
+        sh_fact = next(h for h in hr if h.src_id == "CONCEPT:shadow" and h.rel_type == "AT_IN")
+        assert sh_fact.source_db == "pack_ro" and sh_fact.status == "VERIFIED"
+        sh_ont = next(h for h in hr if h.src_id == "CONCEPT:shadow" and h.rel_type == "IS_A")
+        assert sh_ont.source_db == "pack_ro" and sh_ont.status == "VERIFIED"
+        sh_c = next(c for c in store.list_concepts() if c["concept_id"] == "CONCEPT:shadow")
+        assert sh_c["source_db"] == "pack_ro" and sh_c["status"] == "VERIFIED"
+        sh_rel = store.get_concept_relations(src_id="CONCEPT:shadow", rel_type="IS_A")
+        assert len(sh_rel) == 1 and sh_rel[0]["source_db"] == "pack_ro" and sh_rel[0]["status"] == "VERIFIED"
+        sh_en = store.lookup_lexicon_en("shadowword")
+        assert len(sh_en) == 1 and sh_en[0]["source_db"] == "pack_ro" and sh_en[0]["status"] == "VERIFIED"
+        sh_vi = store.lookup_lexicon_vi("bóng")
+        assert len(sh_vi) == 1 and sh_vi[0]["source_db"] == "pack_ro" and sh_vi[0]["status"] == "VERIFIED"
+        sh_s_en = store.lookup_surface_for_concept("CONCEPT:shadow", "EN")
+        assert len(sh_s_en) == 1 and sh_s_en[0]["source_db"] == "pack_ro" and sh_s_en[0]["status"] == "VERIFIED"
+        sh_s_vi = store.lookup_surface_for_concept("CONCEPT:shadow", "VI")
+        assert len(sh_s_vi) == 1 and sh_s_vi[0]["source_db"] == "pack_ro" and sh_s_vi[0]["status"] == "VERIFIED"
+        sh_cx = next(c for c in store.get_constructions(lang="EN") if c["construction_id"] == "CX_SHADOW")
+        assert sh_cx["source_db"] == "pack_ro" and sh_cx["status"] == "VERIFIED"
+
+        # With include_candidates=True, main CANDIDATE takes main-first precedence with status == "CANDIDATE".
+        hr_cand = store.hybrid_retrieve(
+            seed_entities=("CONCEPT:shadow",),
+            query_embed=v_cand,
+            top_k=10,
+            include_ontology=True,
+            include_candidates=True,
+        )
+        sh_fact_c = next(h for h in hr_cand if h.src_id == "CONCEPT:shadow" and h.rel_type == "AT_IN")
+        assert sh_fact_c.source_db == "main" and sh_fact_c.status == "CANDIDATE"
+        sh_ont_c = next(h for h in hr_cand if h.src_id == "CONCEPT:shadow" and h.rel_type == "IS_A")
+        assert sh_ont_c.source_db == "main" and sh_ont_c.status == "CANDIDATE"
+
+        # Active status filter preserves indexed SEARCH plan (no full table SCAN).
+        plan = " | ".join(
+            str(r[3])
+            for r in store.conn.execute(
+                "EXPLAIN QUERY PLAN "
+                "SELECT * FROM main.semantic_facts "
+                "WHERE src_id = 'CONCEPT:ok' AND valid_to_tick IS NULL "
+                "AND status IN ('SEED', 'VERIFIED') "
+                "UNION "
+                "SELECT * FROM main.semantic_facts "
+                "WHERE dst_id = 'CONCEPT:ok' AND valid_to_tick IS NULL "
+                "AND status IN ('SEED', 'VERIFIED')"
+            ).fetchall()
+        )
+        assert "SEARCH" in plan and "SCAN" not in plan
+
+    # should_use_ann() excludes CANDIDATE rows by default.
+    tiny_ann_cfg = dataclasses.replace(
+        cfg,
+        memory=dataclasses.replace(
+            cfg.memory,
+            retrieval=dataclasses.replace(cfg.memory.retrieval, ann_switch_threshold=1),
+        ),
+    )
+    with _make_store(tmp_path, "ann_cand", model_config=tiny_ann_cfg, preset_name="bin-base") as ann_s:
+        ann_s.add_semantic_fact("A", "LINK", "B", status="VERIFIED", exclusive=False)
+        ann_s.add_semantic_fact("A", "LINK", "C", status="CANDIDATE", exclusive=False)
+        assert ann_s.should_use_ann() is False
+        assert ann_s.should_use_ann(include_candidates=True) is True
 

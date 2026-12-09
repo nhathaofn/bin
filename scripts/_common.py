@@ -63,9 +63,9 @@ from src.learning.sleep_trainer import (  # noqa: E402
 )
 from src.memory.store import MemoryStore  # noqa: E402
 from src.representation.en_surface import EnglishSurfaceFrontend  # noqa: E402
-from src.representation.graph import BinGraph, EdgeType, Lang, NodeKind  # noqa: E402
+from src.representation.graph import BinGraph, EdgeType, Intent, Lang, ModifierFlag, NodeKind  # noqa: E402
 from src.representation.oov import MAX_LATTICE_CANDIDATES, PAD_ID, SurfaceAnalysis  # noqa: E402
-from src.representation.surface_common import scoped_store_cache  # noqa: E402
+from src.representation.surface_common import scoped_store_cache, select_construction_parsed  # noqa: E402
 from src.representation.vi_surface import VietnameseSurfaceFrontend  # noqa: E402
 from src.utils import require_finite_float, require_strict_int  # noqa: E402
 
@@ -74,6 +74,7 @@ if TYPE_CHECKING:
     from src.env.curriculum.g3_eval import AssociativeRecallEpisode, VerifierExample
     from src.env.curriculum.models import CurriculumExample
     from src.env.curriculum_gen import CurriculumGenerator
+    from src.representation.frames import SemanticFrame
 
 DEFAULT_NUM_WORKERS: int = 0
 DEFAULT_INCLUDE_WORLD_SNAPSHOTS: bool = False
@@ -723,20 +724,72 @@ class SurfaceBatchCollator:
                 rel[b, k], pol[b, k], fm[b, k] = edge_type_id(str(r["rel_type"])), int(r.get("polarity", 1)), True
         return {"fact_src_vecs": torch.from_numpy(src), "fact_dst_vecs": torch.from_numpy(dst), "fact_rel_ids": torch.from_numpy(rel), "fact_polarity": torch.from_numpy(pol), "fact_mask": torch.from_numpy(fm)}
 
-    def _pack_constructions(self, langs: Sequence[Lang], intents: Sequence[Any], cx_ids: Sequence[str | None]) -> dict[str, torch.Tensor]:
+    def _pack_constructions(
+        self,
+        langs: Sequence[Lang],
+        intents: Sequence[Any],
+        cx_ids: Sequence[str | None],
+        *,
+        target_frames: Sequence[SemanticFrame | None] | None = None,
+    ) -> dict[str, torch.Tensor]:
         by_l: dict[str, list[dict[str, Any]]] = {}
+        by_l_idx: dict[str, dict[str, int]] = {}
         for lg in langs:
             if (k := "VI" if lg == Lang.VI else "EN") not in by_l:
-                by_l[k] = list(self.store.get_constructions(lang=k, status=("SEED", "VERIFIED")))
+                rows_k = list(self.store.get_constructions(lang=k, status=("SEED", "VERIFIED")))
+                by_l[k] = rows_k
+                by_l_idx[k] = {str(r.get("construction_id")): i for i, r in enumerate(rows_k)}
         bsz, mcx = len(langs), max((len(v) for v in by_l.values()), default=0)
-        feats, cmask, ctgt = torch.zeros((bsz, mcx, 8)), torch.zeros((bsz, mcx), dtype=torch.bool), torch.full((bsz,), -100, dtype=torch.long)
+        fdim = int(self.model.construction_scorer.feat_dim) if self.model is not None else ConstructionScorer.DEFAULT_FEAT_DIM
+        feats, cmask, ctgt = torch.zeros((bsz, mcx, fdim)), torch.zeros((bsz, mcx), dtype=torch.bool), torch.full((bsz,), -100, dtype=torch.long)
         for b, (lg, it, cid) in enumerate(zip(langs, intents, cx_ids, strict=True)):
-            if not (rows := by_l["VI" if lg == Lang.VI else "EN"]):
+            k = "VI" if lg == Lang.VI else "EN"
+            if not (rows := by_l[k]):
                 continue
-            rf = ConstructionScorer.extract_row_features(rows, target_lang=lg, target_intent=it).squeeze(0)
+            tf = target_frames[b] if target_frames is not None else None
+            f_roles = {arg.role.name for arg in tf.arguments} if tf is not None else None
+            f_pred = tf.predicate if tf is not None else None
+            f_neg = bool(int(tf.predicate_modifiers) & int(ModifierFlag.NEG)) if tf is not None else False
+            rf = ConstructionScorer.extract_row_features(
+                rows,
+                target_lang=lg,
+                target_intent=it,
+                frame_roles=f_roles,
+                frame_predicate=f_pred,
+                frame_has_neg=f_neg,
+                feat_dim=fdim,
+            ).squeeze(0)
             feats[b, : len(rows)], cmask[b, : len(rows)] = rf, True
-            if cid is not None:
-                ctgt[b] = next((i for i, r in enumerate(rows) if str(r.get("construction_id")) == cid), -100)
+            id_map = by_l_idx[k]
+            it_name = (
+                (it.name if isinstance(it, Intent) else str(it).upper())
+                if it is not None
+                else ""
+            )
+            resolved = id_map.get(cid, -100) if cid is not None else -100
+            if resolved >= 0 and tf is not None and it_name:
+                row_intent = str(rows[resolved].get("intent", "")).upper()
+                if row_intent and row_intent != it_name:
+                    resolved = -100
+            if resolved < 0 and tf is not None and lg in (Lang.EN, Lang.VI):
+                try:
+                    pc = select_construction_parsed(self.store, tf, lg)
+                    resolved = id_map.get(pc.construction_id, -100)
+                except (LookupError, ValueError):
+                    resolved = -100
+            if resolved < 0 and cid is not None:
+                swapped: str | None = None
+                if k == "VI" and cid.startswith("en_"):
+                    swapped = "vi_" + cid[3:]
+                elif k == "EN" and cid.startswith("vi_"):
+                    swapped = "en_" + cid[3:]
+                if swapped is not None:
+                    cand_idx = id_map.get(swapped, -100)
+                    if cand_idx >= 0:
+                        row_intent = str(rows[cand_idx].get("intent", "")).upper()
+                        if not (row_intent and it_name and row_intent != it_name):
+                            resolved = cand_idx
+            ctgt[b] = resolved
         return {"cx_features": feats, "cx_mask": cmask, "cx_target_idx": ctgt}
 
     def _pack_graphs(self, graphs: Sequence[BinGraph], prefix: str = "") -> dict[str, torch.Tensor]:
@@ -769,8 +822,19 @@ class SurfaceBatchCollator:
             t, hm = align_graph_slots_to_tokens(g, an, max_entity_slots=self.max_entity_slots, seq_len=seq_len)
             if fallback_graphs is not None:
                 ft, fhm = align_graph_slots_to_tokens(fallback_graphs[i], an, max_entity_slots=self.max_entity_slots, seq_len=seq_len)
-                miss = t < 0
-                t, hm = np.where(miss, ft, t), (hm | fhm)
+                active_sids = {
+                    int(n.slot_id)
+                    for n in g.nodes
+                    if n.kind != NodeKind.PAD and 0 <= int(n.slot_id) < self.max_entity_slots
+                }
+                used_toks = {int(t[s]) for s in active_sids if int(t[s]) >= 0}
+                for s in sorted(active_sids):
+                    if int(t[s]) < 0:
+                        tok = int(ft[s])
+                        if 0 <= tok < seq_len and tok not in used_toks:
+                            t[s] = tok
+                            used_toks.add(tok)
+                hm = hm | fhm
             tgts.append(t)
             bgs.append(~hm)
         return torch.from_numpy(np.stack(tgts)), (surf_mask & torch.from_numpy(np.stack(bgs)))
@@ -813,7 +877,12 @@ class SurfaceBatchCollator:
             di, pt, pm, ph = self._pack_dec(out_gs, input_graphs=in_gs, fact_lists=[fl[:fcap] for fl in flists])
             p_stt, p_bg = self._pack_slot_align(in_gs, analyses, surf["surf_mask"], fallback_graphs=out_gs)
             t_stt, t_bg = self._pack_slot_align(out_gs, analyses, surf["surf_mask"])
-            cx = self._pack_constructions([e.target_lang for e in examples], [e.target_graph.intent for e in examples], [e.target_construction_id or e.construction_id for e in examples]) if include_constructions else {}
+            cx = self._pack_constructions(
+                [e.target_lang for e in examples],
+                [e.target_graph.intent for e in examples],
+                [e.target_construction_id or e.construction_id for e in examples],
+                target_frames=[e.target_frame for e in examples],
+            ) if include_constructions else {}
         bsz = len(examples)
         ag, asl, arl = torch.zeros((bsz,)), torch.full((bsz,), -100, dtype=torch.long), torch.full((bsz,), -100, dtype=torch.long)
         pairs: list[tuple[int, int, str]] = []

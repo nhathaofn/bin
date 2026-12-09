@@ -7,8 +7,10 @@ All closed-class vocabulary sizes are derived dynamically from `closed_vocab_siz
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, NamedTuple
 
@@ -32,12 +34,14 @@ from src.core.layers import (
     zero_masked,
 )
 from src.representation.graph import (
+    CLAUSE_CONNECTOR_EDGES,
     MODIFIER_FLAG_BITS,
     BinGraph,
     Domain,
     EdgeType,
     Intent,
     Lang,
+    ModifierFlag,
     NodeKind,
     PosTag,
     closed_vocab_sizes,
@@ -51,7 +55,58 @@ __all__ = [
 ]
 
 _SPECIAL_TOKENS: tuple[str, ...] = ("PAD", "BOS", "EOS", "SEP", "COPY_SLOT_MARKER")
-_DEFAULT_CX_FEAT_DIM = 8
+_DEFAULT_CX_FEAT_DIM = 24
+_CX_HASH_DIM = 8
+
+
+def _safe_cx_float(val: Any, default: float = 0.0) -> float:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        fv = float(val)
+    except (TypeError, ValueError):
+        return default
+    return fv if math.isfinite(fv) else default
+
+
+def _cx_str_seq(val: Any) -> Sequence[Any]:
+    return val if isinstance(val, Sequence) and not isinstance(val, (str, bytes)) else ()
+
+
+def _decode_cx_json(row: Mapping[str, Any], key: str, json_key: str, default: Any) -> Any:
+    val = row.get(key)
+    if val is None:
+        val = row.get(json_key)
+    if val is None:
+        return default
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return default
+        try:
+            return json.loads(s)
+        except ValueError:
+            return default
+    return val
+
+
+def _cx_id_hash_features(construction_id: str, dim: int = _CX_HASH_DIM) -> list[float]:
+    if dim <= 0:
+        return []
+    if not construction_id:
+        return [0.0] * dim
+    raw = construction_id.encode("utf-8")
+    out: list[float] = []
+    chunk_idx = 0
+    while len(out) < dim:
+        need = min(32, dim - len(out))
+        payload = raw if chunk_idx == 0 else raw + b"\x00" + chunk_idx.to_bytes(2, "little")
+        digest = hashlib.blake2b(payload, digest_size=need * 2).digest()
+        for j in range(need):
+            u16 = int.from_bytes(digest[2 * j : 2 * j + 2], "little", signed=False)
+            out.append((u16 / 32767.5) - 1.0)
+        chunk_idx += 1
+    return out
 
 
 def _safe_softmax_f32(logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -562,6 +617,8 @@ class PointerGeneratorCoda(nn.Module):
 class ConstructionScorer(nn.Module):
     """Lightweight neural scorer ranking SQLite procedural constructions & collocations."""
 
+    DEFAULT_FEAT_DIM: int = _DEFAULT_CX_FEAT_DIM
+
     def __init__(self, d_model: int, *, feat_dim: int = _DEFAULT_CX_FEAT_DIM, hidden_dim: int | None = None) -> None:
         super().__init__()
         if d_model < 1 or feat_dim < 1:
@@ -601,41 +658,137 @@ class ConstructionScorer(nn.Module):
             elif intent_ids is not None:
                 ctx = ctx + self.intent_embed(intent_ids.to(device=dev, dtype=torch.long)).float()
             cf_safe = zero_masked(cand_features.to(device=dev, dtype=torch.float32), cm)
-            h = F.silu(linear_f32(self.feat_proj, cf_safe) + ctx.unsqueeze(1))
-            scores = linear_f32(self.score_head, h, scale=float(self.mup_logit_scale)).squeeze(-1)
+            feat_h = linear_f32(self.feat_proj, cf_safe)
+            ctx_u = ctx.unsqueeze(1)
+            scale = float(self.mup_logit_scale)
+            dot_scale = math.sqrt(max(scale, 0.0) / float(self.hidden_dim))
+            h = F.silu(feat_h + ctx_u)
+            scores = (
+                linear_f32(self.score_head, h, scale=scale).squeeze(-1)
+                + (feat_h * ctx_u).sum(dim=-1) * dot_scale
+            )
             if cm is not None:
                 scores = scores.masked_fill(~cm, float("-inf"))
         return scores
 
     @staticmethod
+    def graph_structural_hints(graph: BinGraph) -> tuple[set[str], str | None, bool]:
+        """Extract root ``(roles, predicate, has_neg)`` directly from any ``BinGraph``."""
+        by_sid = {int(n.slot_id): n for n in graph.nodes if n.kind != NodeKind.PAD}
+        if not by_sid:
+            return set(), None, False
+        sub_targets = {int(e.dst) for e in graph.edges if e.edge_type in CLAUSE_CONNECTOR_EDGES}
+        pred_sids = sorted(sid for sid, n in by_sid.items() if n.kind == NodeKind.EVENT_PRED)
+        root_cands = [sid for sid in pred_sids if sid not in sub_targets] or pred_sids or sorted(by_sid)
+        root_sid = root_cands[0]
+        root = by_sid[root_sid]
+        roles = {
+            e.edge_type.name
+            for e in graph.edges
+            if int(e.src) == root_sid
+            and e.edge_type != EdgeType.NO_EDGE
+            and e.edge_type not in CLAUSE_CONNECTOR_EDGES
+        }
+        has_neg = bool(int(root.modifiers) & int(ModifierFlag.NEG))
+        return roles, root.concept_id, has_neg
+
+    @staticmethod
     def extract_row_features(
         rows: Sequence[Mapping[str, Any]], *, target_lang: str | Lang | None = None,
         target_intent: str | Intent | None = None, collocation_scores: Sequence[float] | None = None,
+        frame_roles: Collection[str] | None = None, frame_predicate: str | None = None,
+        frame_has_neg: bool = False, feat_dim: int = _DEFAULT_CX_FEAT_DIM,
         device: torch.device | str | None = None,
     ) -> torch.Tensor:
+        dim_i = require_strict_int(feat_dim, "feat_dim", minimum=1)
         ln = target_lang.name if isinstance(target_lang, Lang) else (target_lang.upper() if isinstance(target_lang, str) else None)
         it = target_intent.name if isinstance(target_intent, Intent) else (target_intent.upper() if isinstance(target_intent, str) else None)
         if not rows:
-            return torch.empty((1, 0, _DEFAULT_CX_FEAT_DIM), device=device, dtype=torch.float32)
-        feats = [[
-            math.log1p(max(float(r.get("priority", 1.0) or 0.0), 0.0)),
-            math.tanh(float(r.get("mdl_gain", 0.0) or 0.0) / 10.0),
-            math.log1p(max(float(r.get("usage_count", 0.0) or 0.0), 0.0)) / 10.0,
-            1.0 if str(r.get("status", "SEED")).upper() in {"SEED", "VERIFIED"} else 0.0,
-            1.0 if str(r.get("status", "SEED")).upper() == "CANDIDATE" else 0.0,
-            1.0 if (ln is not None and str(r.get("lang", "")).upper() == ln) else 0.0,
-            1.0 if (it is not None and str(r.get("intent", "")).upper() == it) else 0.0,
-            math.tanh(float(collocation_scores[i]) if collocation_scores is not None else 0.0),
-        ] for i, r in enumerate(rows)]
+            return torch.empty((1, 0, dim_i), device=device, dtype=torch.float32)
+        f_roles = frozenset(str(x).upper() for x in frame_roles) if frame_roles is not None else None
+        feats: list[list[float]] = []
+        for i, r in enumerate(rows):
+            status = str(r.get("status", "SEED")).upper()
+            prio = max(_safe_cx_float(r.get("priority", 1.0), 0.0), 0.0)
+            mdl = _safe_cx_float(r.get("mdl_gain", 0.0), 0.0)
+            usage = max(_safe_cx_float(r.get("usage_count", 0.0), 0.0), 0.0)
+            colloc = (
+                _safe_cx_float(collocation_scores[i], 0.0)
+                if (collocation_scores is not None and i < len(collocation_scores))
+                else 0.0
+            )
+            base = [
+                math.log1p(prio),
+                math.tanh(mdl / 10.0),
+                math.log1p(usage) / 10.0,
+                1.0 if status in {"SEED", "VERIFIED"} else 0.0,
+                1.0 if status == "CANDIDATE" else 0.0,
+                1.0 if (ln is not None and str(r.get("lang", "")).upper() == ln) else 0.0,
+                1.0 if (it is not None and str(r.get("intent", "")).upper() == it) else 0.0,
+                math.tanh(colloc),
+            ]
+            if dim_i <= 8:
+                feats.append(base[:dim_i])
+                continue
+            tmpl_raw = _decode_cx_json(r, "frame_template", "frame_template_json", {})
+            tmpl: Mapping[str, Any] = tmpl_raw if isinstance(tmpl_raw, Mapping) else {}
+            pat = _cx_str_seq(_decode_cx_json(r, "pattern", "pattern_json", ()))
+            req_roles = {str(x).upper() for x in _cx_str_seq(tmpl.get("required_roles"))}
+            opt_roles = {str(x).upper() for x in _cx_str_seq(tmpl.get("optional_roles"))}
+            all_roles = req_roles | opt_roles
+            pred_set = {str(p) for p in _cx_str_seq(tmpl.get("predicates"))}
+            if f_roles is not None:
+                req_cov = (len(req_roles & f_roles) / len(req_roles)) if req_roles else 1.0
+                miss_req = (len(req_roles - f_roles) / len(req_roles)) if req_roles else 0.0
+                union_sz = len(all_roles | f_roles)
+                role_jacc = (len(all_roles & f_roles) / union_sz) if union_sz else 1.0
+                extra_unm = (len(f_roles - all_roles) / len(f_roles)) if f_roles else 0.0
+            else:
+                req_cov = miss_req = role_jacc = extra_unm = 0.0
+            if frame_predicate is not None:
+                pred_match = (1.0 if frame_predicate in pred_set else 0.0) if pred_set else 0.5
+            else:
+                pred_match = 0.0
+            pat_has_neg = any(isinstance(e, Mapping) and str(e.get("kind", "")).lower() == "neg" for e in pat)
+            has_neg_elem = (1.0 if pat_has_neg else -1.0) if frame_has_neg else (1.0 if pat_has_neg else 0.0)
+            has_prep_elem = (
+                1.0
+                if any(
+                    isinstance(e, Mapping)
+                    and str(e.get("kind", "")).lower() == "pred"
+                    and str(e.get("pos", "")).upper() == "PREP"
+                    for e in pat
+                )
+                else 0.0
+            )
+            pat_len_norm = math.tanh(len(pat) / 10.0)
+            struct = [req_cov, miss_req, role_jacc, extra_unm, pred_match, has_neg_elem, has_prep_elem, pat_len_norm]
+            if dim_i <= 16:
+                feats.append((base + struct)[:dim_i])
+                continue
+            cid = str(r.get("construction_id", "") or "")
+            feats.append(base + struct + _cx_id_hash_features(cid, dim=dim_i - 16))
         return torch.tensor([feats], device=device, dtype=torch.float32)
 
     def score_rows(
         self, pooled_y: torch.Tensor, rows: Sequence[Mapping[str, Any]], *, intent_id: int | Intent | None = None,
         target_lang: str | Lang | None = None, target_intent: str | Intent | None = None,
         collocation_scores: Sequence[float] | None = None,
+        frame_roles: Collection[str] | None = None, frame_predicate: str | None = None,
+        frame_has_neg: bool = False,
     ) -> tuple[torch.Tensor, int | None]:
         y_in = pooled_y.unsqueeze(0) if pooled_y.ndim == 1 else pooled_y[:1]
-        feats = self.extract_row_features(rows, target_lang=target_lang, target_intent=target_intent, collocation_scores=collocation_scores, device=y_in.device)
+        feats = self.extract_row_features(
+            rows,
+            target_lang=target_lang,
+            target_intent=target_intent,
+            collocation_scores=collocation_scores,
+            frame_roles=frame_roles,
+            frame_predicate=frame_predicate,
+            frame_has_neg=frame_has_neg,
+            feat_dim=self.feat_dim,
+            device=y_in.device,
+        )
         if feats.shape[1] == 0:
             return torch.empty((0,), device=y_in.device, dtype=torch.float32), None
         ids = torch.tensor([int(intent_id)], device=y_in.device, dtype=torch.long) if intent_id is not None else None

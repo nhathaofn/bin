@@ -2838,3 +2838,246 @@ def test_wave1_modals_morphology_numbers_readonly_and_cache(tmp_path: pathlib.Pa
             assert "en_surface" not in node.module, f"Unexpected import from {node.module}"
     assert en_surface_mod.SurfaceRealizer is SurfaceRealizer
     assert vi_surface_mod.SurfaceRealizer is SurfaceRealizer
+
+
+def test_wave1_rp06_rp07_rp09_surface_regressions(seeded_store: MemoryStore) -> None:
+    """Regressions for RP-06 (en_ask_yn_exist), RP-07 (EN/VI aux/modal/passive/neg), RP-09 (fallback/relations)."""
+    realizer = SurfaceRealizer(seeded_store)
+    vi_fe = VietnameseSurfaceFrontend(seeded_store)
+    cat = FrameEntity("CONCEPT:cat", modifiers=int(ModifierFlag.DEF))
+    apple = FrameEntity("CONCEPT:apple", modifiers=int(ModifierFlag.INDEF))
+    box = FrameEntity("CONCEPT:box", modifiers=int(ModifierFlag.DEF))
+
+    # RP-06: inverted existential there-be questions with modals, NEG, and PERF.
+    for mods, expected in (
+        (int(ModifierFlag.FUT), "Will there be an apple in the box?"),
+        (int(ModifierFlag.FUT | ModifierFlag.NEG), "Will there not be an apple in the box?"),
+        (int(ModifierFlag.CAN), "Can there be an apple in the box?"),
+        (int(ModifierFlag.CAN | ModifierFlag.NEG), "Can there not be an apple in the box?"),
+        (int(ModifierFlag.PERF), "Has there been an apple in the box?"),
+        (int(ModifierFlag.FUT | ModifierFlag.PERF), "Will there have been an apple in the box?"),
+    ):
+        f_ex = SemanticFrame(
+            Intent.ASK_YN,
+            predicate="CONCEPT:exist",
+            predicate_modifiers=mods,
+            arguments=(FrameArgument(EdgeType.THEME, apple), FrameArgument(EdgeType.LOCATION, box)),
+        )
+        assert realizer.realize(f_ex, lang=Lang.EN, construction_id="en_ask_yn_exist") == expected
+
+    # RP-07 (EN): en_do_not + CONCEPT:be, COMMAND before PROG|PASSIVE, PAST|CAN, PAST|MUST, WANT|NEG, aux be + PERF.
+    f_be_neg = SemanticFrame(
+        Intent.ASSERT,
+        predicate="CONCEPT:be",
+        predicate_modifiers=int(ModifierFlag.NEG),
+        arguments=(FrameArgument(EdgeType.AGENT, cat),),
+    )
+    be_neg_txt = realizer.realize(f_be_neg, lang=Lang.EN, construction_id="en_assert_action")
+    assert be_neg_txt == "The cat is not."
+
+    f_cmd_prog_neg = SemanticFrame(
+        Intent.COMMAND,
+        predicate="CONCEPT:run",
+        predicate_modifiers=int(ModifierFlag.PROG | ModifierFlag.NEG),
+    )
+    assert realizer.realize(f_cmd_prog_neg, lang=Lang.EN, construction_id="en_command_action").startswith("Do not ")
+
+    f_cmd_be_neg = SemanticFrame(
+        Intent.COMMAND,
+        predicate="CONCEPT:be",
+        predicate_modifiers=int(ModifierFlag.NEG),
+    )
+    assert realizer.realize(f_cmd_be_neg, lang=Lang.EN, construction_id="en_command_action") == "Do not be!"
+
+    assert realizer.realize(
+        SemanticFrame(
+            Intent.ASSERT,
+            predicate="CONCEPT:eat",
+            predicate_modifiers=int(ModifierFlag.PAST | ModifierFlag.CAN),
+            arguments=(FrameArgument(EdgeType.AGENT, cat),),
+        ),
+        lang=Lang.EN,
+    ) == "The cat could eat."
+    assert realizer.realize(
+        SemanticFrame(
+            Intent.ASSERT,
+            predicate="CONCEPT:eat",
+            predicate_modifiers=int(ModifierFlag.PAST | ModifierFlag.CAN | ModifierFlag.NEG),
+            arguments=(FrameArgument(EdgeType.AGENT, cat),),
+        ),
+        lang=Lang.EN,
+    ) == "The cat could not eat."
+    assert realizer.realize(
+        SemanticFrame(
+            Intent.ASSERT,
+            predicate="CONCEPT:eat",
+            predicate_modifiers=int(ModifierFlag.PAST | ModifierFlag.MUST),
+            arguments=(FrameArgument(EdgeType.AGENT, cat),),
+        ),
+        lang=Lang.EN,
+    ) == "The cat had to eat."
+    assert realizer.realize(
+        SemanticFrame(
+            Intent.ASSERT,
+            predicate="CONCEPT:eat",
+            predicate_modifiers=int(ModifierFlag.PAST | ModifierFlag.MUST | ModifierFlag.NEG),
+            arguments=(FrameArgument(EdgeType.AGENT, cat),),
+        ),
+        lang=Lang.EN,
+    ) == "The cat did not have to eat."
+
+    # WANT|NEG with aux_type=modal and no adjacent neg element sets aux_emitted_kind="modal".
+    no_neg_cx = {
+        "lang": "EN",
+        "intent": "ASSERT",
+        "pattern": [
+            {"kind": "slot", "role": "AGENT", "pos": "NP", "optional": False},
+            {"kind": "aux", "aux_type": "modal", "agree_role": "AGENT", "optional": True},
+            {"kind": "pred", "pos": "VERB", "agree_role": "AGENT", "form": "finite", "optional": False},
+        ],
+        "frame_template": {"punctuation": "."},
+    }
+    f_want_neg = SemanticFrame(
+        Intent.ASSERT,
+        predicate="CONCEPT:eat",
+        predicate_modifiers=int(ModifierFlag.WANT | ModifierFlag.NEG),
+        arguments=(FrameArgument(EdgeType.AGENT, cat),),
+    )
+    assert realizer.realize(f_want_neg, lang=Lang.EN, construction=no_neg_cx) == "The cat does not want to eat."
+
+    for mods, expected in (
+        (int(ModifierFlag.PERF), "The cat has been in the box."),
+        (int(ModifierFlag.PAST | ModifierFlag.PERF), "The cat had been in the box."),
+        (int(ModifierFlag.FUT | ModifierFlag.PERF), "The cat will have been in the box."),
+    ):
+        f_loc_perf = SemanticFrame(
+            Intent.ASSERT,
+            predicate="CONCEPT:at_in",
+            predicate_modifiers=mods,
+            arguments=(FrameArgument(EdgeType.THEME, cat), FrameArgument(EdgeType.LOCATION, box)),
+        )
+        assert realizer.realize(f_loc_perf, lang=Lang.EN) == expected
+
+    # RP-07 (VI): PASSIVE marker "bị", stacked modals, optional PREP skip guard, negated YN "có".
+    f_vi_pass = SemanticFrame(
+        Intent.ASSERT,
+        predicate="CONCEPT:open",
+        predicate_modifiers=int(ModifierFlag.PASSIVE),
+        arguments=(FrameArgument(EdgeType.AGENT, box),),
+    )
+    vi_pass_txt = realizer.realize(f_vi_pass, lang=Lang.VI, construction_id="vi_assert_action")
+    assert vi_pass_txt == "Cái hộp bị mở."
+    assert not [t.text for t in vi_fe.analyze(vi_pass_txt).tokens if t.is_oov]
+
+    f_vi_stack = SemanticFrame(
+        Intent.ASSERT,
+        predicate="CONCEPT:eat",
+        predicate_modifiers=int(ModifierFlag.MUST | ModifierFlag.CAN),
+        arguments=(FrameArgument(EdgeType.AGENT, cat),),
+    )
+    assert "phải có thể ăn" in realizer.realize(f_vi_stack, lang=Lang.VI).lower()
+    f_vi_stack_neg = SemanticFrame(
+        Intent.ASSERT,
+        predicate="CONCEPT:eat",
+        predicate_modifiers=int(ModifierFlag.CAN | ModifierFlag.WANT | ModifierFlag.NEG),
+        arguments=(FrameArgument(EdgeType.AGENT, cat),),
+    )
+    assert "không thể muốn ăn" in realizer.realize(f_vi_stack_neg, lang=Lang.VI).lower()
+
+    f_vi_qty_no_loc = SemanticFrame(
+        Intent.ASK_WH,
+        predicate="CONCEPT:be",
+        predicate_modifiers=int(ModifierFlag.PAST | ModifierFlag.NEG),
+        arguments=(
+            FrameArgument(EdgeType.QUANTITY, FrameEntity(kind=NodeKind.QUERY_VAR, is_query=True)),
+            FrameArgument(EdgeType.THEME, FrameEntity("CONCEPT:apple", modifiers=int(ModifierFlag.PLURAL))),
+        ),
+    )
+    qty_txt = realizer.realize(f_vi_qty_no_loc, lang=Lang.VI, construction_id="vi_ask_wh_quantity")
+    assert "đã" not in qty_txt.lower() and "không" not in qty_txt.lower()
+
+    f_vi_yn_perf_neg = SemanticFrame(
+        Intent.ASK_YN,
+        predicate="CONCEPT:eat",
+        predicate_modifiers=int(ModifierFlag.PERF | ModifierFlag.NEG),
+        arguments=(FrameArgument(EdgeType.AGENT, cat),),
+    )
+    yn_perf_vi = realizer.realize(f_vi_yn_perf_neg, lang=Lang.VI).lower()
+    assert "có chưa" not in yn_perf_vi and "chưa ăn" in yn_perf_vi and yn_perf_vi.endswith("phải không?")
+
+    f_vi_yn_past_neg = SemanticFrame(
+        Intent.ASK_YN,
+        predicate="CONCEPT:eat",
+        predicate_modifiers=int(ModifierFlag.PAST | ModifierFlag.NEG),
+        arguments=(FrameArgument(EdgeType.AGENT, cat),),
+    )
+    yn_past_vi = realizer.realize(f_vi_yn_past_neg, lang=Lang.VI).lower()
+    assert "có đã không" not in yn_past_vi and "đã không ăn" in yn_past_vi and yn_past_vi.endswith("phải không?")
+
+    # RP-09: VI fallback preserves THEME & skips PRO_DROP AGENT, EN fallback preserves reflexives, pronouns keep relations.
+    student = FrameEntity("CONCEPT:student", modifiers=int(ModifierFlag.DEF))
+    book = FrameEntity("CONCEPT:book", modifiers=int(ModifierFlag.DEF))
+    vi_fb = realizer.vi._fallback_tokens(
+        SemanticFrame(
+            Intent.ASSERT,
+            predicate="CONCEPT:read",
+            arguments=(FrameArgument(EdgeType.AGENT, student), FrameArgument(EdgeType.THEME, book)),
+        ),
+        realizer,
+    )
+    vi_fb_joined = " ".join(vi_fb).lower()
+    assert "học sinh" in vi_fb_joined and "sách" in vi_fb_joined
+
+    vi_fb_pd = realizer.vi._fallback_tokens(
+        SemanticFrame(
+            Intent.ASSERT,
+            predicate="CONCEPT:eat",
+            arguments=(
+                FrameArgument(EdgeType.AGENT, FrameEntity("CONCEPT:cat", modifiers=int(ModifierFlag.PRO_DROP))),
+                FrameArgument(EdgeType.THEME, apple),
+            ),
+        ),
+        realizer,
+    )
+    assert any("táo" in tok.lower() for tok in vi_fb_pd)
+
+    shared_he = FrameEntity("CONCEPT:third_sg_m")
+    en_fb = realizer.en._fallback_tokens(
+        SemanticFrame(
+            Intent.ASSERT,
+            predicate="CONCEPT:see",
+            arguments=(FrameArgument(EdgeType.AGENT, shared_he), FrameArgument(EdgeType.PATIENT, shared_he)),
+        ),
+        realizer,
+    )
+    assert en_fb == ["he", "sees", "him"]
+
+    kitchen = FrameEntity("CONCEPT:kitchen", modifiers=int(ModifierFlag.DEF))
+    pron_rel = FrameEntity("CONCEPT:speaker", relations=((EdgeType.AT_IN, kitchen),))
+    assert realizer.en.render_np(pron_rel, is_subject=True) == "I in the kitchen"
+    assert realizer.en.render_np(pron_rel, is_subject=False) == "me in the kitchen"
+    vi_pron_rel = realizer.vi.render_np(pron_rel).lower()
+    assert "tôi" in vi_pron_rel and "trong" in vi_pron_rel and "bếp" in vi_pron_rel
+
+    # Unmapped non-query clause argument preserved without OOV preposition.
+    f_instr = SemanticFrame(
+        Intent.ASSERT,
+        predicate="CONCEPT:eat",
+        arguments=(
+            FrameArgument(EdgeType.AGENT, student),
+            FrameArgument(EdgeType.PATIENT, FrameEntity("CONCEPT:bread", modifiers=int(ModifierFlag.DEF))),
+            FrameArgument(EdgeType.INSTRUMENT, FrameEntity("CONCEPT:knife", modifiers=int(ModifierFlag.DEF))),
+        ),
+    )
+    assert realizer.realize(f_instr, lang=Lang.EN) == "The student eats the bread with the knife."
+
+    f_vi_yn_put = SemanticFrame(
+        Intent.ASK_YN,
+        predicate="CONCEPT:put",
+        arguments=(
+            FrameArgument(EdgeType.AGENT, student),
+            FrameArgument(EdgeType.THEME, FrameEntity("CONCEPT:key", modifiers=int(ModifierFlag.DEF))),
+        ),
+    )
+    vi_yn_put = realizer.realize(f_vi_yn_put, lang=Lang.VI).lower()
+    assert "chìa khóa" in vi_yn_put and vi_yn_put.endswith("không?")

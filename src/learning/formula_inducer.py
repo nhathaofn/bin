@@ -19,7 +19,7 @@ from src.representation import vi_surface as _VS
 from src.representation.en_surface import EnglishSurfaceFrontend, expand_contractions
 from src.representation.oov import ExtractedWrapper, SurfaceAnalysis, normalize_nfc
 from src.representation.realizer import SurfaceRealizer
-from src.utils import require_finite_float, require_strict_int
+from src.utils import parse_bool, require_finite_float, require_strict_int
 
 if TYPE_CHECKING:
     from src.memory.store import MemoryStore
@@ -518,15 +518,16 @@ class FormulaInducer:
         return (al.utt.lang.name, al.frame.intent.name, _pred_fam(al.frame.predicate), tuple(core))
 
     @staticmethod
-    def _build_template(lang: _G.Lang, intent: _G.Intent, pat: tuple[CorePatternSlot, ...], grp: Sequence[_Aligned]) -> dict[str, Any]:
+    def _build_template(lang: _G.Lang, intent: _G.Intent, pat: tuple[CorePatternSlot, ...], grp: Sequence[_Aligned], *, store_raw_examples: bool = False) -> dict[str, Any]:
         req = list(dict.fromkeys(s.role for s in pat if s.kind in {"slot", "wh"} and s.role and not s.optional))
         opt = list(dict.fromkeys(s.role for s in pat if s.kind in {"slot", "wh"} and s.role and s.optional and s.role not in req))
         preds = sorted({a.frame.predicate for a in grp if a.frame.predicate})
         punct = Counter(a.punct for a in grp if a.punct).most_common(1)[0][0] if grp else ("?" if intent in {_G.Intent.ASK_WH, _G.Intent.ASK_YN} else ".")
-        return {"required_roles": req, "optional_roles": opt, "predicates": [] if (preds and _pred_fam(preds[0]) == "ACTION" and len(preds) >= 2) else preds, "connectors": sorted({s.connector for s in pat if s.kind == "clause" and s.connector}), "punctuation": punct, ("example_vi" if lang == _G.Lang.VI else "example_en"): grp[0].core_text if grp else ""}
+        return {"required_roles": req, "optional_roles": opt, "predicates": [] if (preds and _pred_fam(preds[0]) == "ACTION" and len(preds) >= 2) else preds, "connectors": sorted({s.connector for s in pat if s.kind == "clause" and s.connector}), "punctuation": punct, ("example_vi" if lang == _G.Lang.VI else "example_en"): (grp[0].core_text if (store_raw_examples and grp) else "")}
 
-    def induce_candidates(self, examples: Sequence[ObservedUtterance], *, persist: bool = True, lambda_amb: float = 10.0, skip_duplicates: bool = True, created_tick: int = 0) -> InductionResult:
+    def induce_candidates(self, examples: Sequence[ObservedUtterance], *, persist: bool = True, lambda_amb: float = 10.0, skip_duplicates: bool = True, created_tick: int = 0, store_raw_examples: bool = False) -> InductionResult:
         """Induce 3-tier CxG candidates with Stitch MDL scoring (STRICTLY ``status='CANDIDATE'``)."""
+        keep_raw = parse_bool(store_raw_examples, "store_raw_examples")
         min_c = int(self.memory_config.formula_induction_min_count)
         lam = require_finite_float(lambda_amb, "lambda_amb", minimum=0.0)
         tick = require_strict_int(created_tick, "created_tick")
@@ -546,7 +547,9 @@ class FormulaInducer:
                 for gkey, grp in sorted(groups.items(), key=lambda kv: (-len(kv[1]), str(kv[0]))):
                     lang, intent = grp[0].utt.lang, grp[0].frame.intent
                     pat = merge_slot_sequences([a.slots for a in grp])
-                    tmpl, wraps, sents = self._build_template(lang, intent, pat, grp), tuple(sorted({w.wrapper_id for a in grp for w in a.wrappers})), tuple(a.utt.text for a in grp)
+                    tmpl = self._build_template(lang, intent, pat, grp, store_raw_examples=keep_raw)
+                    wraps = tuple(sorted({w.wrapper_id for a in grp for w in a.wrappers}))
+                    sents = tuple(a.utt.text for a in grp) if keep_raw else ()
                     confs = detect_conflicts(pat, intent, gkey[2], by_lang[lang.name], exist[lang.name])
                     mdl, pk = compute_mdl_gain(grp, pat, conflict_count=confs, lambda_amb=lam), (lang.name, _canon_key(intent.name, pat))
                     why = "empty_pattern" if not pat else ("below_min_count" if len(grp) < min_c else ("surface_conflict" if confs > 0 else ("duplicate_existing" if (skip_duplicates and pk in ekeys) else ("non_positive_mdl" if mdl.delta_l <= 0.0 else None))))
@@ -554,7 +557,7 @@ class FormulaInducer:
                         rejected.append(RejectedCandidate(lang, intent, pat, tmpl, len(grp), mdl, why, sents, wraps))
                         continue
                     ekeys.add(pk)
-                    cid = self.store.add_induction_candidate(lang.name, intent.name, [s.to_realizer_dict() for s in pat], frame_template=tmpl, match_count=len(grp), conflicts=0, mdl_gain=mdl.delta_l, sample_sentences=sents[:10], status="CANDIDATE", created_tick=tick) if persist else None
+                    cid = self.store.add_induction_candidate(lang.name, intent.name, [s.to_realizer_dict() for s in pat], frame_template=tmpl, match_count=len(grp), conflicts=0, mdl_gain=mdl.delta_l, sample_sentences=(sents[:10] if keep_raw else []), status="CANDIDATE", created_tick=tick) if persist else None
                     admitted.append(InducedCandidate(cid, lang, intent, pat, tmpl, len(grp), mdl, wraps, sents, status="CANDIDATE"))
         return InductionResult(tuple(admitted), tuple(rejected), len(examples))
 

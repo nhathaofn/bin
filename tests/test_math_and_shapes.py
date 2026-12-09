@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import json
 import math
 import pathlib
 import time
@@ -848,3 +849,148 @@ def test_m1_ref_cache_atomic_feedback_wm_and_tier2_cb(tmp_path: pathlib.Path) ->
     with pytest.raises(ValueError):
         wm.push_turn(torch.ones(1, cfg.preset.d_model), surprise=9.0, delta_state=torch.zeros(1, 1, 1, 1))
     assert len(wm) == 1 and wm.turn_count == 1 and wm.surprise_ema == ema1
+
+
+def test_slot_alignment_loss_masks_inactive_slots() -> None:
+    """NEW-P1-02: inactive slots outside active_slot_mask never compete in slot_alignment_loss."""
+    from src.learning.losses import slot_alignment_loss
+
+    # Slot 1 (active) & slot 2 (inactive) both target tok 1; only slot 1 should be supervised.
+    logits = torch.tensor(
+        [[[-20.0, -20.0], [-20.0, 20.0], [20.0, -20.0]]],
+        dtype=torch.float32,
+    )
+    attn = F.softmax(logits, dim=1)
+    targets = torch.tensor([[-100, 1, 1]], dtype=torch.long)
+    surf_mask = torch.ones((1, 2), dtype=torch.bool)
+    active_mask = torch.tensor([[True, True, False]], dtype=torch.bool)
+
+    loss_logits = slot_alignment_loss(
+        attn, targets, surf_mask, active_slot_mask=active_mask, slot_attn_logits=logits
+    )
+    loss_probs = slot_alignment_loss(attn, targets, surf_mask, active_slot_mask=active_mask)
+    assert float(loss_logits.item()) < 1e-4
+    assert float(loss_probs.item()) < 1e-4
+
+    # Without active_slot_mask, even optimal split p[1,1]=p[2,1]=0.5 hits the exact ln(2) floor.
+    eq_logits = torch.tensor(
+        [[[-20.0, -20.0], [-20.0, 10.0], [-20.0, 10.0]]],
+        dtype=torch.float32,
+    )
+    loss_unmasked = slot_alignment_loss(
+        F.softmax(eq_logits, dim=1), targets, surf_mask, slot_attn_logits=eq_logits
+    )
+    assert float(loss_unmasked.item()) >= math.log(2.0) - 1e-4
+
+
+def test_construction_scorer_distinct_seed_features_and_nan_safety() -> None:
+    """CR-19: 40/40 EN and 39/39 VI seed constructions have distinct, finite features + NaN guard."""
+    root = pathlib.Path(__file__).resolve().parent.parent
+    for fname, lang, expected_n, pair in (
+        ("constructions_en.json", Lang.EN, 40, ("en_assert_isa", "en_assert_possession")),
+        ("constructions_vi.json", Lang.VI, 39, ("vi_assert_copula", "vi_assert_possession")),
+    ):
+        rows = json.loads((root / "data" / "seed" / fname).read_text(encoding="utf-8"))
+        assert len(rows) == expected_n
+        feats_plain = C.ConstructionScorer.extract_row_features(rows, target_lang=lang, target_intent=Intent.ASSERT)
+        assert feats_plain.shape == (1, expected_n, C.ConstructionScorer.DEFAULT_FEAT_DIM)
+        assert bool(torch.isfinite(feats_plain).all())
+        vecs_plain = {tuple(round(float(x), 6) for x in row) for row in feats_plain[0].tolist()}
+        assert len(vecs_plain) == expected_n, f"{fname} had tied feature vectors without frame hints"
+
+        feats_ctx = C.ConstructionScorer.extract_row_features(
+            rows,
+            target_lang=lang,
+            target_intent=Intent.ASSERT,
+            frame_roles={"THEME", "IS_A"},
+            frame_predicate="CONCEPT:be",
+            frame_has_neg=True,
+        )
+        assert feats_ctx.shape == (1, expected_n, C.ConstructionScorer.DEFAULT_FEAT_DIM)
+        assert bool(torch.isfinite(feats_ctx).all())
+        vecs_ctx = {tuple(round(float(x), 6) for x in row) for row in feats_ctx[0].tolist()}
+        assert len(vecs_ctx) == expected_n, f"{fname} had tied feature vectors with frame hints"
+
+        by_id = {str(r["construction_id"]): idx for idx, r in enumerate(rows)}
+        assert not torch.allclose(feats_plain[0, by_id[pair[0]]], feats_plain[0, by_id[pair[1]]])
+
+    bad_rows = [
+        {"construction_id": "nan_row", "priority": float("nan"), "mdl_gain": float("inf"), "usage_count": float("-inf")},
+        {"construction_id": "inf_row", "priority": float("inf"), "mdl_gain": float("nan"), "usage_count": float("nan")},
+    ]
+    bad_feats = C.ConstructionScorer.extract_row_features(
+        bad_rows, collocation_scores=[float("nan"), float("inf")]
+    )
+    assert bool(torch.isfinite(bad_feats).all())
+    scorer = C.ConstructionScorer(64)
+    scores, best = scorer.score_rows(torch.zeros((1, 64)), bad_rows, collocation_scores=[float("nan"), float("-inf")])
+    assert bool(torch.isfinite(scores).all()) and best in {0, 1}
+
+    # Explicit 8-d ConstructionScorer remains backward-compatible.
+    scorer_8 = C.ConstructionScorer(64, feat_dim=8)
+    s8, b8 = scorer_8.score_rows(torch.zeros((1, 64)), bad_rows)
+    assert s8.shape == (2,) and bool(torch.isfinite(s8).all()) and b8 in {0, 1}
+
+
+def test_collator_slot_align_no_collision_and_cross_lingual_cx(tmp_path: pathlib.Path) -> None:
+    """NEW-P1-01 & NEW-P1-02: fallback align skips inactive/colliding slots & cross-lingual cx resolves."""
+    from scripts._common import SurfaceBatchCollator
+    from src.representation.frames import FrameArgument, FrameEntity, SemanticFrame
+
+    root = pathlib.Path(__file__).resolve().parent.parent
+    cfg = _cpu_cfg("bin-nano", "M1")
+    store = MemoryStore(
+        tmp_path / "base.db",
+        tmp_path / "user.db",
+        model_config=get_default_model_config(),
+        preset_name="bin-base",
+    )
+    try:
+        store.load_seed_dir(root / "data" / "seed")
+        collator = SurfaceBatchCollator(store, cfg)
+        an = collator.analyze_text("Translate door.", Lang.EN)
+        surf_mask = torch.ones((1, len(an.tokens)), dtype=torch.bool)
+        in_g = BinGraph(
+            Domain.NL,
+            Intent.TRANSLATE,
+            (
+                GraphNode(0, NodeKind.EVENT_PRED, None),
+                GraphNode(1, NodeKind.ENTITY, "CONCEPT:door"),
+            ),
+            (GraphEdge(0, 1, EdgeType.THEME),),
+        )
+        out_g = BinGraph(
+            Domain.NL,
+            Intent.TEACH_WORD,
+            (
+                GraphNode(0, NodeKind.EVENT_PRED, None),
+                GraphNode(1, NodeKind.ENTITY, "CONCEPT:door"),
+                GraphNode(2, NodeKind.ENTITY, "CONCEPT:door"),
+            ),
+            (GraphEdge(0, 1, EdgeType.THEME), GraphEdge(0, 2, EdgeType.TRANSLATION_OF)),
+        )
+        stt, _ = collator._pack_slot_align([in_g], [an], surf_mask, fallback_graphs=[out_g])
+        assert int(stt[0, 1].item()) >= 0
+        assert int(stt[0, 2].item()) == -100
+        assigned = [int(v) for v in stt[0].tolist() if v >= 0]
+        assert len(assigned) == len(set(assigned))
+
+        ent = FrameEntity("CONCEPT:door")
+        tgt_f = SemanticFrame(
+            Intent.TEACH_WORD,
+            arguments=(FrameArgument(EdgeType.THEME, ent), FrameArgument(EdgeType.TRANSLATION_OF, ent)),
+        )
+        cx_vi = collator._pack_constructions(
+            [Lang.VI], [Intent.TEACH_WORD], ["en_translate_concept"], target_frames=[tgt_f]
+        )
+        vi_rows = list(store.get_constructions(lang="VI", status=("SEED", "VERIFIED")))
+        vi_idx = int(cx_vi["cx_target_idx"][0].item())
+        assert vi_idx >= 0 and vi_rows[vi_idx]["construction_id"] == "vi_teach_word"
+        assert cx_vi["cx_features"].shape[-1] == C.ConstructionScorer.DEFAULT_FEAT_DIM
+
+        cx_swap = collator._pack_constructions([Lang.EN], [Intent.TRANSLATE], ["vi_translate_concept"])
+        en_rows = list(store.get_constructions(lang="EN", status=("SEED", "VERIFIED")))
+        en_idx = int(cx_swap["cx_target_idx"][0].item())
+        assert en_idx >= 0 and en_rows[en_idx]["construction_id"] == "en_translate_concept"
+    finally:
+        store.close()

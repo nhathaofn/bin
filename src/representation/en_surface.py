@@ -881,6 +881,23 @@ _EN_CONNECTOR_TEXT: dict[EdgeType, str] = {
     EdgeType.BUT: "but",
     EdgeType.SUB_CLAUSE: "that",
 }
+_EN_UNMAPPED_ROLES: frozenset[EdgeType] = frozenset(
+    {
+        EdgeType.THEME,
+        EdgeType.IS_A,
+        EdgeType.LOCATION,
+        EdgeType.RECIPIENT,
+        EdgeType.INSTRUMENT,
+        EdgeType.BENEFICIARY,
+        EdgeType.LOCKED_BY,
+    }
+)
+_EN_UNMAPPED_ROLE_PREP: dict[EdgeType, str] = {
+    EdgeType.LOCATION: "in",
+    EdgeType.RECIPIENT: "to",
+    EdgeType.INSTRUMENT: "with",
+    EdgeType.BENEFICIARY: "for",
+}
 
 
 class EnglishRealizer:
@@ -959,6 +976,16 @@ class EnglishRealizer:
         feats = rows[0].get("morph_features")
         return isinstance(feats, Mapping) and feats.get("countable") is False
 
+    def _is_be_predicate(self, predicate: str | None) -> bool:
+        if not predicate:
+            return False
+        if predicate == "CONCEPT:be":
+            return True
+        if cached_lookup_surface_rows(self.store, predicate, Lang.EN, "VERB"):
+            return False
+        adj_rows = cached_lookup_surface_rows(self.store, predicate, Lang.EN, "ADJ")
+        return bool(adj_rows and str(adj_rows[0]["surface"]).lower() == "born")
+
     def render_np(
         self,
         entity: FrameEntity,
@@ -1008,6 +1035,7 @@ class EnglishRealizer:
             and not entity.properties
             and not entity.quantity
             and entity.possessor is None
+            and not entity.relations
         ):
             use_subj = (
                 (role is None or role in _EN_SUBJECT_ROLES) if is_subject is None else is_subject
@@ -1019,6 +1047,17 @@ class EnglishRealizer:
         is_plural = bool(mods & int(ModifierFlag.PLURAL)) or is_plural_quantity(entity.quantity)
         if entity.literal_value is not None and entity.literal_value[:1].isupper():
             head = entity.literal_value
+            is_proper = True
+        elif (
+            cid in _EN_PRONOUN_SUBJ
+            and not entity.properties
+            and not entity.quantity
+            and entity.possessor is None
+        ):
+            use_subj = (
+                (role is None or role in _EN_SUBJECT_ROLES) if is_subject is None else is_subject
+            )
+            head = _EN_PRONOUN_SUBJ[cid] if use_subj else _EN_PRONOUN_OBJ[cid]
             is_proper = True
         else:
             # Single cached NOUN lookup yields both surface form and countability flag.
@@ -1104,7 +1143,7 @@ class EnglishRealizer:
             return "had"
         return "has" if person_num == "3sg" else "have"
 
-    def _modal_parts(self, mods: int) -> tuple[str | None, str]:
+    def _modal_parts(self, mods: int, *, inverted: bool = False) -> tuple[str | None, str]:
         """Return ``(finite_modal_aux, periphrastic_chain)`` preserving stacked modals.
 
         Examples: ``FUT | CAN`` -> ``("will", "be able to")``,
@@ -1112,6 +1151,7 @@ class EnglishRealizer:
         ``MUST | CAN`` -> ``("must", "be able to")``.
         """
         has_fut = bool(mods & int(ModifierFlag.FUT))
+        has_past = bool(mods & int(ModifierFlag.PAST))
         has_can = bool(mods & int(ModifierFlag.CAN))
         has_must = bool(mods & int(ModifierFlag.MUST))
         has_should = bool(mods & int(ModifierFlag.SHOULD))
@@ -1124,11 +1164,15 @@ class EnglishRealizer:
                 chain.append("be able to")
             return "will", " ".join(chain)
         if has_must:
+            if has_past:
+                if inverted or (mods & int(ModifierFlag.NEG)):
+                    return "did", ("have to be able to" if has_can else "have to")
+                return "had to", ("be able to" if has_can else "")
             return "must", ("be able to" if has_can else "")
         if has_should:
             return "should", ("be able to" if has_can else "")
         if has_can:
-            return "can", ""
+            return ("could" if has_past else "can"), ""
         return None, ""
 
     def _modal_word(self, mods: int) -> str | None:
@@ -1139,12 +1183,14 @@ class EnglishRealizer:
         lemma: str,
         mods: int,
         aux_kind: str,
+        *,
+        inverted: bool = False,
     ) -> str:
         has_perf = bool(mods & int(ModifierFlag.PERF))
         has_prog = bool(mods & int(ModifierFlag.PROG))
         has_pass = bool(mods & int(ModifierFlag.PASSIVE))
         if aux_kind == "modal":
-            _, chain = self._modal_parts(mods)
+            _, chain = self._modal_parts(mods, inverted=inverted)
             if has_perf and has_prog:
                 core = f"have been {self.morphology.inflect_verb(lemma, 'PROG')}"
             elif has_perf and has_pass:
@@ -1173,6 +1219,10 @@ class EnglishRealizer:
                 return self.morphology.inflect_verb(lemma, "PAST_PART")
             if has_prog:
                 return self.morphology.inflect_verb(lemma, "PROG")
+            if lemma == "be":
+                return ""
+            if lemma.startswith("be "):
+                return lemma[3:]
             return lemma
         if (mods & int(ModifierFlag.WANT)) and lemma != "want":
             return f"want to {lemma}"
@@ -1243,24 +1293,40 @@ class EnglishRealizer:
         pattern_agree_roles = {
             str(e["agree_role"]).upper() for e in pattern if e.get("agree_role")
         }
-        has_expletive_there = bool(
+        has_inverted_there = bool(
+            len(pattern) >= 2
+            and str(pattern[0].get("kind", "")).lower() == "aux"
+            and str(pattern[0].get("aux_type", "be")).lower() == "be"
+            and str(pattern[1].get("kind", "")).lower() == "literal"
+            and str(pattern[1].get("text", "")).strip().lower() == "there"
+        )
+        has_expletive_there = has_inverted_there or bool(
             pattern
             and str(pattern[0].get("kind", "")).lower() == "literal"
             and str(pattern[0].get("text", "")).strip().lower() == "there"
         )
+        pattern_roles: set[EdgeType] = set()
+        for pe in pattern:
+            if str(pe.get("kind", "")).lower() in {"slot", "wh"}:
+                try:
+                    pattern_roles.add(EdgeType[str(pe.get("role", "")).upper()])
+                except KeyError:
+                    pass
 
         out: list[str] = []
         aux_emitted_kind: str | None = None
+        aux_inverted = False
         neg_emitted = False
         pending_be_text: str | None = None
         pending_be_subject_role: str | None = None
         rendered_connectors: set[EdgeType] = set()
 
         def _flush_pending_be() -> None:
-            nonlocal pending_be_text
+            nonlocal pending_be_text, pending_be_subject_role
             if pending_be_text is not None:
                 out.append(pending_be_text)
                 pending_be_text = None
+            pending_be_subject_role = None
 
         for idx, elem in enumerate(pattern):
             kind = str(elem.get("kind", "")).lower()
@@ -1271,10 +1337,24 @@ class EnglishRealizer:
                     continue
                 text = str(elem.get("text", "")).strip()
                 if text:
-                    _flush_pending_be()
+                    is_inv_there = has_inverted_there and idx == 1 and text.lower() == "there"
+                    if not is_inv_there:
+                        _flush_pending_be()
                     if text == "i":
                         text = "I"
                     out.append(text)
+                    if is_inv_there:
+                        next_is_neg_lit = (
+                            idx + 1 < len(pattern)
+                            and str(pattern[idx + 1].get("kind", "")).lower() == "neg"
+                            and has_neg
+                        )
+                        if has_neg and not neg_emitted and not pattern_has_neg:
+                            out.append("not")
+                            neg_emitted = True
+                            _flush_pending_be()
+                        elif not next_is_neg_lit:
+                            _flush_pending_be()
 
             elif kind == "slot":
                 role_name = str(elem.get("role", "")).upper()
@@ -1364,11 +1444,15 @@ class EnglishRealizer:
                 agree_role_name = str(agree_role_raw).upper() if agree_role_raw else None
                 agree_ent = self._agree_entity(frame, agree_role_raw, pattern)
                 pnum = self._subject_person_number(agree_ent)
-                modal, modal_chain = self._modal_parts(mods)
                 next_is_neg = (
                     idx + 1 < len(pattern)
                     and str(pattern[idx + 1].get("kind", "")).lower() == "neg"
                     and has_neg
+                )
+                there_follows = bool(
+                    idx + 1 < len(pattern)
+                    and str(pattern[idx + 1].get("kind", "")).lower() == "literal"
+                    and str(pattern[idx + 1].get("text", "")).strip().lower() == "there"
                 )
                 subj_follows = bool(
                     agree_role_name
@@ -1379,12 +1463,23 @@ class EnglishRealizer:
                     )
                     and not has_expletive_there
                 )
+                is_inverted = bool(subj_follows or there_follows)
+                modal, modal_chain = self._modal_parts(mods, inverted=is_inverted)
 
                 if aux_type == "be":
-                    if modal:
-                        be_tail = f"{modal_chain} be" if modal_chain else "be"
-                        out.append(modal)
-                        if subj_follows and frame.get_arg(EdgeType[agree_role_name]):  # type: ignore[index]
+                    has_perf = bool(mods & int(ModifierFlag.PERF))
+                    if modal or has_perf:
+                        if modal:
+                            lead_aux = modal
+                            be_core = "have been" if has_perf else "be"
+                            be_tail = f"{modal_chain} {be_core}" if modal_chain else be_core
+                        else:
+                            lead_aux = self._inflect_have(mods, pnum)
+                            be_tail = "been"
+                        out.append(lead_aux)
+                        if there_follows:
+                            pending_be_text = be_tail
+                        elif subj_follows and frame.get_arg(EdgeType[agree_role_name]):  # type: ignore[index]
                             pending_be_subject_role = agree_role_name
                             pending_be_text = be_tail
                         elif next_is_neg:
@@ -1404,6 +1499,7 @@ class EnglishRealizer:
                             and not neg_emitted
                             and not pattern_has_neg
                             and not subj_follows
+                            and not there_follows
                         ):
                             out.append("not")
                             neg_emitted = True
@@ -1411,9 +1507,11 @@ class EnglishRealizer:
                     if modal:
                         out.append(modal)
                         aux_emitted_kind = "modal"
+                        aux_inverted = is_inverted
                     elif mods & int(ModifierFlag.WANT) and frame.predicate != "CONCEPT:want":
                         if has_neg and not next_is_neg:
                             out.append(f"{self._inflect_do(mods, pnum)} not want to")
+                            aux_emitted_kind = "modal"
                             neg_emitted = True
                         elif has_neg and next_is_neg:
                             out.append(self._inflect_do(mods, pnum))
@@ -1433,13 +1531,14 @@ class EnglishRealizer:
                     if modal:
                         out.append(modal)
                         aux_emitted_kind = "modal"
+                        aux_inverted = is_inverted
                     elif mods & int(ModifierFlag.PERF):
                         out.append(self._inflect_have(mods, pnum))
                         aux_emitted_kind = "have"
                     elif (mods & int(ModifierFlag.PROG)) or (mods & int(ModifierFlag.PASSIVE)):
                         out.append(self._inflect_be(mods, pnum))
                         aux_emitted_kind = "be"
-                    elif frame.predicate == "CONCEPT:be":
+                    elif self._is_be_predicate(frame.predicate):
                         out.append(self._inflect_be(mods, pnum))
                         aux_emitted_kind = "be"
                     elif not optional or has_neg:
@@ -1462,12 +1561,15 @@ class EnglishRealizer:
                     elif mods & int(ModifierFlag.PERF):
                         out.append(f"{self._inflect_have(mods, pnum)} not")
                         aux_emitted_kind = "have"
-                    elif (mods & int(ModifierFlag.PROG)) or (mods & int(ModifierFlag.PASSIVE)):
-                        out.append(f"{self._inflect_be(mods, pnum)} not")
-                        aux_emitted_kind = "be"
                     elif frame.intent == Intent.COMMAND:
                         out.append("do not")
                         aux_emitted_kind = "do"
+                    elif (mods & int(ModifierFlag.PROG)) or (mods & int(ModifierFlag.PASSIVE)):
+                        out.append(f"{self._inflect_be(mods, pnum)} not")
+                        aux_emitted_kind = "be"
+                    elif self._is_be_predicate(frame.predicate):
+                        out.append(f"{self._inflect_be(mods, pnum)} not")
+                        aux_emitted_kind = "be"
                     else:
                         out.append(f"{self._inflect_do(mods, pnum)} not")
                         aux_emitted_kind = "do"
@@ -1528,9 +1630,11 @@ class EnglishRealizer:
 
                     if form in {"base", "bare"}:
                         if aux_emitted_kind is not None:
-                            out.append(
-                                self._compose_verb_after_aux(lemma, mods, aux_emitted_kind)
+                            vp_aux = self._compose_verb_after_aux(
+                                lemma, mods, aux_emitted_kind, inverted=aux_inverted
                             )
+                            if vp_aux:
+                                out.append(vp_aux)
                         else:
                             out.append(lemma)
                     elif form == "prog":
@@ -1547,9 +1651,11 @@ class EnglishRealizer:
                             ):
                                 out.append("not")
                                 neg_emitted = True
-                            out.append(
-                                self._compose_verb_after_aux(lemma, mods, aux_emitted_kind)
+                            vp_aux = self._compose_verb_after_aux(
+                                lemma, mods, aux_emitted_kind, inverted=aux_inverted
                             )
+                            if vp_aux:
+                                out.append(vp_aux)
                         else:
                             need_neg = has_neg and not neg_emitted and not pattern_has_neg
                             vp, used_neg = self._compose_finite_verb_no_aux(
@@ -1586,6 +1692,18 @@ class EnglishRealizer:
                         out.append(f" and {conn_w} ".join(sub_texts))
 
         _flush_pending_be()
+
+        if out and pattern_roles and not rendered_connectors:
+            for arg in frame.arguments:
+                if (
+                    arg.role in _EN_UNMAPPED_ROLES
+                    and arg.role not in pattern_roles
+                    and not is_query_entity(arg.entity)
+                ):
+                    r = self.render_np(arg.entity, role=arg.role, is_subject=False)
+                    if r:
+                        prep = _EN_UNMAPPED_ROLE_PREP.get(arg.role)
+                        out.append(f"{prep} {r}" if prep else r)
 
         for sc in frame.sub_clauses:
             if sc.connector in rendered_connectors:
@@ -1635,12 +1753,29 @@ class EnglishRealizer:
             return ["could", "you", "clarify"]
         parts: list[str] = []
         mods = int(frame.predicate_modifiers)
-        subj = self._agree_entity(frame, None)
+        subj: FrameEntity | None = None
+        subj_idx: int | None = None
+        for fallback_role in (
+            EdgeType.AGENT,
+            EdgeType.POSSESSOR,
+            EdgeType.THEME,
+            EdgeType.EXPERIENCER,
+            EdgeType.TOPIC,
+        ):
+            for idx, arg in enumerate(frame.arguments):
+                if arg.role != fallback_role:
+                    continue
+                if subj is None:
+                    subj = arg.entity
+                s_txt = self.render_np(arg.entity, role=arg.role, is_subject=True)
+                if s_txt:
+                    subj = arg.entity
+                    subj_idx = idx
+                    parts.append(s_txt)
+                    break
+            if subj_idx is not None:
+                break
         pnum = self._subject_person_number(subj)
-        if subj is not None:
-            s_txt = self.render_np(subj, role=EdgeType.AGENT, is_subject=True)
-            if s_txt:
-                parts.append(s_txt)
         if frame.predicate:
             if frame.predicate in _EN_PREP_FALLBACK:
                 vp, _ = self._compose_finite_verb_no_aux(
@@ -1662,8 +1797,8 @@ class EnglishRealizer:
                     allow_modal=True,
                 )
                 parts.append(vp)
-        for arg in frame.arguments:
-            if arg.entity is subj:
+        for idx, arg in enumerate(frame.arguments):
+            if idx == subj_idx:
                 continue
             r = self.render_np(arg.entity, role=arg.role, is_subject=False)
             if r:

@@ -12,6 +12,7 @@ import os
 import pathlib
 import pickle
 import shutil
+import sqlite3
 import sys
 import tempfile
 import tomllib
@@ -56,7 +57,7 @@ from scripts._bundle_io import (  # noqa: E402
 )
 from src import config as _cfg  # noqa: E402
 from src.experiment import _unique_tmp_path, get_git_revision  # noqa: E402
-from src.memory.store import SCHEMA_VERSION, MemoryStore  # noqa: E402
+from src.memory.store import MULTI_VALUED_REL_TYPES, SCHEMA_VERSION, MemoryStore  # noqa: E402
 
 __all__ = [
     "BASE_DB_FILENAME",
@@ -280,6 +281,125 @@ def _db_with_sidecars(db_path: pathlib.Path) -> tuple[pathlib.Path, ...]:
     return (db_path, *(pathlib.Path(f"{db_path}{s}") for s in SIDECAR_SUFFIXES))
 
 
+def _clear_template_examples(raw_json: Any) -> str | None:
+    """Clear ``example_en``/``example_vi`` inside a JSON object string if non-empty."""
+    if not isinstance(raw_json, str) or not raw_json:
+        return None
+    try:
+        parsed = json.loads(raw_json)
+    except ValueError:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    changed = False
+    for key in ("example_en", "example_vi"):
+        if key in parsed and parsed[key] != "":
+            parsed[key] = ""
+            changed = True
+    if not changed:
+        return None
+    return json.dumps(parsed, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def _scrub_base_knowledge_for_export(
+    base_stage_path: pathlib.Path,
+    *,
+    include_user_facts: bool = False,
+) -> None:
+    """Scrub private/unverified rows & metadata from a staged ``base_knowledge.db`` and ``VACUUM``."""
+    _bio._req_bool(include_user_facts, "include_user_facts")
+    conn = sqlite3.connect(str(base_stage_path), timeout=5.0)
+    try:
+        conn.execute("PRAGMA busy_timeout = 5000")
+        conn.execute("PRAGMA secure_delete = ON")
+        tables = {
+            str(r[0])
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+        }
+        if "semantic_facts" in tables:
+            conn.execute("DELETE FROM semantic_facts WHERE status IN ('CANDIDATE', 'REJECTED')")
+            if not include_user_facts:
+                conn.execute("DELETE FROM semantic_facts WHERE LOWER(source) IN ('user', 'teach')")
+            for fid, raw_meta in conn.execute(
+                "SELECT fact_id, metadata_json FROM semantic_facts "
+                "WHERE metadata_json IS NOT NULL AND metadata_json != '{}'"
+            ).fetchall():
+                try:
+                    parsed = json.loads(raw_meta)
+                except (TypeError, ValueError):
+                    continue
+                if isinstance(parsed, dict) and "session_id" in parsed:
+                    parsed.pop("session_id", None)
+                    cleaned = json.dumps(parsed, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+                    conn.execute(
+                        "UPDATE semantic_facts SET metadata_json = ? WHERE fact_id = ?",
+                        (cleaned, int(fid)),
+                    )
+            for fid, src_id, rel_type, dst_id, fkind, pol, valid_to in conn.execute(
+                "SELECT fact_id, src_id, rel_type, dst_id, fact_kind, polarity, valid_to_tick "
+                "FROM semantic_facts WHERE conflict_flag = 1"
+            ).fetchall():
+                has_peer = False
+                if valid_to is None and fkind == "DEFINITIONAL":
+                    is_excl = str(rel_type) not in MULTI_VALUED_REL_TYPES
+                    pol_i = int(pol)
+                    peers = conn.execute(
+                        "SELECT dst_id, polarity FROM semantic_facts "
+                        "WHERE fact_id != ? AND src_id = ? AND rel_type = ? "
+                        "AND fact_kind = 'DEFINITIONAL' AND valid_to_tick IS NULL "
+                        "AND status IN ('SEED', 'VERIFIED')",
+                        (int(fid), str(src_id), str(rel_type)),
+                    ).fetchall()
+                    has_peer = any(
+                        (str(p_dst) == str(dst_id) and int(p_pol) != pol_i)
+                        or (is_excl and pol_i == 1 and int(p_pol) == 1 and str(p_dst) != str(dst_id))
+                        for p_dst, p_pol in peers
+                    )
+                if not has_peer:
+                    conn.execute(
+                        "UPDATE semantic_facts SET conflict_flag = 0, conflict_group = NULL WHERE fact_id = ?",
+                        (int(fid),),
+                    )
+        if "concept_relations" in tables:
+            conn.execute("DELETE FROM concept_relations WHERE status IN ('CANDIDATE', 'REJECTED')")
+        if "induction_candidates" in tables:
+            conn.execute("DELETE FROM induction_candidates WHERE status IN ('CANDIDATE', 'REJECTED')")
+            conn.execute(
+                "UPDATE induction_candidates SET sample_sentences_json = '[]' "
+                "WHERE sample_sentences_json != '[]'"
+            )
+            for cid, raw_tmpl in conn.execute(
+                "SELECT candidate_id, frame_template_json FROM induction_candidates"
+            ).fetchall():
+                cleaned = _clear_template_examples(raw_tmpl)
+                if cleaned is not None:
+                    conn.execute(
+                        "UPDATE induction_candidates SET frame_template_json = ? WHERE candidate_id = ?",
+                        (cleaned, int(cid)),
+                    )
+        if "constructions" in tables:
+            conn.execute("DELETE FROM constructions WHERE status IN ('CANDIDATE', 'REJECTED')")
+            for cx_id, raw_tmpl in conn.execute(
+                "SELECT construction_id, frame_template_json FROM constructions WHERE status != 'SEED'"
+            ).fetchall():
+                cleaned = _clear_template_examples(raw_tmpl)
+                if cleaned is not None:
+                    conn.execute(
+                        "UPDATE constructions SET frame_template_json = ? WHERE construction_id = ?",
+                        (cleaned, str(cx_id)),
+                    )
+        conn.commit()
+        mode = conn.execute("PRAGMA journal_mode = DELETE").fetchone()
+        if str(mode[0] if mode else "").lower() != "delete":
+            raise RuntimeError(f"Failed to switch staged {base_stage_path.name} to journal_mode=DELETE")
+        conn.execute("VACUUM")
+        conn.commit()
+    finally:
+        conn.close()
+    for sfx in SIDECAR_SUFFIXES:
+        pathlib.Path(f"{base_stage_path}{sfx}").unlink(missing_ok=True)
+
+
 def export_bundle(
     *,
     name: str | None = None,
@@ -303,18 +423,23 @@ def export_bundle(
     packs: Sequence[str | pathlib.Path] = (),
     vectors: str | pathlib.Path | None = None,
     include_user_memory: bool = False,
+    include_user_facts: bool = False,
     repo_root: pathlib.Path | None = None,
 ) -> ExportResult:
     """Export weights & WAL-clean SQLite snapshot(s) atomically into a ``ZIP_STORED`` ``.binpkg``.
 
-    ``include_user_memory`` is **strictly ``False`` by default** (enforced ``bool``). When
-    ``store is None``, source SQLite files are pre-validated read-only and backed up without
-    mutating ``DELETE``-mode or read-only files in place.
+    ``include_user_memory`` and ``include_user_facts`` are **strictly ``False`` by default**
+    (enforced ``bool``). Whenever ``include_user_memory`` is ``False``, the staged copy of
+    ``base_knowledge.db`` is scrubbed of unverified/rejected rows, ``session_id`` metadata,
+    raw induction/non-``SEED`` example text, and (unless ``include_user_facts=True``)
+    ``user``/``teach``-sourced semantic facts, then ``VACUUM``ed before integrity check and
+    SHA-256 hashing. Live source SQLite files are never mutated in place.
     """
     _bio._req_bool(init_weights, "init_weights")
     _bio._req_bool(prefer_ema, "prefer_ema")
     _bio._req_bool(allow_unsafe_pickle, "allow_unsafe_pickle")
     _bio._req_bool(include_user_memory, "include_user_memory")
+    _bio._req_bool(include_user_facts, "include_user_facts")
     _bio._req(
         int(checkpoint is not None) + int(state_dict is not None) + int(init_weights) == 1,
         "Provide exactly one weight source: --checkpoint, state_dict, or --init-weights.",
@@ -447,7 +572,9 @@ def export_bundle(
             user_stage = staging / USER_DB_FILENAME
 
             if store is not None:
-                store.safe_snapshot(base_stage, which="base", vacuum=True)
+                store.safe_snapshot(base_stage, which="base", vacuum=include_user_memory)
+                if not include_user_memory:
+                    _scrub_base_knowledge_for_export(base_stage, include_user_facts=include_user_facts)
                 _, base_dim, base_dtype, _ = _bio._inspect_sqlite_db(
                     base_stage, expected_role="base_knowledge", expected_dim=exp_dim,
                     expected_dtype=exp_dtype, require_embed_spec=True, require_delete_journal=True,
@@ -457,6 +584,12 @@ def export_bundle(
                     resolved_base, base_stage, expected_role="base_knowledge",
                     expected_dim=exp_dim, expected_dtype=exp_dtype, require_embed_spec=True,
                 )
+                if not include_user_memory:
+                    _scrub_base_knowledge_for_export(base_stage, include_user_facts=include_user_facts)
+                    _, base_dim, base_dtype, _ = _bio._inspect_sqlite_db(
+                        base_stage, expected_role="base_knowledge", expected_dim=exp_dim,
+                        expected_dtype=exp_dtype, require_embed_spec=True, require_delete_journal=True,
+                    )
             staged.append((BASE_DB_FILENAME, base_stage))
 
             if include_user_memory:
@@ -787,6 +920,7 @@ def _build_parser() -> argparse.ArgumentParser:
         ("--no-prefer-ema", "Export raw model weights instead of EMA."),
         ("--allow-unsafe-pickle", "Allow weights_only=False for trusted legacy .pt checkpoints on export."),
         ("--include-user-memory", "Include private user_memory.db (STRICTLY OFF by default)."),
+        ("--include-user-facts", "Retain verified user/teach semantic facts in base_knowledge.db (OFF by default)."),
         ("--keep-user-memory", "Keep existing target user_memory.db untouched (verified compatible)."),
         ("--overwrite-user-memory", "Explicitly allow replacing an existing target user_memory.db."),
     ):
@@ -862,6 +996,7 @@ def main(argv: list[str] | None = None) -> int:
                 packs=args.pack,
                 vectors=args.vectors,
                 include_user_memory=bool(args.include_user_memory),
+                include_user_facts=bool(args.include_user_facts),
             )
             m = re_.manifest
             _render(con, "Bundle Export OK", m, [

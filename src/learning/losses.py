@@ -351,12 +351,15 @@ def slot_alignment_loss(
     if bsz == 0 or m_slots == 0 or seq_len == 0:
         return _zero_loss(slot_attn_logits if slot_attn_logits is not None else slot_attn)
     sm = torch.ones((bsz, seq_len), device=dev, dtype=torch.bool) if surf_mask is None else as_bool_mask(surf_mask, (bsz, seq_len), dev, "surf_mask")
+    act_mask = as_bool_mask(active_slot_mask, (bsz, m_slots), dev, "active_slot_mask") if active_slot_mask is not None else None
     tgt = slot_token_targets.to(device=dev, dtype=torch.long)
     sup = tgt.ne(ignore_index) & (tgt >= 0) & (tgt < seq_len)
     safe_idx = torch.where(sup, tgt, torch.zeros_like(tgt))
     sup = sup & sm.gather(1, safe_idx)
+    if act_mask is not None:
+        sup = sup & act_mask
     bg = (as_bool_mask(bg_token_mask, (bsz, seq_len), dev, "bg_token_mask") & sm) if (bg_token_mask is not None and bg_w > 0.0) else None
-    act = (sup if active_slot_mask is None else as_bool_mask(active_slot_mask, (bsz, m_slots), dev, "active_slot_mask")) if bg is not None else None
+    act = (sup if act_mask is None else act_mask) if bg is not None else None
 
     with torch.amp.autocast(device_type=dev.type, enabled=False):
         if logits_bml is not None:

@@ -79,7 +79,8 @@ from src.learning.losses import (  # noqa: E402
 )
 from src.learning.replay import PrioritizedReplayManager  # noqa: E402
 from src.memory.store import MemoryStore  # noqa: E402
-from src.representation.graph import BinGraph, Domain, Intent, Lang  # noqa: E402
+from src.representation.frames import SemanticFrame  # noqa: E402
+from src.representation.graph import BinGraph, Domain, Intent, Lang, ModifierFlag  # noqa: E402
 from src.utils import normalize_nfc  # noqa: E402
 
 __all__ = ["ChatSession", "build_arg_parser", "main"]
@@ -359,10 +360,24 @@ class ChatSession:
         self.close()
 
     def close(self) -> None:
-        """Persist ``S_t`` snapshot and close ``MiniWorld`` + ``MemoryStore`` idempotently."""
+        """Discard any orphaned pending conflict, persist ``S_t`` snapshot, and close idempotently."""
         if self._closed:
             return
         try:
+            pc = getattr(self, "pending_conflict", None)
+            if pc is not None:
+                if hasattr(self, "store") and not self.store._closed:
+                    with contextlib.suppress(Exception):
+                        fid = pc.get("fact_id") if isinstance(pc, Mapping) else getattr(pc, "fact_id", None)
+                        if fid is not None and not isinstance(fid, bool):
+                            with self.store.transaction():
+                                cur = self.store.conn.execute(
+                                    "DELETE FROM main.semantic_facts WHERE fact_id = ? AND status = 'CANDIDATE'",
+                                    (int(fid),),
+                                )
+                            if cur.rowcount > 0:
+                                self.store.invalidate_graph_cache()
+                self.pending_conflict = None
             if not self._saved_on_exit and hasattr(self, "brain") and hasattr(self, "store") and not self.store._closed:
                 with contextlib.suppress(Exception):
                     self.save_session_state()
@@ -586,9 +601,20 @@ class ChatSession:
             )
             sel_cid = trace.get("selected_construction_id")
             tgt_lang = pred_graph.target_lang if pred_graph.target_lang in (Lang.EN, Lang.VI) else lang
-            if sel_cid is not None and (rows := self.store.get_constructions(lang=tgt_lang.name, intent=pred_graph.intent.name)):
+            if sel_cid is not None and (rows := self.store.get_constructions(lang=tgt_lang.name, intent=pred_graph.intent.name, status=("SEED", "VERIFIED"))):
                 turn_vec = masked_mean_pool(out.y_final.detach(), out.node_mask)
-                scores, _ = self.brain.model.construction_scorer.score_rows(turn_vec, rows, intent_id=pred_graph.intent, target_lang=tgt_lang, target_intent=pred_graph.intent)
+                scorer = self.brain.model.construction_scorer
+                try:
+                    pframe = SemanticFrame.from_bin_graph(pred_graph)
+                    f_roles = {arg.role.name for arg in pframe.arguments}
+                    f_pred = pframe.predicate
+                    f_neg = bool(int(pframe.predicate_modifiers) & int(ModifierFlag.NEG))
+                except (ValueError, KeyError):
+                    f_roles, f_pred, f_neg = scorer.graph_structural_hints(pred_graph)
+                scores, _ = scorer.score_rows(
+                    turn_vec, rows, intent_id=pred_graph.intent, target_lang=tgt_lang, target_intent=pred_graph.intent,
+                    frame_roles=f_roles, frame_predicate=f_pred, frame_has_neg=f_neg,
+                )
                 sel_idx = next((i for i, r in enumerate(rows) if str(r.get("construction_id")) == str(sel_cid)), None)
                 if sel_idx is not None and sel_idx < int(scores.numel()):
                     trace["selected_construction_score"] = float(scores[sel_idx].item())

@@ -32,6 +32,7 @@ from src.memory.facts import (
     MULTI_VALUED_REL_TYPES,
     VALID_FACT_KINDS,
     FactWriteResult,
+    _status_sql,
     add_semantic_fact_impl,
     fact_dedup_key,
     get_active_facts_impl,
@@ -429,9 +430,11 @@ def _validate_lang(lang: str) -> str:
 
 def _status_filter_clause(
     status: str | Sequence[str] | set[str] | frozenset[str] | None,
+    *,
+    include_candidates: bool = False,
 ) -> tuple[str, list[str]]:
     if status is None:
-        return "status != 'REJECTED'", []
+        return _status_sql(include_candidates=include_candidates), []
     if isinstance(status, str):
         return "status = ?", [_validate_status(status)]
     vals = [_validate_status(str(s)) for s in status]
@@ -670,7 +673,7 @@ class MemoryStore:
         self._graph_version: int = 0
         self._knowledge_version: int = 0
         self._savepoint_seq: int = 0
-        self._graph_cache: dict[tuple[bool, bool, bool], _GraphCache] = {}
+        self._graph_cache: dict[tuple[bool, bool, bool, bool], _GraphCache] = {}
 
         try:
             self.conn.execute("PRAGMA busy_timeout = 5000")
@@ -1299,6 +1302,7 @@ class MemoryStore:
         onto_type: str | None = None,
         status: str | Sequence[str] | set[str] | frozenset[str] | None = None,
         include_packs: bool = True,
+        include_candidates: bool = False,
     ) -> list[dict[str, Any]]:
         """List concepts from `main` (and attached read-only packs if enabled)."""
         self._ensure_open()
@@ -1307,7 +1311,9 @@ class MemoryStore:
         if onto_type is not None:
             clauses.append("onto_type = ?")
             params.append(onto_type)
-        st_clause, st_params = _status_filter_clause(status)
+        st_clause, st_params = _status_filter_clause(
+            status, include_candidates=include_candidates
+        )
         if st_clause:
             clauses.append(st_clause)
             params.extend(st_params)
@@ -1354,6 +1360,7 @@ class MemoryStore:
         dst_id: str | None = None,
         status: str | Sequence[str] | set[str] | frozenset[str] | None = None,
         include_packs: bool = True,
+        include_candidates: bool = False,
     ) -> list[dict[str, Any]]:
         """Query ontology relations across `main` and attached read-only packs."""
         self._ensure_open()
@@ -1368,7 +1375,9 @@ class MemoryStore:
         if dst_id is not None:
             clauses.append("dst_id = ?")
             params.append(dst_id)
-        st_clause, st_params = _status_filter_clause(status)
+        st_clause, st_params = _status_filter_clause(
+            status, include_candidates=include_candidates
+        )
         if st_clause:
             clauses.append(st_clause)
             params.extend(st_params)
@@ -1477,15 +1486,17 @@ class MemoryStore:
         by_lemma: bool = False,
         limit: int | None = None,
         include_packs: bool = True,
+        include_candidates: bool = False,
     ) -> list[dict[str, Any]]:
         """Look up English candidate senses across `main` and attached read-only packs."""
         self._ensure_open()
         norm = normalize_nfc(surface).strip().lower()
         if not norm:
             return []
+        st_clause, _ = _status_filter_clause(None, include_candidates=include_candidates)
         clauses = [
             "(surface = ? OR lemma = ?)" if by_lemma else "surface = ?",
-            "status != 'REJECTED'",
+            st_clause,
         ]
         params: list[Any] = [norm, norm] if by_lemma else [norm]
         if pos is not None:
@@ -1517,6 +1528,7 @@ class MemoryStore:
         no_accent_only: bool = False,
         limit: int | None = None,
         include_packs: bool = True,
+        include_candidates: bool = False,
     ) -> list[dict[str, Any]]:
         """Look up Vietnamese candidate senses (NFC exact, optional unaccented fallback)."""
         self._ensure_open()
@@ -1526,9 +1538,10 @@ class MemoryStore:
         lim = _normalize_limit(limit)
         if lim == 0:
             return []
+        st_clause, _ = _status_filter_clause(None, include_candidates=include_candidates)
 
         def _query(col: str, key: str, kind: str) -> list[dict[str, Any]]:
-            clauses = [f"{col} = ?", "status != 'REJECTED'"]
+            clauses = [f"{col} = ?", st_clause]
             params: list[Any] = [key]
             if pos is not None:
                 clauses.append("pos = ?")
@@ -1564,12 +1577,14 @@ class MemoryStore:
         *,
         pos: str | None = None,
         include_packs: bool = True,
+        include_candidates: bool = False,
     ) -> list[dict[str, Any]]:
         """Reverse lookup: return candidate surface entries realizing `concept_id` in `lang`."""
         self._ensure_open()
         lang_up = _validate_lang(lang)
         table = "lexicon_en" if lang_up == "EN" else "lexicon_vi"
-        clauses = ["concept_id = ?", "status != 'REJECTED'"]
+        st_clause, _ = _status_filter_clause(None, include_candidates=include_candidates)
+        clauses = ["concept_id = ?", st_clause]
         params: list[Any] = [concept_id]
         if pos is not None:
             clauses.append("pos = ?")
@@ -1737,9 +1752,10 @@ class MemoryStore:
         fact_kind: str | None = None,
         active_only: bool = True,
         include_packs: bool = True,
+        include_candidates: bool = False,
         limit: int | None = None,
     ) -> list[dict[str, Any]]:
-        """Query semantic facts (by default active `valid_to_tick IS NULL` only)."""
+        """Query semantic facts (by default active `SEED`/`VERIFIED` rows only)."""
         return get_active_facts_impl(
             self,
             src_id=src_id,
@@ -1748,6 +1764,7 @@ class MemoryStore:
             fact_kind=fact_kind,
             active_only=active_only,
             include_packs=include_packs,
+            include_candidates=include_candidates,
             limit=limit,
         )
 
@@ -1757,13 +1774,15 @@ class MemoryStore:
         conflict_group: str | None = None,
         active_only: bool = True,
         include_packs: bool = True,
+        include_candidates: bool = False,
     ) -> list[dict[str, Any]]:
-        """Return semantic facts flagged with `conflict_flag = 1`."""
+        """Return semantic facts flagged with `conflict_flag = 1` (`SEED`/`VERIFIED` by default)."""
         return get_conflicting_facts_impl(
             self,
             conflict_group=conflict_group,
             active_only=active_only,
             include_packs=include_packs,
+            include_candidates=include_candidates,
         )
 
     # -- Tier 3: Episodic Memory & M3 Sleep / DER++ APIs (user_mem) ---------
@@ -2451,6 +2470,7 @@ class MemoryStore:
         intent: str | None = None,
         status: str | Sequence[str] | set[str] | frozenset[str] | None = None,
         include_packs: bool = True,
+        include_candidates: bool = False,
     ) -> list[dict[str, Any]]:
         """List constructions across `main` and attached packs, ordered by priority DESC."""
         self._ensure_open()
@@ -2462,7 +2482,9 @@ class MemoryStore:
         if intent is not None:
             clauses.append("intent = ?")
             params.append(intent)
-        st_clause, st_params = _status_filter_clause(status)
+        st_clause, st_params = _status_filter_clause(
+            status, include_candidates=include_candidates
+        )
         if st_clause:
             clauses.append(st_clause)
             params.extend(st_params)
@@ -2525,6 +2547,7 @@ class MemoryStore:
         nuance_tag: str | None = None,
         status: str | Sequence[str] | set[str] | frozenset[str] | None = None,
         include_packs: bool = True,
+        include_candidates: bool = False,
     ) -> list[dict[str, Any]]:
         """Query pragmatic wrappers across `main` and attached read-only packs."""
         self._ensure_open()
@@ -2542,7 +2565,9 @@ class MemoryStore:
         if nuance_tag is not None:
             clauses.append("nuance_tag = ?")
             params.append(nuance_tag)
-        st_clause, st_params = _status_filter_clause(status)
+        st_clause, st_params = _status_filter_clause(
+            status, include_candidates=include_candidates
+        )
         if st_clause:
             clauses.append(st_clause)
             params.extend(st_params)
@@ -2591,6 +2616,7 @@ class MemoryStore:
         rel_type: str | None = None,
         status: str | Sequence[str] | set[str] | frozenset[str] | None = None,
         include_packs: bool = True,
+        include_candidates: bool = False,
     ) -> list[dict[str, Any]]:
         """Query collocations across `main` and attached read-only packs."""
         self._ensure_open()
@@ -2608,7 +2634,9 @@ class MemoryStore:
         if rel_type is not None:
             clauses.append("rel_type = ?")
             params.append(rel_type)
-        st_clause, st_params = _status_filter_clause(status)
+        st_clause, st_params = _status_filter_clause(
+            status, include_candidates=include_candidates
+        )
         if st_clause:
             clauses.append(st_clause)
             params.extend(st_params)
@@ -2700,7 +2728,7 @@ class MemoryStore:
         self._ensure_open()
         clauses: list[str] = []
         params: list[Any] = []
-        st_clause, st_params = _status_filter_clause(status)
+        st_clause, st_params = _status_filter_clause(status, include_candidates=True)
         if st_clause:
             clauses.append(st_clause)
             params.extend(st_params)
@@ -2841,6 +2869,7 @@ class MemoryStore:
         limit: int | None = None,
         include_packs: bool = True,
         include_ontology: bool = False,
+        include_candidates: bool = False,
     ) -> list[dict[str, Any]]:
         """Query 1-hop facts (and optionally ontology edges) incident to `entity_id`."""
         return query_hop_impl(
@@ -2852,10 +2881,20 @@ class MemoryStore:
             limit=limit,
             include_packs=include_packs,
             include_ontology=include_ontology,
+            include_candidates=include_candidates,
         )
 
-    def _cache_stamp(self, *, include_packs: bool) -> tuple[Any, ...]:
-        return cache_stamp_impl(self, include_packs=include_packs)
+    def _cache_stamp(
+        self,
+        *,
+        include_packs: bool,
+        include_candidates: bool = False,
+    ) -> tuple[Any, ...]:
+        return cache_stamp_impl(
+            self,
+            include_packs=include_packs,
+            include_candidates=include_candidates,
+        )
 
     def _get_graph_cache(
         self,
@@ -2863,12 +2902,14 @@ class MemoryStore:
         active_only: bool,
         include_packs: bool,
         include_ontology: bool,
+        include_candidates: bool = False,
     ) -> _GraphCache:
         return get_graph_cache_impl(
             self,
             active_only=active_only,
             include_packs=include_packs,
             include_ontology=include_ontology,
+            include_candidates=include_candidates,
         )
 
     def hybrid_retrieve(
@@ -2880,6 +2921,7 @@ class MemoryStore:
         active_only: bool = True,
         include_packs: bool = True,
         include_ontology: bool = False,
+        include_candidates: bool = False,
     ) -> list[RetrievedFact]:
         """Tier-1 HippoRAG-style hybrid retrieval: `w_vec * cos(q, e_f) + w_ppr * ppr_norm(f)`."""
         return hybrid_retrieve_impl(
@@ -2890,11 +2932,21 @@ class MemoryStore:
             active_only=active_only,
             include_packs=include_packs,
             include_ontology=include_ontology,
+            include_candidates=include_candidates,
         )
 
-    def should_use_ann(self, fact_count: int | None = None) -> bool:
+    def should_use_ann(
+        self,
+        fact_count: int | None = None,
+        *,
+        include_candidates: bool = False,
+    ) -> bool:
         """Return `True` when `fact_count` exceeds `retrieval.ann_switch_threshold`."""
-        return should_use_ann_impl(self, fact_count=fact_count)
+        return should_use_ann_impl(
+            self,
+            fact_count=fact_count,
+            include_candidates=include_candidates,
+        )
 
     # -- Crash-safe WAL snapshot --------------------------------------------
 

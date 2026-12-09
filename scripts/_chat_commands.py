@@ -410,7 +410,7 @@ def _commit_definitional_override(session: ChatSession, src_id: str, rel_type: s
     """Promote/write a ``DEFINITIONAL`` fact as ``VERIFIED``, expire main competitors, sync ontology & keep RO-pack flags."""
     store = session.store
     main_before, _ = _find_competing_definitional(store, src_id, rel_type, dst_id, pol)
-    res = store.add_semantic_fact(src_id, rel_type, dst_id, fact_kind="DEFINITIONAL", polarity=pol, valid_from_tick=session.tick, source="teach", status="VERIFIED", embed=emb_blob, metadata={"session_id": session.session_id})
+    res = store.add_semantic_fact(src_id, rel_type, dst_id, fact_kind="DEFINITIONAL", polarity=pol, valid_from_tick=session.tick, source="teach", status="VERIFIED", embed=emb_blob)
     cids = sorted({*(int(x) for x in res.conflict_ids), *(int(r["fact_id"]) for r in main_before if int(r["fact_id"]) != int(res.fact_id))})
     group = res.conflict_group or (f"{src_id}|{rel_type}" if rel_type not in MULTI_VALUED_REL_TYPES else f"{src_id}|{rel_type}|{dst_id}")
     with store.transaction():
@@ -511,7 +511,7 @@ def _teach_fact(session: ChatSession, body: str) -> None:
     with torch.no_grad():
         emb = _proto_blob(session, src_id, dst_id)
         if kind == "TRANSIENT":
-            res = session.store.add_semantic_fact(src_id, rel_type, dst_id, fact_kind=kind, polarity=pol, valid_from_tick=session.tick, source="teach", status="VERIFIED", embed=emb, metadata={"session_id": session.session_id})
+            res = session.store.add_semantic_fact(src_id, rel_type, dst_id, fact_kind=kind, polarity=pol, valid_from_tick=session.tick, source="teach", status="VERIFIED", embed=emb)
             if res.action == "superseded" or res.superseded_ids:
                 session.console.print(Text(f"Updated TRANSIENT fact #{res.fact_id}: {pt}({src_id}, {rel_type}, {dst_id}) — superseded {list(res.superseded_ids)} with valid_to_tick={session.tick} (0 backward).", style="green"))
             else:
@@ -519,14 +519,14 @@ def _teach_fact(session: ChatSession, body: str) -> None:
             return
         ident = session.store.conn.execute("SELECT fact_id FROM main.semantic_facts WHERE src_id = ? AND rel_type = ? AND dst_id = ? AND polarity = ? AND fact_kind = 'DEFINITIONAL' AND valid_to_tick IS NULL AND status IN ('SEED', 'VERIFIED') LIMIT 1", (src_id, rel_type, dst_id, pol)).fetchone()
         if ident is not None:
-            res = session.store.add_semantic_fact(src_id, rel_type, dst_id, fact_kind=kind, polarity=pol, valid_from_tick=session.tick, source="teach", status="VERIFIED", embed=emb, metadata={"session_id": session.session_id})
+            res = session.store.add_semantic_fact(src_id, rel_type, dst_id, fact_kind=kind, polarity=pol, valid_from_tick=session.tick, source="teach", status="VERIFIED", embed=emb)
             _sync_ontology_relation(session.store, src_id, rel_type, dst_id, pol, ())
             session.console.print(Text(f"Fact #{res.fact_id} ({res.action}, {kind}): {pt}({src_id}, {rel_type}, {dst_id}) tick={session.tick} (0 backward).", style="green"))
             return
         main_c, pack_c = _find_competing_definitional(session.store, src_id, rel_type, dst_id, pol)
         if (main_c or pack_c) and not force:
             _discard_pending_if_other(session, (src_id, rel_type, dst_id), pol)
-            res = session.store.add_semantic_fact(src_id, rel_type, dst_id, fact_kind=kind, polarity=pol, valid_from_tick=session.tick, source="teach", status="CANDIDATE", embed=emb, metadata={"session_id": session.session_id})
+            res = session.store.add_semantic_fact(src_id, rel_type, dst_id, fact_kind=kind, polarity=pol, valid_from_tick=session.tick, source="teach", status="CANDIDATE", embed=emb)
             is_excl = rel_type not in MULTI_VALUED_REL_TYPES
             group = f"{src_id}|{rel_type}" if is_excl else f"{src_id}|{rel_type}|{dst_id}"
             session.pending_conflict = {"fact_id": int(res.fact_id), "conflict_ids": [int(r["fact_id"]) for r in main_c], "conflict_group": group, "triple": (src_id, rel_type, dst_id), "polarity": pol, "embed": emb}

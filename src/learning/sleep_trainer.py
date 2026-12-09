@@ -9,6 +9,7 @@ import inspect
 import math
 import os
 import pathlib
+import pickle
 import random
 import re
 import uuid
@@ -603,10 +604,26 @@ class SleepTrainer:
             stale.unlink(missing_ok=True)
         return saved
 
-    def load_checkpoint(self, path: str | pathlib.Path, *, load_optimizer: bool = True, load_scheduler: bool = True, load_ema: bool = True, load_cbp: bool = True, load_rng_state: bool = True, strict: bool = True) -> CheckpointState:
-        """Restore model & trainer state; syncs EMA to loaded weights if ``load_ema=False`` or absent."""
+    def load_checkpoint(self, path: str | pathlib.Path, *, load_optimizer: bool = True, load_scheduler: bool = True, load_ema: bool = True, load_cbp: bool = True, load_rng_state: bool = True, strict: bool = True, allow_unsafe_pickle: bool = False) -> CheckpointState:
+        """Restore model & trainer state; syncs EMA to loaded weights if ``load_ema=False`` or absent.
+
+        Loads with ``weights_only=True`` by default (fail-closed). Pass
+        ``allow_unsafe_pickle=True`` only for trusted legacy checkpoints.
+        """
+        if not isinstance(allow_unsafe_pickle, bool):
+            raise TypeError(f"allow_unsafe_pickle must be a bool, got {type(allow_unsafe_pickle).__name__}")
         src = pathlib.Path(path)
-        payload = torch.load(src, map_location="cpu", weights_only=False)
+        try:
+            payload = torch.load(src, map_location="cpu", weights_only=not allow_unsafe_pickle)
+        except (pickle.UnpicklingError, RuntimeError) as exc:
+            if not allow_unsafe_pickle:
+                raise ValueError(
+                    f"Failed to load checkpoint {src} safely with weights_only=True "
+                    f"(pass allow_unsafe_pickle=True only for trusted legacy checkpoints): {exc}"
+                ) from exc
+            raise
+        if not isinstance(payload, Mapping):
+            raise ValueError(f"Unsupported checkpoint payload in {src}: expected Mapping, got {type(payload).__name__}")
         self.model.load_state_dict(payload["model"], strict=strict)
         if self.ema is not None:
             if load_ema and payload.get("ema") is not None:

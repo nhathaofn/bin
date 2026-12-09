@@ -857,7 +857,7 @@ def test_phase3_slot_pointer_grads_temp_scaling_and_chat_calibration(
     res = resolve_cli_config(preset="bin-nano", variant="M1", device="cpu", seed=42)
     eff, mcfg = res.effective, res.model_config
     model = build_variant_model(eff).eval()
-    assert count_parameters(model)["total"] == 1_749_125
+    assert count_parameters(model)["total"] == 1_749_637  # +512 = (24-8)*32 from CR-19 ConstructionScorer feat_dim
 
     # Saturated slot_alignment_loss with slot_attn_logits escapes clamp_min(1e-8) dead zone.
     s_logits = torch.tensor([[[-40.0, 40.0, 0.0], [40.0, -40.0, 0.0]]], requires_grad=True)

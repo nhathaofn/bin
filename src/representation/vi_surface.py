@@ -615,6 +615,23 @@ _VI_WH_BY_ROLE: dict[EdgeType, str] = {
     EdgeType.IS_A: "gì",
     EdgeType.HAS_PROP: "như thế nào",
 }
+_VI_UNMAPPED_ROLES: frozenset[EdgeType] = frozenset(
+    {
+        EdgeType.THEME,
+        EdgeType.IS_A,
+        EdgeType.LOCATION,
+        EdgeType.RECIPIENT,
+        EdgeType.INSTRUMENT,
+        EdgeType.BENEFICIARY,
+        EdgeType.LOCKED_BY,
+    }
+)
+_VI_UNMAPPED_ROLE_PREP: dict[EdgeType, str] = {
+    EdgeType.LOCATION: "ở",
+    EdgeType.RECIPIENT: "cho",
+    EdgeType.BENEFICIARY: "cho",
+}
+_VI_TENSE_TOKENS: frozenset[str] = frozenset({"đã", "đang", "sẽ"})
 _VI_CONNECTOR_TEXT: dict[EdgeType, str] = {
     EdgeType.BECAUSE: "vì",
     EdgeType.IF_THEN: "nếu",
@@ -705,6 +722,7 @@ class VietnameseRealizer:
             and not entity.properties
             and not entity.quantity
             and entity.possessor is None
+            and not entity.relations
         ):
             return head
 
@@ -714,11 +732,12 @@ class VietnameseRealizer:
 
         if has_quant:
             np_parts.append(normalize_nfc(str(entity.quantity)))
-        elif is_plural and not is_proper:
+        elif is_plural and not is_proper and cid not in _VI_PRONOUNS:
             np_parts.append("các" if (mods & int(ModifierFlag.DEF)) else "những")
         elif (
             (mods & int(ModifierFlag.INDEF))
             and not is_proper
+            and cid not in _VI_PRONOUNS
             and not is_plural_quantity(entity.quantity)
         ):
             np_parts.append("một")
@@ -776,6 +795,26 @@ class VietnameseRealizer:
 
         return " ".join(np_parts)
 
+    def _modal_markers(
+        self,
+        mods: int,
+        predicate: str | None,
+        *,
+        after_neg: bool = False,
+        after_co: bool = False,
+    ) -> list[str]:
+        """Return ordered Vietnamese modal markers preserving stacked modal flags."""
+        markers: list[str] = []
+        if mods & int(ModifierFlag.MUST):
+            markers.append("phải")
+        if mods & int(ModifierFlag.SHOULD):
+            markers.append("nên")
+        if mods & int(ModifierFlag.CAN):
+            markers.append("thể" if (not markers and (after_neg or after_co)) else "có thể")
+        if (mods & int(ModifierFlag.WANT)) and predicate != "CONCEPT:want":
+            markers.append("muốn")
+        return markers
+
     def _modal_marker(
         self,
         mods: int,
@@ -784,15 +823,8 @@ class VietnameseRealizer:
         after_neg: bool = False,
         after_co: bool = False,
     ) -> str | None:
-        if mods & int(ModifierFlag.CAN):
-            return "thể" if (after_neg or after_co) else "có thể"
-        if mods & int(ModifierFlag.MUST):
-            return "phải"
-        if mods & int(ModifierFlag.SHOULD):
-            return "nên"
-        if (mods & int(ModifierFlag.WANT)) and predicate != "CONCEPT:want":
-            return "muốn"
-        return None
+        markers = self._modal_markers(mods, predicate, after_neg=after_neg, after_co=after_co)
+        return " ".join(markers) if markers else None
 
     def _tense_markers(
         self,
@@ -820,9 +852,7 @@ class VietnameseRealizer:
             markers.append("đang")
 
         if include_modal:
-            mod_w = self._modal_marker(mods, predicate)
-            if mod_w:
-                markers.append(mod_w)
+            markers.extend(self._modal_markers(mods, predicate))
         return markers
 
     def _compose_vi_neg_word(self, mods: int, intent: Intent, style: str = "vi_khong") -> str:
@@ -848,6 +878,14 @@ class VietnameseRealizer:
         has_aux = any(str(e.get("kind", "")).lower() == "aux" for e in pattern)
         has_neg_slot = any(str(e.get("kind", "")).lower() == "neg" for e in pattern)
 
+        pattern_roles: set[EdgeType] = set()
+        for pe in pattern:
+            if str(pe.get("kind", "")).lower() in {"slot", "wh"}:
+                try:
+                    pattern_roles.add(EdgeType[str(pe.get("role", "")).upper()])
+                except KeyError:
+                    pass
+
         out: list[str] = []
         tense_emitted = False
         neg_emitted = False
@@ -855,15 +893,24 @@ class VietnameseRealizer:
         pending_prog_after_neg = False
         rendered_connectors: set[EdgeType] = set()
 
+        def _pop_preceding_yn_co(end_idx: int) -> int:
+            co_idx = end_idx - 1
+            while co_idx >= 0 and out[co_idx] in _VI_TENSE_TOKENS:
+                co_idx -= 1
+            if co_idx >= 0 and out[co_idx] == "có":
+                out.pop(co_idx)
+                return end_idx - 1
+            return end_idx
+
         def _flush_pending_after_neg(*, after_neg: bool) -> None:
             nonlocal pending_modal_after_neg, pending_prog_after_neg
             if pending_modal_after_neg:
                 after_co = bool(out and out[-1] == "có")
-                mw = self._modal_marker(
-                    mods, frame.predicate, after_neg=after_neg, after_co=after_co
+                out.extend(
+                    self._modal_markers(
+                        mods, frame.predicate, after_neg=after_neg, after_co=after_co
+                    )
                 )
-                if mw:
-                    out.append(mw)
                 pending_modal_after_neg = False
             if pending_prog_after_neg:
                 out.append("đang")
@@ -896,7 +943,7 @@ class VietnameseRealizer:
                     and low_t == "không"
                     and idx == len(pattern) - 1
                     and (mods & int(ModifierFlag.NEG))
-                    and "không" in out
+                    and ("không" in out or "chưa" in out)
                 ):
                     out.append("phải không")
                     continue
@@ -1007,11 +1054,11 @@ class VietnameseRealizer:
                 elif aux_type == "modal":
                     after_neg = bool(out and out[-1] in {"không", "chưa"})
                     after_co = bool(out and out[-1] == "có")
-                    mw = self._modal_marker(
+                    mws = self._modal_markers(
                         mods, frame.predicate, after_neg=after_neg, after_co=after_co
                     )
-                    if mw:
-                        out.append(mw)
+                    if mws:
+                        out.extend(mws)
                     elif not optional:
                         out.append("thể" if (after_neg or after_co) else "có thể")
                 elif aux_type == "be":
@@ -1025,13 +1072,36 @@ class VietnameseRealizer:
                 nw = self._compose_vi_neg_word(mods, frame.intent, style)
                 if nw == "chưa" and out and out[-1] == "đã":
                     out.pop()
-                if frame.intent == Intent.ASK_YN and nw == "không" and out and out[-1] == "có":
-                    out.pop()
+                if frame.intent == Intent.ASK_YN and nw in {"không", "chưa"} and out:
+                    _pop_preceding_yn_co(len(out))
                 out.append(nw)
                 neg_emitted = True
                 _flush_pending_after_neg(after_neg=True)
 
             elif kind == "pred":
+                pred_pos = str(elem.get("pos", "VERB")).upper()
+                if pred_pos == "PREP" and optional:
+                    has_loc_slot = any(
+                        str(p.get("kind", "")).lower() == "slot"
+                        and str(p.get("role", "")).upper() == "LOCATION"
+                        for p in pattern[idx + 1 :]
+                    )
+                    has_overt_loc = any(
+                        not (ent.modifiers & int(ModifierFlag.PRO_DROP))
+                        for ent in frame.get_args(EdgeType.LOCATION)
+                    )
+                    if (
+                        not frame.predicate
+                        or frame.predicate in {"CONCEPT:be", "CONCEPT:exist"}
+                        or (has_loc_slot and not has_overt_loc)
+                        or (
+                            not has_overt_loc
+                            and not cached_lookup_surface_rows(
+                                self.store, frame.predicate, Lang.VI, "ADP"
+                            )
+                        )
+                    ):
+                        continue
                 _flush_pending_after_neg(after_neg=bool(out and out[-1] in {"không", "chưa"}))
                 if not frame.predicate:
                     continue
@@ -1041,7 +1111,7 @@ class VietnameseRealizer:
                         has_neg
                         and not has_neg_slot
                         and not neg_emitted
-                        and bool(self._modal_marker(mods, frame.predicate))
+                        and bool(self._modal_markers(mods, frame.predicate))
                     )
                     defer_prog = (
                         has_neg
@@ -1065,9 +1135,9 @@ class VietnameseRealizer:
                         injected.append(nw)
                         neg_emitted = True
                         if defer_modal:
-                            mw = self._modal_marker(mods, frame.predicate, after_neg=True)
-                            if mw:
-                                injected.append(mw)
+                            injected.extend(
+                                self._modal_markers(mods, frame.predicate, after_neg=True)
+                            )
                         if defer_prog:
                             injected.append("đang")
                 elif has_neg and not has_neg_slot and not neg_emitted:
@@ -1081,39 +1151,24 @@ class VietnameseRealizer:
                     insert_at = len(out)
                     if insert_at > 0 and out[insert_at - 1].lower() == "ở":
                         insert_at -= 1
-                    if insert_at > 0 and out[insert_at - 1] == "có":
-                        if injected[0] == "có thể":
-                            injected[0] = "thể"
-                        elif frame.intent == Intent.ASK_YN and injected[0] == "không":
-                            out.pop(insert_at - 1)
-                            insert_at -= 1
+                    if insert_at > 0 and out[insert_at - 1] == "có" and injected[0] == "có thể":
+                        injected[0] = "thể"
+                    elif frame.intent == Intent.ASK_YN and any(
+                        tok in {"không", "chưa"} for tok in injected
+                    ):
+                        insert_at = _pop_preceding_yn_co(insert_at)
                     out[insert_at:insert_at] = injected
 
-                pred_pos = str(elem.get("pos", "VERB")).upper()
-                if pred_pos == "PREP" and optional:
-                    has_loc_slot = any(
-                        str(p.get("kind", "")).lower() == "slot"
-                        and str(p.get("role", "")).upper() == "LOCATION"
-                        for p in pattern[idx + 1 :]
-                    )
-                    has_overt_loc = any(
-                        not (ent.modifiers & int(ModifierFlag.PRO_DROP))
-                        for ent in frame.get_args(EdgeType.LOCATION)
-                    )
-                    if (
-                        frame.predicate in {"CONCEPT:be", "CONCEPT:exist"}
-                        or (has_loc_slot and not has_overt_loc)
-                        or (
-                            not has_overt_loc
-                            and not cached_lookup_surface_rows(
-                                self.store, frame.predicate, Lang.VI, "ADP"
-                            )
-                        )
-                    ):
-                        continue
                 pref = "ADP" if pred_pos == "PREP" else pred_pos
                 surf = self.lookup_surface(frame.predicate, pref)
                 if surf:
+                    if (
+                        pred_pos == "VERB"
+                        and (mods & int(ModifierFlag.PASSIVE))
+                        and not (out and out[-1] in {"bị", "được"})
+                        and not surf.lower().startswith(("bị ", "được "))
+                    ):
+                        out.append("bị")
                     if out and out[-1].lower() == "ở" and surf.lower().startswith("ở "):
                         surf = surf[2:].strip()
                     out.append(surf)
@@ -1141,6 +1196,24 @@ class VietnameseRealizer:
                         out.append(f" và {conn_w} ".join(sub_texts))
 
         _flush_pending_after_neg(after_neg=bool(out and out[-1] in {"không", "chưa"}))
+
+        if out and pattern_roles and not rendered_connectors:
+            extra_tokens: list[str] = []
+            for arg in frame.arguments:
+                if (
+                    arg.role in _VI_UNMAPPED_ROLES
+                    and arg.role not in pattern_roles
+                    and not is_query_entity(arg.entity)
+                ):
+                    r = self.render_np(arg.entity)
+                    if r:
+                        prep = _VI_UNMAPPED_ROLE_PREP.get(arg.role)
+                        extra_tokens.append(f"{prep} {r}" if prep else r)
+            if extra_tokens:
+                if frame.intent == Intent.ASK_YN and out[-1] in {"không", "phải không"}:
+                    out[-1:-1] = extra_tokens
+                else:
+                    out.extend(extra_tokens)
 
         for sc in frame.sub_clauses:
             if sc.connector in rendered_connectors:
@@ -1191,17 +1264,26 @@ class VietnameseRealizer:
         parts: list[str] = []
         mods = int(frame.predicate_modifiers)
         has_neg = bool(mods & int(ModifierFlag.NEG))
-        topic = frame.get_arg(EdgeType.TOPIC)
-        if topic is not None:
-            t_str = self.render_np(topic)
-            if t_str:
-                parts.extend([t_str, "thì"])
+        emitted_idxs: set[int] = set()
+        for idx, arg in enumerate(frame.arguments):
+            if arg.role == EdgeType.TOPIC:
+                t_str = self.render_np(arg.entity)
+                if t_str:
+                    parts.extend([t_str, "thì"])
+                    emitted_idxs.add(idx)
+                    break
+        subj_idx: int | None = None
         for role in (EdgeType.AGENT, EdgeType.THEME, EdgeType.EXPERIENCER):
-            ent = frame.get_arg(role)
-            if ent is not None:
-                s = self.render_np(ent)
+            for idx, arg in enumerate(frame.arguments):
+                if arg.role != role or idx in emitted_idxs:
+                    continue
+                s = self.render_np(arg.entity)
                 if s:
                     parts.append(s)
+                    subj_idx = idx
+                    emitted_idxs.add(idx)
+                    break
+            if subj_idx is not None:
                 break
         if has_neg:
             defer_prog = bool((mods & int(ModifierFlag.FUT)) and (mods & int(ModifierFlag.PROG)))
@@ -1217,17 +1299,23 @@ class VietnameseRealizer:
             if nw == "chưa" and parts and parts[-1] == "đã":
                 parts.pop()
             parts.append(nw)
-            mw = self._modal_marker(mods, frame.predicate, after_neg=True)
-            if mw:
-                parts.append(mw)
+            parts.extend(self._modal_markers(mods, frame.predicate, after_neg=True))
             if defer_prog:
                 parts.append("đang")
         else:
             parts.extend(self._tense_markers(mods, include_modal=True, predicate=frame.predicate))
         if frame.predicate:
-            parts.append(self.lookup_surface(frame.predicate, "VERB"))
-        for arg in frame.arguments:
-            if arg.role in {EdgeType.TOPIC, EdgeType.AGENT, EdgeType.THEME, EdgeType.EXPERIENCER}:
+            v_surf = self.lookup_surface(frame.predicate, "VERB")
+            if (
+                v_surf
+                and (mods & int(ModifierFlag.PASSIVE))
+                and not (parts and parts[-1] in {"bị", "được"})
+                and not v_surf.lower().startswith(("bị ", "được "))
+            ):
+                parts.append("bị")
+            parts.append(v_surf)
+        for idx, arg in enumerate(frame.arguments):
+            if idx in emitted_idxs:
                 continue
             s = self.render_np(arg.entity)
             if s:

@@ -562,3 +562,53 @@ def test_store_read_cache_bounded_lru_on_oov(seeded_store: MemoryStore) -> None:
     assert ("oov_hot_en", False) in cache.en_lexicon and ("oov_en_0", False) not in cache.en_lexicon
     seeded_store.upsert_lexicon_en("quuxword", "quuxword", "NOUN", "CONCEPT:box")
     assert get_store_cache(seeded_store) is cache and len(cache.en_lexicon) == 0 and cache.max_entries == 64
+
+
+def test_induce_candidates_redacts_raw_examples_by_default_and_supports_opt_in(
+    seeded_store: MemoryStore, inducer: FormulaInducer,
+) -> None:
+    """Default ``store_raw_examples=False`` omits raw utterances from DB rows & templates (V-P0-02)."""
+    en_utts, vi_utts = _en_three_inside(), _vi_five_variants()
+    res_en = inducer.induce_candidates(en_utts, persist=True, created_tick=1)
+    res_vi = inducer.induce_candidates(vi_utts, persist=True, created_tick=2)
+    assert len(res_en.admitted) == 1 and len(res_vi.admitted) == 1
+    en_c, vi_c = res_en.admitted[0], res_vi.admitted[0]
+    assert en_c.candidate_id is not None and vi_c.candidate_id is not None
+    assert en_c.source_examples == () and vi_c.source_examples == ()
+    assert en_c.frame_template["example_en"] == "" and vi_c.frame_template["example_vi"] == ""
+
+    by_id = {int(r["candidate_id"]): r for r in inducer.list_candidates(status="CANDIDATE")}
+    row_en, row_vi = by_id[en_c.candidate_id], by_id[vi_c.candidate_id]
+    assert row_en["sample_sentences"] == [] and row_en["sample_sentences_json"] == "[]"
+    assert row_vi["sample_sentences"] == [] and row_vi["sample_sentences_json"] == "[]"
+    assert row_en["frame_template"]["example_en"] == "" and row_vi["frame_template"]["example_vi"] == ""
+    assert "sleeps" not in row_en["frame_template_json"].lower()
+    assert "phòng" not in row_vi["frame_template_json"].lower()
+
+    low = inducer.induce_candidates(en_utts[:2], persist=False)
+    assert low.rejected and low.rejected[0].source_examples == ()
+    assert low.rejected[0].frame_template["example_en"] == ""
+
+    rep_en = inducer.verify_candidate(en_c.candidate_id, seed=42, promote_on_pass=True, updated_tick=3)
+    rep_vi = inducer.verify_candidate(vi_c.candidate_id, seed=42, promote_on_pass=True, updated_tick=4)
+    assert rep_en.promoted and rep_en.construction_id and rep_vi.promoted and rep_vi.construction_id
+    cx_en = seeded_store.get_construction(rep_en.construction_id)
+    cx_vi = seeded_store.get_construction(rep_vi.construction_id)
+    assert cx_en is not None and cx_en["frame_template"]["example_en"] == ""
+    assert cx_vi is not None and cx_vi["frame_template"]["example_vi"] == ""
+
+    # Explicit opt-in store_raw_examples=True preserves verbatim examples for debug callers.
+    opt_en = inducer.induce_candidates(en_utts, persist=True, skip_duplicates=False, store_raw_examples=True, created_tick=5).admitted[0]
+    opt_vi = inducer.induce_candidates(vi_utts, persist=True, skip_duplicates=False, store_raw_examples=True, created_tick=6).admitted[0]
+    assert opt_en.candidate_id is not None and opt_vi.candidate_id is not None
+    assert opt_en.source_examples == tuple(u.text for u in en_utts)
+    assert opt_vi.source_examples == tuple(u.text for u in vi_utts)
+    opt_rows = {int(r["candidate_id"]): r for r in inducer.list_candidates(status="CANDIDATE")}
+    assert opt_rows[opt_en.candidate_id]["sample_sentences"] == [u.text for u in en_utts]
+    assert "the cat sleeps inside the box" in opt_rows[opt_en.candidate_id]["frame_template"]["example_en"].lower()
+    assert opt_rows[opt_vi.candidate_id]["sample_sentences"] == [u.text for u in vi_utts]
+    assert "không ở trong phòng" in opt_rows[opt_vi.candidate_id]["frame_template"]["example_vi"].lower()
+
+    for bad_flag in (1, "yes", None):
+        with pytest.raises(ValueError, match="store_raw_examples"):
+            inducer.induce_candidates([], persist=False, store_raw_examples=bad_flag)  # type: ignore[arg-type]

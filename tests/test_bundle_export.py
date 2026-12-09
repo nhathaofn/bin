@@ -61,7 +61,7 @@ def _make_populated_db(
             store.load_seed_dir()
         store.upsert_concept("CONCEPT:cat", "ENTITY", gloss_en="cat", gloss_vi="con mèo", embed=vec)
         store.upsert_concept("CONCEPT:box", "CONTAINER", gloss_en="box", gloss_vi="cái hộp", embed=_unit_vec(dim, 8))
-        store.add_semantic_fact("CONCEPT:cat", "AT_IN", "CONCEPT:box", fact_kind="TRANSIENT", embed=vec, valid_from_tick=1)
+        store.add_semantic_fact("CONCEPT:cat", "AT_IN", "CONCEPT:box", fact_kind="TRANSIENT", source="seed", embed=vec, valid_from_tick=1)
         if include_private:
             store.upsert_session("priv-sess", current_tick=3, active_lang="VI", state_blob=b"\xca\xfe\xba\xbe")
             store.add_episode("VI", "Bí mật riêng tư của người dùng ạ", output_text="Đã ghi nhớ.", session_id="priv-sess", embed=vec)
@@ -995,3 +995,205 @@ def test_p2_zip_attrs_reserved_json_vectors_stale_cleanup_and_strict_schema_type
         torch.save({"model_state_dict": {"w": torch.tensor([1.0])}, "resolved_config": {"verifier_temperature": bad_vt}}, bckpt)
         with pytest.raises(ValueError, match="verifier_temperature"):
             eb.export_bundle(output=tmp_path / "bvt.binpkg", db_dir=src_dir, checkpoint=bckpt, preset="bin-nano", variant="M1")
+
+
+def test_v_p0_02_privacy_scrub_four_vectors_chat_close_and_opt_in_facts(tmp_path: pathlib.Path) -> None:
+    """Default ``.binpkg`` export scrubs all 4 privacy vectors & wipes free pages via ``VACUUM``."""
+    import io
+
+    from rich.console import Console
+
+    from scripts.chat import ChatSession
+
+    # 1) ChatSession: /teach omits session_id metadata, and close() deletes orphaned pending_conflict CANDIDATE.
+    chat_dir = tmp_path / "chat_priv"
+    con = Console(file=io.StringIO(), force_terminal=False, no_color=True, highlight=False, width=120)
+    with ChatSession(
+        db_dir=chat_dir, preset="bin-nano", variant="M1", device="cpu",
+        session_id="s63_v2_chat_sess", auto_seed=False, console=con,
+    ) as sess:
+        assert sess.handle_line("/teach fact cat AT_IN box transient") is True
+        assert sess.handle_line("/teach fact cat IS_A animal definitional") is True
+        assert sess.handle_line("/teach fact cat IS_A animal definitional --neg") is True
+        assert sess.pending_conflict is not None
+        orphan_id = int(sess.pending_conflict["fact_id"])
+        assert sess.store.conn.execute(
+            "SELECT status FROM main.semantic_facts WHERE fact_id = ?", (orphan_id,)
+        ).fetchone()[0] == "CANDIDATE"
+        assert sess.handle_line("/quit") is False
+    assert sess.pending_conflict is None
+
+    c_chat = sqlite3.connect(str(chat_dir / "base_knowledge.db"))
+    try:
+        assert c_chat.execute(
+            "SELECT COUNT(*) FROM semantic_facts WHERE status = 'CANDIDATE'"
+        ).fetchone()[0] == 0
+        metas = [str(r[0]) for r in c_chat.execute("SELECT metadata_json FROM semantic_facts").fetchall()]
+        assert metas and all("session_id" not in m and "s63_v2_chat_sess" not in m for m in metas)
+    finally:
+        c_chat.close()
+
+    # 2) Build a base_knowledge.db containing all 4 leak vectors + legitimate SEED rows.
+    src_dir = tmp_path / "scrub_src"
+    base_db, user_db = src_dir / "base_knowledge.db", src_dir / "user_memory.db"
+    cfg = load_model_config(REPO_ROOT)
+    dim = cfg.presets["bin-nano"].concept_vec_dim
+    vec = _unit_vec(dim, 17)
+    pat = [{"kind": "literal", "text": "near", "optional": False}]
+
+    with MemoryStore(base_db, user_db, model_config=cfg, preset_name="bin-nano") as st:
+        st.upsert_concept("CONCEPT:cat", "ENTITY", gloss_en="cat", gloss_vi="con mèo", embed=vec)
+        st.upsert_concept("CONCEPT:box", "CONTAINER", gloss_en="box", gloss_vi="cái hộp", embed=vec)
+        st.upsert_construction(
+            "CX_SEED_KEEP", "EN", "ASSERT", "seed_keep", pat,
+            {"punctuation": ".", "example_en": "SEED_EXAMPLE_KEEP_001"},
+            status="SEED",
+        )
+        st.add_concept_relation("CONCEPT:cat", "IS_A", "CONCEPT:animal", status="SEED")
+        st.add_concept_relation("ENTITY:CAND_REL_555", "IS_A", "CONCEPT:animal", status="CANDIDATE")
+        st.add_concept_relation("ENTITY:REJ_REL_666", "IS_A", "CONCEPT:animal", status="REJECTED")
+
+        # Seed fact carrying legacy session_id plus a harmless key to preserve.
+        st.add_semantic_fact(
+            "CONCEPT:cat", "AT_IN", "CONCEPT:box", fact_kind="DEFINITIONAL",
+            source="seed", status="VERIFIED", embed=vec,
+            metadata={"session_id": "s63_v2_legacy_sess", "note": "SEED_META_KEEP_002"},
+        )
+        # Vector (a): user / teach VERIFIED facts (with legacy session_id on teach fact).
+        st.add_semantic_fact(
+            "ENTITY:USER_FACT_SENTINEL_111", "AT_IN", "CONCEPT:box",
+            fact_kind="TRANSIENT", source="user", status="VERIFIED", embed=vec,
+        )
+        st.add_semantic_fact(
+            "ENTITY:TEACH_FACT_SENTINEL_222", "IS_A", "CONCEPT:animal",
+            fact_kind="DEFINITIONAL", source="teach", status="VERIFIED", embed=vec,
+            metadata={"session_id": "s63_v2_teach_sess"},
+        )
+        # Vector (c): CANDIDATE and REJECTED conflict rows.
+        st.add_semantic_fact(
+            "ENTITY:CAND_FACT_SENTINEL_333", "IS_A", "CONCEPT:animal",
+            fact_kind="DEFINITIONAL", source="seed", status="CANDIDATE", embed=vec,
+        )
+        st.add_semantic_fact(
+            "ENTITY:REJ_FACT_SENTINEL_444", "IS_A", "CONCEPT:animal",
+            fact_kind="DEFINITIONAL", source="seed", status="REJECTED", embed=vec,
+        )
+        # Vector (d): induction_candidates (CANDIDATE, REJECTED, VERIFIED) + promoted non-SEED construction.
+        st.add_induction_candidate(
+            "EN", "ASSERT", pat,
+            frame_template={"punctuation": ".", "example_en": "PRIVATE_CAND_UTT_777"},
+            sample_sentences=["PRIVATE_CAND_UTT_777"], status="CANDIDATE",
+        )
+        st.add_induction_candidate(
+            "VI", "ASSERT", pat,
+            frame_template={"punctuation": ".", "example_vi": "PRIVATE_REJ_UTT_778"},
+            sample_sentences=["PRIVATE_REJ_UTT_778"], status="REJECTED",
+        )
+        prom_id = st.add_induction_candidate(
+            "EN", "ASSERT", pat,
+            frame_template={
+                "punctuation": ".",
+                "example_en": "PRIVATE_PROMOTED_EX_999",
+                "example_vi": "PRIVATE_VI_EX_998",
+            },
+            sample_sentences=["PRIVATE_USER_UTTERANCE_888"], status="CANDIDATE",
+        )
+        prom_cx = st.verify_induction_candidate(prom_id, force=True)
+        st.add_episode("EN", "PRIVATE_EPISODE_000", output_text="hidden", session_id="s63_v2_legacy_sess")
+
+    ckpt = _make_tiny_ckpt(tmp_path / "ckpt.pt")
+    always_scrubbed = (
+        b"s63_v2_legacy_sess",
+        b"s63_v2_teach_sess",
+        b"CAND_FACT_SENTINEL_333",
+        b"REJ_FACT_SENTINEL_444",
+        b"CAND_REL_555",
+        b"REJ_REL_666",
+        b"PRIVATE_CAND_UTT_777",
+        b"PRIVATE_REJ_UTT_778",
+        b"PRIVATE_USER_UTTERANCE_888",
+        b"PRIVATE_PROMOTED_EX_999",
+        b"PRIVATE_VI_EX_998",
+        b"PRIVATE_EPISODE_000",
+    )
+    user_fact_sentinels = (b"USER_FACT_SENTINEL_111", b"TEACH_FACT_SENTINEL_222")
+
+    # 3) Default export (via db_dir= AND via live store=) scrubs all 4 vectors from tables & raw bytes.
+    pkg_default = tmp_path / "scrubbed_default.binpkg"
+    eb.export_bundle(output=pkg_default, db_dir=src_dir, checkpoint=ckpt, preset="bin-nano", variant="M1")
+    assert eb.inspect_bundle(pkg_default, verify=True).verified is True
+
+    pkg_store = tmp_path / "scrubbed_store.binpkg"
+    with MemoryStore(base_db, user_db, model_config=cfg, preset_name="bin-nano") as live_st:
+        eb.export_bundle(output=pkg_store, store=live_st, checkpoint=ckpt, preset="bin-nano", variant="M1")
+        # Live source DB must remain completely unmutated.
+        assert live_st.conn.execute("SELECT COUNT(*) FROM main.semantic_facts").fetchone()[0] == 5
+        assert live_st.conn.execute("SELECT COUNT(*) FROM main.induction_candidates").fetchone()[0] == 3
+    assert eb.inspect_bundle(pkg_store, verify=True).verified is True
+
+    for pkg in (pkg_default, pkg_store):
+        raw_pkg = pkg.read_bytes()
+        for tok in (*always_scrubbed, *user_fact_sentinels):
+            assert tok not in raw_pkg, f"Leaked {tok!r} in raw bytes of {pkg.name}"
+        assert b"SEED_EXAMPLE_KEEP_001" in raw_pkg and b"SEED_META_KEEP_002" in raw_pkg
+
+        ext_db = tmp_path / f"chk_{pkg.stem}.db"
+        with zipfile.ZipFile(pkg, "r") as zf:
+            ext_db.write_bytes(zf.read("base_knowledge.db"))
+        conn = sqlite3.connect(str(ext_db))
+        try:
+            sf_rows = conn.execute("SELECT src_id, source, status, metadata_json FROM semantic_facts").fetchall()
+            assert len(sf_rows) == 1 and sf_rows[0][0] == "CONCEPT:cat" and sf_rows[0][1] == "seed"
+            assert json.loads(sf_rows[0][3]) == {"note": "SEED_META_KEEP_002"}
+            cr_rows = conn.execute("SELECT src_id, status FROM concept_relations").fetchall()
+            assert cr_rows == [("CONCEPT:cat", "SEED")]
+            ic_rows = conn.execute(
+                "SELECT status, sample_sentences_json, frame_template_json FROM induction_candidates"
+            ).fetchall()
+            assert len(ic_rows) == 1 and ic_rows[0][0] == "VERIFIED" and ic_rows[0][1] == "[]"
+            ic_tmpl = json.loads(ic_rows[0][2])
+            assert ic_tmpl["example_en"] == "" and ic_tmpl["example_vi"] == ""
+            seed_t = json.loads(conn.execute(
+                "SELECT frame_template_json FROM constructions WHERE construction_id = 'CX_SEED_KEEP'"
+            ).fetchone()[0])
+            assert seed_t["example_en"] == "SEED_EXAMPLE_KEEP_001"
+            prom_t = json.loads(conn.execute(
+                "SELECT frame_template_json FROM constructions WHERE construction_id = ?", (prom_cx,)
+            ).fetchone()[0])
+            assert prom_t["example_en"] == "" and prom_t["example_vi"] == ""
+        finally:
+            conn.close()
+
+    # 4) Explicit include_user_facts=True (API & CLI) keeps VERIFIED user/teach facts, still scrubs other vectors.
+    pkg_facts = tmp_path / "opt_in_facts.binpkg"
+    eb.export_bundle(
+        output=pkg_facts, db_dir=src_dir, checkpoint=ckpt, preset="bin-nano", variant="M1",
+        include_user_facts=True,
+    )
+    raw_facts = pkg_facts.read_bytes()
+    assert all(tok in raw_facts for tok in user_fact_sentinels)
+    for tok in always_scrubbed:
+        assert tok not in raw_facts, f"Leaked {tok!r} when include_user_facts=True"
+
+    pkg_cli_facts = tmp_path / "cli_opt_in_facts.binpkg"
+    assert eb.main([
+        "--output", str(pkg_cli_facts), "--db-dir", str(src_dir), "--checkpoint", str(ckpt),
+        "--preset", "bin-nano", "--variant", "M1", "--include-user-facts",
+    ]) == 0
+    assert b"TEACH_FACT_SENTINEL_222" in pkg_cli_facts.read_bytes()
+    assert b"s63_v2_teach_sess" not in pkg_cli_facts.read_bytes()
+
+    with pytest.raises(ValueError, match="bool"):
+        eb.export_bundle(
+            output=tmp_path / "bad_iuf.binpkg", db_dir=src_dir, checkpoint=ckpt,
+            preset="bin-nano", variant="M1", include_user_facts="yes",  # type: ignore[arg-type]
+        )
+
+    # 5) Explicit include_user_memory=True exports un-scrubbed private backup including user_memory.db.
+    pkg_full = tmp_path / "full_private.binpkg"
+    eb.export_bundle(
+        output=pkg_full, db_dir=src_dir, checkpoint=ckpt, preset="bin-nano", variant="M1",
+        include_user_memory=True,
+    )
+    raw_full = pkg_full.read_bytes()
+    assert b"PRIVATE_EPISODE_000" in raw_full and b"USER_FACT_SENTINEL_111" in raw_full

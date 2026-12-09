@@ -29,9 +29,15 @@ __all__ = [
 ]
 
 ACTIVE_FACT_STATUSES = frozenset({"SEED", "VERIFIED"})
+_ACTIVE_STATUS_SQL = "status IN ('SEED', 'VERIFIED')"
+_NON_REJECTED_STATUS_SQL = "status != 'REJECTED'"
 # Note: "CAN_PROP" is retained for backward compatibility with existing M1 store contracts.
 MULTI_VALUED_REL_TYPES = frozenset({"HAS_PROP", "PART_OF", "CAN_PROP", "AND", "OR", "COMPARE"})
 VALID_FACT_KINDS = frozenset({"TRANSIENT", "DEFINITIONAL"})
+
+
+def _status_sql(*, include_candidates: bool = False) -> str:
+    return _NON_REJECTED_STATUS_SQL if include_candidates else _ACTIVE_STATUS_SQL
 
 _INSERT_FACT_SQL = """
 INSERT INTO main.semantic_facts (
@@ -480,11 +486,12 @@ def get_active_facts_impl(
     fact_kind: str | None = None,
     active_only: bool = True,
     include_packs: bool = True,
+    include_candidates: bool = False,
     limit: int | None = None,
 ) -> list[dict[str, Any]]:
-    """Query semantic facts (by default active `valid_to_tick IS NULL` only)."""
+    """Query semantic facts (by default active `SEED`/`VERIFIED` rows only)."""
     store._ensure_open()
-    clauses = ["status != 'REJECTED'"]
+    clauses = [_status_sql(include_candidates=include_candidates)]
     params: list[Any] = []
     if active_only:
         clauses.append("valid_to_tick IS NULL")
@@ -522,10 +529,11 @@ def get_conflicting_facts_impl(
     conflict_group: str | None = None,
     active_only: bool = True,
     include_packs: bool = True,
+    include_candidates: bool = False,
 ) -> list[dict[str, Any]]:
-    """Return semantic facts flagged with `conflict_flag = 1`."""
+    """Return semantic facts flagged with `conflict_flag = 1` (`SEED`/`VERIFIED` by default)."""
     store._ensure_open()
-    clauses = ["conflict_flag = 1", "status != 'REJECTED'"]
+    clauses = ["conflict_flag = 1", _status_sql(include_candidates=include_candidates)]
     params: list[Any] = []
     if active_only:
         clauses.append("valid_to_tick IS NULL")

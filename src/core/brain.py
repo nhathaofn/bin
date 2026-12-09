@@ -29,8 +29,15 @@ from src.learning.calibration import apply_temperature_scaling
 from src.representation import graph as _G
 from src.representation import oov as _O
 from src.representation.en_surface import EnglishSurfaceFrontend
+from src.representation.frames import SemanticFrame
 from src.representation.realizer import SurfaceRealizer
-from src.representation.surface_common import ParticleHint, scoped_store_cache
+from src.representation.surface_common import (
+    ParticleHint,
+    is_query_entity,
+    parse_construction_row,
+    scoped_store_cache,
+    score_parsed_construction,
+)
 from src.representation.vi_surface import VietnameseSurfaceFrontend
 
 if TYPE_CHECKING:
@@ -780,10 +787,50 @@ class BinBrain(BrainInterface):
                 pred_g = self._decode_graph(out, obs, lang, tgt_lang, slot_concepts, fact_records, cptr, slot_tokens=slot_tokens, slot_cands=slot_cands)
                 sel_cx: str | None = None
                 if self.store is not None and obs.domain == _G.Domain.NL:
-                    rows = self.store.get_constructions(lang=tgt_lang.name, intent=pred_g.intent.name)
+                    rows = self.store.get_constructions(
+                        lang=tgt_lang.name,
+                        intent=pred_g.intent.name,
+                        status=("SEED", "VERIFIED"),
+                    )
                     if rows:
-                        _, bi = self.model.construction_scorer.score_rows(turn_vec, rows, intent_id=pred_g.intent, target_lang=tgt_lang, target_intent=pred_g.intent)
-                        sel_cx = str(rows[bi]["construction_id"]) if bi is not None else None
+                        f_roles: set[str] | None = None
+                        f_pred: str | None = None
+                        f_neg = False
+                        cand_rows = rows
+                        try:
+                            pframe = SemanticFrame.from_bin_graph(pred_g)
+                            f_roles = {arg.role.name for arg in pframe.arguments}
+                            f_pred = pframe.predicate
+                            f_neg = bool(int(pframe.predicate_modifiers) & int(_G.ModifierFlag.NEG))
+                            f_conns = {sc.connector.name for sc in pframe.sub_clauses}
+                            q_roles = {
+                                arg.role.name
+                                for arg in pframe.arguments
+                                if is_query_entity(arg.entity)
+                            }
+                            compat = [
+                                r
+                                for r in rows
+                                if score_parsed_construction(
+                                    parse_construction_row(r), pframe, f_roles, f_conns, q_roles
+                                )
+                                is not None
+                            ]
+                            if compat:
+                                cand_rows = compat
+                        except (ValueError, KeyError):
+                            f_roles, f_pred, f_neg = _C.ConstructionScorer.graph_structural_hints(pred_g)
+                        _, bi = self.model.construction_scorer.score_rows(
+                            turn_vec,
+                            cand_rows,
+                            intent_id=pred_g.intent,
+                            target_lang=tgt_lang,
+                            target_intent=pred_g.intent,
+                            frame_roles=f_roles,
+                            frame_predicate=f_pred,
+                            frame_has_neg=f_neg,
+                        )
+                        sel_cx = str(cand_rows[bi]["construction_id"]) if bi is not None else None
         finally:
             if was_train:
                 self.model.train()

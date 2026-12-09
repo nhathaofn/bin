@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import numpy.typing as npt
 
-from src.memory.facts import fact_dedup_key, row_to_fact
+from src.memory.facts import _status_sql, fact_dedup_key, row_to_fact
 from src.memory.packing import _decode_bytes_to_float32, _dtype_itemsize
 
 if TYPE_CHECKING:
@@ -48,6 +48,7 @@ class RetrievedFact:
     valid_from_tick: int
     valid_to_tick: int | None
     conflict_flag: int
+    status: str = "VERIFIED"
 
 
 @dataclass(slots=True)
@@ -71,6 +72,7 @@ class _GraphCache:
     valid_from_ticks: tuple[int, ...]
     valid_to_ticks: tuple[int | None, ...]
     conflict_flags: tuple[int, ...]
+    statuses: tuple[str, ...]
     src_idx: np.ndarray
     dst_idx: np.ndarray
     edge_src: np.ndarray
@@ -101,6 +103,7 @@ def query_hop_impl(
     limit: int | None = None,
     include_packs: bool = True,
     include_ontology: bool = False,
+    include_candidates: bool = False,
 ) -> list[dict[str, Any]]:
     """Query 1-hop facts (and optionally ontology edges) incident to `entity_id`."""
     store._ensure_open()
@@ -112,7 +115,8 @@ def query_hop_impl(
     if lim == 0:
         return []
 
-    extra_clauses = ["status != 'REJECTED'"]
+    status_sql = _status_sql(include_candidates=include_candidates)
+    extra_clauses = [status_sql]
     extra_params: list[Any] = []
     if active_only:
         extra_clauses.append("valid_to_tick IS NULL")
@@ -154,7 +158,7 @@ def query_hop_impl(
         seen_facts_prev.update(db_keys)
 
     if include_ontology:
-        ont_extra_clauses = ["status != 'REJECTED'"]
+        ont_extra_clauses = [status_sql]
         ont_extra_params: list[Any] = []
         if rel_type is not None:
             ont_extra_clauses.append("rel_type = ?")
@@ -222,13 +226,19 @@ def query_hop_impl(
     return out[:lim] if lim is not None else out
 
 
-def cache_stamp_impl(store: MemoryStore, *, include_packs: bool) -> tuple[Any, ...]:
+def cache_stamp_impl(
+    store: MemoryStore,
+    *,
+    include_packs: bool,
+    include_candidates: bool = False,
+) -> tuple[Any, ...]:
     """Compute exact graph freshness stamp without invalidating on unrelated table writes.
 
     Tracks:
     - `store._graph_version` (pack attach/detach, explicit `invalidate_graph_cache()`, writes)
     - `temp._bin_epoch_state.graph_epoch` (SQLite TEMP triggers on `main.semantic_facts` and
       `main.concept_relations`, catching direct raw SQL mutations on `store.conn`)
+    - `include_candidates` flag (separating `SEED`/`VERIFIED`-only and candidate-inclusive views)
     - `PRAGMA "<db>".data_version` for `main` (and attached packs when `include_packs=True`),
       catching external WAL connection writes.
     """
@@ -236,7 +246,7 @@ def cache_stamp_impl(store: MemoryStore, *, include_packs: bool) -> tuple[Any, .
         "SELECT graph_epoch FROM temp._bin_epoch_state WHERE id = 1"
     ).fetchone()
     trig_epoch = int(ep_row[0]) if ep_row is not None else 0
-    parts: list[Any] = [store._graph_version, trig_epoch]
+    parts: list[Any] = [store._graph_version, trig_epoch, bool(include_candidates)]
     dbs = ["main"]
     if include_packs:
         dbs.extend(store._attached_packs.keys())
@@ -252,10 +262,12 @@ def get_graph_cache_impl(
     active_only: bool,
     include_packs: bool,
     include_ontology: bool,
+    include_candidates: bool = False,
 ) -> _GraphCache:
     """Return cached vectorized graph/embedding view, rebuilding only when graph stamp changes."""
-    key = (active_only, include_packs, include_ontology)
-    stamp = cache_stamp_impl(store, include_packs=include_packs)
+    inc_cand = bool(include_candidates)
+    key = (bool(active_only), bool(include_packs), bool(include_ontology), inc_cand)
+    stamp = cache_stamp_impl(store, include_packs=include_packs, include_candidates=inc_cand)
     cached = store._graph_cache.get(key)
     if cached is not None and cached.stamp == stamp:
         return cached
@@ -272,6 +284,7 @@ def get_graph_cache_impl(
     valid_from_ticks: list[int] = []
     valid_to_ticks: list[int | None] = []
     conflict_flags: list[int] = []
+    statuses: list[str] = []
     embed_indices: list[int] = []
     embed_blobs: list[bytes] = []
 
@@ -287,14 +300,15 @@ def get_graph_cache_impl(
         return idx
 
     expected_nbytes = store.concept_vec_dim * _dtype_itemsize(store.embed_storage_dtype)
+    status_sql = _status_sql(include_candidates=inc_cand)
     where_sql = (
-        "WHERE status != 'REJECTED' AND valid_to_tick IS NULL"
+        f"WHERE {status_sql} AND valid_to_tick IS NULL"
         if active_only
-        else "WHERE status != 'REJECTED'"
+        else f"WHERE {status_sql}"
     )
     select_sql = (
         "SELECT fact_id, src_id, rel_type, dst_id, fact_kind, polarity, "
-        "confidence, valid_from_tick, valid_to_tick, conflict_flag, embed "
+        "confidence, valid_from_tick, valid_to_tick, conflict_flag, status, embed "
         'FROM "{db}".semantic_facts ' + where_sql
     )
 
@@ -318,6 +332,7 @@ def get_graph_cache_impl(
                 vfrom,
                 vto,
                 cflag,
+                st,
                 blob,
             ) in cur.execute(select_sql.format(db=db)):
                 pol_i = int(pol)
@@ -345,6 +360,7 @@ def get_graph_cache_impl(
                 valid_from_ticks.append(vfrom_i)
                 valid_to_ticks.append(vto_i)
                 conflict_flags.append(int(cflag))
+                statuses.append(str(st))
                 src_idx_list.append(_node_idx(sid))
                 dst_idx_list.append(_node_idx(did))
                 if blob is not None:
@@ -361,15 +377,15 @@ def get_graph_cache_impl(
 
         if include_ontology:
             ont_sql = (
-                "SELECT id, src_id, rel_type, dst_id, weight "
-                'FROM "{db}".concept_relations WHERE status != \'REJECTED\''
+                "SELECT id, src_id, rel_type, dst_id, weight, status "
+                'FROM "{db}".concept_relations WHERE ' + status_sql
             )
             seen_ont_prev: set[tuple[str, str, str]] = set()
             ont_dbs = store._iter_knowledge_dbs("concept_relations", include_packs)
             dedup_ont = len(ont_dbs) > 1
             for db_order, db in enumerate(ont_dbs):
                 db_ont_keys: set[tuple[str, str, str]] = set()
-                for rid, sid, rtype, did, weight in cur.execute(ont_sql.format(db=db)):
+                for rid, sid, rtype, did, weight, st in cur.execute(ont_sql.format(db=db)):
                     if dedup_ont:
                         okey = (sid, rtype, did)
                         if okey in seen_ont_prev:
@@ -387,6 +403,7 @@ def get_graph_cache_impl(
                     valid_from_ticks.append(0)
                     valid_to_ticks.append(None)
                     conflict_flags.append(0)
+                    statuses.append(str(st))
                     src_idx_list.append(_node_idx(sid))
                     dst_idx_list.append(_node_idx(did))
                 if dedup_ont:
@@ -468,6 +485,7 @@ def get_graph_cache_impl(
         valid_from_ticks=tuple(valid_from_ticks),
         valid_to_ticks=tuple(valid_to_ticks),
         conflict_flags=tuple(conflict_flags),
+        statuses=tuple(statuses),
         src_idx=src_idx,
         dst_idx=dst_idx,
         edge_src=edge_src,
@@ -658,6 +676,7 @@ def hybrid_retrieve_impl(
     active_only: bool = True,
     include_packs: bool = True,
     include_ontology: bool = False,
+    include_candidates: bool = False,
 ) -> list[RetrievedFact]:
     """Tier-1 HippoRAG-style hybrid retrieval: `w_vec * cos(q, e_f) + w_ppr * ppr_norm(f)`."""
     store._ensure_open()
@@ -676,6 +695,7 @@ def hybrid_retrieve_impl(
         active_only=active_only,
         include_packs=include_packs,
         include_ontology=include_ontology,
+        include_candidates=include_candidates,
     )
     n_facts = cache.n_facts
     if n_facts == 0:
@@ -734,20 +754,27 @@ def hybrid_retrieve_impl(
             valid_from_tick=cache.valid_from_ticks[i],
             valid_to_tick=cache.valid_to_ticks[i],
             conflict_flag=cache.conflict_flags[i],
+            status=cache.statuses[i],
         )
         for i in order.tolist()
     ]
 
 
-def should_use_ann_impl(store: MemoryStore, fact_count: int | None = None) -> bool:
+def should_use_ann_impl(
+    store: MemoryStore,
+    fact_count: int | None = None,
+    *,
+    include_candidates: bool = False,
+) -> bool:
     """Return `True` when `fact_count` exceeds `retrieval.ann_switch_threshold`."""
     if fact_count is None:
         store._ensure_open()
+        status_sql = _status_sql(include_candidates=include_candidates)
         total = 0
         for db in store._iter_knowledge_dbs("semantic_facts", include_packs=True):
             row = store.conn.execute(
                 f'SELECT COUNT(*) FROM "{db}".semantic_facts '
-                "WHERE valid_to_tick IS NULL AND status != 'REJECTED'"
+                f"WHERE valid_to_tick IS NULL AND {status_sql}"
             ).fetchone()
             total += int(row[0])
         count = total
