@@ -98,18 +98,19 @@ def _match_weight(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
 class ClosedClassEmbeddings(nn.Module):
     """Embeddings for all closed-class Enum vocabularies, surface hints, slots & modifiers."""
 
-    def __init__(self, d_model: int, max_entity_slots: int, *, include_surface_hints: bool = True) -> None:
+    def __init__(self, d_model: int, max_entity_slots: int, *, include_surface_hints: bool = True, include_unused_embeds: bool = False) -> None:
         super().__init__()
         if d_model < 1 or max_entity_slots < 1:
             raise ValueError(f"d_model and max_entity_slots must be >= 1, got ({d_model}, {max_entity_slots})")
         self.d_model, self.max_entity_slots = int(d_model), int(max_entity_slots)
         self.include_surface_hints = bool(include_surface_hints)
+        self.include_unused_embeds = bool(include_unused_embeds)
         self.vocab_sizes: dict[str, int] = {**_G.closed_vocab_sizes(), "ParticleHint": len(ParticleHint), "OovFlag": 2, "EntitySlot": self.max_entity_slots}
         v = self.vocab_sizes
-        self.domain_embed = nn.Embedding(v["Domain"], self.d_model)
+        self.domain_embed: nn.Embedding | None = nn.Embedding(v["Domain"], self.d_model) if self.include_unused_embeds else None
         self.lang_embed = nn.Embedding(v["Lang"], self.d_model)
-        self.intent_embed = nn.Embedding(v["Intent"], self.d_model)
-        self.node_kind_embed = nn.Embedding(v["NodeKind"], self.d_model, padding_idx=int(_G.NodeKind.PAD))
+        self.intent_embed: nn.Embedding | None = nn.Embedding(v["Intent"], self.d_model) if self.include_unused_embeds else None
+        self.node_kind_embed: nn.Embedding | None = nn.Embedding(v["NodeKind"], self.d_model, padding_idx=int(_G.NodeKind.PAD)) if self.include_unused_embeds else None
         self.edge_type_embed = nn.Embedding(v["EdgeType"], self.d_model, padding_idx=int(_G.EdgeType.NO_EDGE))
         self.pos_embed = nn.Embedding(v["PosTag"], self.d_model, padding_idx=int(_G.PosTag.PAD)) if include_surface_hints else None
         self.particle_embed = nn.Embedding(v["ParticleHint"], self.d_model, padding_idx=int(ParticleHint.NONE)) if include_surface_hints else None
@@ -256,12 +257,14 @@ class DynamicConceptEncoder(nn.Module):
                 id_vec, has_id = unpacked
             ancestors, properties, props_seen = [], [], set()
             if not root_rej:
-                neg_props = _rel_dsts(store, concept_id, _G.EdgeType.HAS_PROP.name, include_rels=False, sign=-1)
+                neg_props: set[str] = set()
+                neg_ancestors: set[str] = set()
                 visited, queue = {concept_id}, deque([(concept_id, 0)])
                 while queue:
                     cur, depth = queue.popleft()
                     row = root if cur == concept_id else cached_get_concept(store, cur)
                     ok = row is not None and not _is_rej(row)
+                    neg_props.update(_rel_dsts(store, cur, _G.EdgeType.HAS_PROP.name, include_rels=False, sign=-1))
                     c_props = _rel_dsts(store, cur, _G.EdgeType.HAS_PROP.name, sign=1)
                     if ok and row:
                         c_props.update(p for p in (row.get("default_props") or ()) if isinstance(p, str) and p)
@@ -270,10 +273,11 @@ class DynamicConceptEncoder(nn.Module):
                             props_seen.add(p)
                             properties.append(p)
                     if depth < max_depth:
+                        neg_ancestors.update(_rel_dsts(store, cur, _G.EdgeType.IS_A.name, include_rels=False, sign=-1))
                         parents = _rel_dsts(store, cur, _G.EdgeType.IS_A.name, sign=1)
                         if ok and row and row.get("parent_id"):
                             parents.add(str(row["parent_id"]))
-                        for nxt in sorted(parents - visited):
+                        for nxt in sorted(parents - neg_ancestors - visited):
                             if not _is_rej(cached_get_concept(store, nxt)):
                                 visited.add(nxt)
                                 ancestors.append(nxt)
@@ -415,6 +419,9 @@ def init_weights(module: nn.Module, cfg: EffectiveConfig, *, use_mup: bool = Fal
         if hasattr(m, "mup_logit_scale"):
             sc = (1.0 / width_mult) if use_mup else 1.0
             m.mup_logit_scale.fill_(sc) if isinstance(m.mup_logit_scale, torch.Tensor) else setattr(m, "mup_logit_scale", float(sc))
+        set_attn = getattr(m, "set_mup_attention_scale", None)
+        if callable(set_attn):
+            set_attn(bool(use_mup), d_base=float(d_base))
         if isinstance(m, (_L.RMSNorm, nn.LayerNorm)):
             if m.weight is not None and _claim(m.weight):
                 nn.init.ones_(m.weight)
@@ -452,14 +459,20 @@ def init_weights(module: nn.Module, cfg: EffectiveConfig, *, use_mup: bool = Fal
 
 
 def build_mup_lr_multipliers(module: nn.Module, d_model: int, *, d_base: int = 128, use_mup: bool = True) -> dict[str, float]:
-    """Map parameter name -> LR multiplier (`1.0` for input/embed/1D, `1/m` for 2D+ hidden/readout)."""
+    """Map parameter name -> LR multiplier (`1.0` for input/embed/readout/1D with `1/m` logit scale, `1/m` for 2D+ hidden)."""
     m_scale = 1.0 / mup_width_mult(d_model, d_base=d_base)
     if not use_mup:
         return {name: 1.0 for name, _ in module.named_parameters()}
     by_name = dict(module.named_modules())
     def _is_base(fn: str, p: torch.Tensor) -> bool:
         own = by_name.get(fn.rsplit(".", 1)[0] if "." in fn else "", module)
-        return p.ndim < 2 or isinstance(own, (nn.Embedding, _L.RMSNorm, nn.LayerNorm)) or _L.get_init_role(own) == "input_proj"
+        return (
+            p.ndim < 2
+            or fn == "slot_init"
+            or fn.endswith(".slot_init")
+            or isinstance(own, (nn.Embedding, _L.RMSNorm, nn.LayerNorm))
+            or _L.get_init_role(own) in {"input_proj", "readout_head"}
+        )
     return {fn: (1.0 if _is_base(fn, p) else m_scale) for fn, p in module.named_parameters()}
 
 

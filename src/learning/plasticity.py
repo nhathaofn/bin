@@ -109,17 +109,19 @@ class EMAModel:
 
     @contextlib.contextmanager
     def use_ema_weights(self, model: nn.Module) -> Iterator[nn.Module]:
-        backup: dict[str, torch.Tensor] = {}
-        with torch.no_grad():
-            for name, p, sh in self._pairs(model):
-                backup[name] = p.detach().clone()
-                p.copy_(sh.to(device=p.device, dtype=p.dtype))
+        backup: list[tuple[nn.Parameter, torch.Tensor]] = []
         try:
+            with torch.no_grad():
+                for _, p, sh in self._pairs(model):
+                    saved = p.detach().clone()
+                    src = sh.to(device=p.device, dtype=p.dtype)
+                    backup.append((p, saved))
+                    p.copy_(src)
             yield model
         finally:
-            with torch.no_grad():
-                for name, p in model.named_parameters():
-                    if (saved := backup.get(name)) is not None:
+            if backup:
+                with torch.no_grad():
+                    for p, saved in reversed(backup):
                         p.copy_(saved)
 
     def clone_state(self, *, cpu: bool = True) -> dict[str, Any]:
@@ -154,6 +156,7 @@ class _SwiGLUTracker:
     utility: torch.Tensor
     age: torch.Tensor
     pending_sum: torch.Tensor
+    param_keys: dict[str, tuple[str, ...]]
     pending_count: int = 0
     accumulator: float = 0.0
 
@@ -179,12 +182,26 @@ class ContinualBackprop:
         self._trackers: dict[str, _SwiGLUTracker] = {}
         self._handles: list[Any] = []
         self_ref = weakref.ref(self)
+        id_to_names: dict[int, list[str]] = {}
+        for pname, param in model.named_parameters(remove_duplicate=False):
+            id_to_names.setdefault(id(param), []).append(pname)
         seen: set[int] = set()
         for name, mod in model.named_modules():
             if isinstance(mod, _L.SwiGLU) and id(mod) not in seen:
                 seen.add(id(mod))
                 dev, key = mod.w_down.weight.device, (name or "<root>")
-                tr = _SwiGLUTracker(mod, mod.d_ff, torch.zeros(mod.d_ff, device=dev), torch.zeros(mod.d_ff, device=dev, dtype=torch.long), torch.zeros(mod.d_ff, device=dev))
+                pkeys = {
+                    attr: tuple(id_to_names.get(id(param), ()))
+                    for attr, param in (
+                        ("w_gate.weight", mod.w_gate.weight),
+                        ("w_up.weight", mod.w_up.weight),
+                        ("w_down.weight", mod.w_down.weight),
+                        ("w_gate.bias", mod.w_gate.bias),
+                        ("w_up.bias", mod.w_up.bias),
+                    )
+                    if param is not None
+                }
+                tr = _SwiGLUTracker(mod, mod.d_ff, torch.zeros(mod.d_ff, device=dev), torch.zeros(mod.d_ff, device=dev, dtype=torch.long), torch.zeros(mod.d_ff, device=dev), pkeys)
                 self._trackers[key] = tr
                 hbox: list[Any] = []
                 h = mod.w_down.register_forward_pre_hook(self._make_weak_hook(self_ref, key, hbox))
@@ -265,7 +282,7 @@ class ContinualBackprop:
             self.enabled = prev
 
     @torch.no_grad()
-    def step_replace(self, *, optimizer: torch.optim.Optimizer | None = None, generator: torch.Generator | None = None, rate_override: float | None = None, maturity_override: int | None = None, force_count: int | None = None) -> dict[str, int]:
+    def step_replace(self, *, optimizer: torch.optim.Optimizer | None = None, ema: EMAModel | None = None, generator: torch.Generator | None = None, rate_override: float | None = None, maturity_override: int | None = None, force_count: int | None = None) -> dict[str, int]:
         """Flush any pending observations once, then reset lowest-utility mature ``SwiGLU`` units."""
         rate = self.replacement_rate if rate_override is None else require_finite_float(rate_override, "rate_override", minimum=0.0, maximum=1.0)
         maturity = self.maturity_steps if maturity_override is None else require_strict_int(maturity_override, "maturity_override", minimum=0)
@@ -298,6 +315,30 @@ class ContinualBackprop:
                 if lin.bias is not None:
                     lin.bias.index_fill_(0, sel.to(lin.bias.device), 0.0)
             mod.w_down.weight.index_fill_(1, sel.to(mod.w_down.weight.device), 0.0)
+            if ema is not None:
+                sync_specs: list[tuple[str, torch.Tensor, int, bool]] = [
+                    ("w_gate.weight", mod.w_gate.weight, 0, True),
+                    ("w_up.weight", mod.w_up.weight, 0, True),
+                    ("w_down.weight", mod.w_down.weight, 1, False),
+                ]
+                for attr, b in (("w_gate.bias", mod.w_gate.bias), ("w_up.bias", mod.w_up.bias)):
+                    if b is not None:
+                        sync_specs.append((attr, b, 0, False))
+                seen_sh: set[int] = set()
+                for attr, live_p, dim, copy_live in sync_specs:
+                    for pkey in tr.param_keys.get(attr, ()):
+                        sh = ema.shadow.get(pkey)
+                        if sh is None or id(sh) in seen_sh:
+                            continue
+                        seen_sh.add(id(sh))
+                        if sh.shape != live_p.shape:
+                            raise ValueError(f"EMA shape mismatch for {pkey!r}: {tuple(sh.shape)} != {tuple(live_p.shape)}")
+                        idx_sh = sel.to(sh.device)
+                        if copy_live:
+                            src = live_p.detach().index_select(dim, sel.to(live_p.device)).to(device=sh.device, dtype=sh.dtype)
+                            sh.index_copy_(dim, idx_sh, src)
+                        else:
+                            sh.index_fill_(dim, idx_sh, 0.0)
             tr.age.index_fill_(0, sel, 0)
             tr.utility.index_fill_(0, sel, 0.0)
             if optimizer is not None:
@@ -359,8 +400,8 @@ class ContinualBackprop:
 
 
 @torch.no_grad()
-def apply_shrink_perturb(model: nn.Module, *, shrink_lambda: float | None = None, perturb_noise: float | None = None, cfg: EffectiveConfig | ModelConfig | PlasticityConfig | None = None, generator: torch.Generator | None = None, sigma_0: float = 0.02, use_mup: bool = False) -> dict[str, float]:
-    """Apply ``theta <- lambda * theta + noise * theta_init`` preserving norms, pads & delta bias."""
+def apply_shrink_perturb(model: nn.Module, *, shrink_lambda: float | None = None, perturb_noise: float | None = None, cfg: EffectiveConfig | ModelConfig | PlasticityConfig | None = None, generator: torch.Generator | None = None, sigma_0: float = 0.02, use_mup: bool = False, include_frozen: bool = False) -> dict[str, float]:
+    """Apply ``theta <- lambda * theta + noise * theta_init`` preserving norms, pads, delta bias, frozen & skip-init tensors."""
     ref = cfg if cfg is not None else getattr(model, "cfg", None)
     pc = _sub_cfg(ref, PlasticityConfig, "plasticity")
     lam = require_finite_float((pc.shrink_perturb_lambda if pc else 0.995) if shrink_lambda is None else shrink_lambda, "shrink_lambda", minimum=0.0, maximum=1.0, exclusive_min=True)
@@ -370,14 +411,26 @@ def apply_shrink_perturb(model: nn.Module, *, shrink_lambda: float | None = None
     resid_scale = (1.0 / math.sqrt(2.0 * max(_D.compute_effective_depth(ref.preset.encoder_layers, ref.preset.reason_sublayers, r_bar), 1.0))) if isinstance(ref, EffectiveConfig) else 1.0
     dvals = {"alpha": ref.memory.delta_alpha_init_bias, "beta": ref.memory.delta_beta_init_bias} if isinstance(ref, (EffectiveConfig, ModelConfig)) else {"alpha": _DEF_ALPHA_BIAS, "beta": _DEF_BETA_BIAS}
     seen: set[int] = set()
+    skipped: set[int] = {
+        id(p)
+        for m in model.modules()
+        if _L.should_skip_init(m)
+        for p in m.parameters(recurse=True)
+    }
     def _claim(p: torch.Tensor) -> bool:
-        return False if (not p.is_floating_point() or id(p) in seen) else (seen.add(id(p)) is None)
+        pid = id(p)
+        if not p.is_floating_point() or (not include_frozen and not p.requires_grad) or _L.should_skip_init(p) or pid in seen or pid in skipped:
+            return False
+        seen.add(pid)
+        return True
     def _pt(p: torch.Tensor, std: float) -> None:
         p.mul_(lam)
         if noise > 0.0:
             p.add_(_randn(tuple(p.shape), p.device, p.dtype, std, generator), alpha=noise)
 
     for m in model.modules():
+        if _L.should_skip_init(m):
+            continue
         role, dk = _L.get_init_role(m), _L.get_delta_bias_kind(m)
         if isinstance(m, (_L.RMSNorm, nn.LayerNorm)):
             if m.weight is not None and _claim(m.weight):

@@ -478,17 +478,30 @@ class GatedDeltaMemory(nn.Module):
 class _MaskedCrossAttention(nn.Module):
     """NO-RoPE multi-head cross-attention with NaN-free empty and all-False mask handling."""
 
-    def __init__(self, d_model: int, n_heads: int, *, d_head: int | None = None, qk_norm: bool = True, pre_norm: bool = False, kv_norm: bool = False, norm_type: str = "rmsnorm", norm_eps: float = 1e-6, dropout: float = 0.0) -> None:
+    attn_scale: torch.Tensor
+
+    def __init__(self, d_model: int, n_heads: int, *, d_head: int | None = None, qk_norm: bool = True, pre_norm: bool = False, kv_norm: bool = False, norm_type: str = "rmsnorm", norm_eps: float = 1e-6, dropout: float = 0.0, use_mup: bool = False, d_head_base: float = 32.0) -> None:
         super().__init__()
         self.d_model, self.n_heads = d_model, n_heads
         self.d_head = _resolve_head_dim(d_model, n_heads, d_head)
-        self.scale = 1.0 / math.sqrt(self.d_head)
+        init_sc = (math.sqrt(float(d_head_base)) / float(self.d_head)) if use_mup else (1.0 / math.sqrt(self.d_head))
+        self.register_buffer("attn_scale", torch.tensor(init_sc, dtype=torch.float32), persistent=True)
         self.dropout = require_finite_float(dropout, "dropout", minimum=0.0, maximum=1.0, exclusive_max=True)
         self.q_norm = build_norm(norm_type, d_model, norm_eps) if pre_norm else None
         self.kv_norm = build_norm(norm_type, d_model, norm_eps) if kv_norm else None
         self.w_q, self.w_k, self.w_v = (mark_hidden_linear(nn.Linear(d_model, d_model, bias=False)) for _ in range(3))
         self.w_o = mark_residual_proj(nn.Linear(d_model, d_model, bias=False))
         self.qk_norm = QKNorm(self.d_head, eps=norm_eps, norm_type=norm_type) if qk_norm else None
+
+    @property
+    def scale(self) -> float:
+        return float(self.attn_scale.item())
+
+    def set_mup_attention_scale(self, use_mup: bool, *, d_base: float = 128.0, d_head_base: float = 32.0) -> None:
+        _ = d_base
+        val = (math.sqrt(float(d_head_base)) / float(self.d_head)) if use_mup else (1.0 / math.sqrt(self.d_head))
+        with torch.no_grad():
+            self.attn_scale.fill_(val)
 
     def _attend(self, queries: torch.Tensor, memory: torch.Tensor | None, memory_mask: torch.Tensor | None, query_mask: torch.Tensor | None, mask_name: str) -> torch.Tensor:
         if queries.ndim != 3 or queries.shape[-1] != self.d_model:
@@ -514,7 +527,7 @@ class _MaskedCrossAttention(nn.Module):
         if self.qk_norm is not None:
             q, k = self.qk_norm(q, k)
         with torch.amp.autocast(device_type=dev.type, enabled=False):
-            scores = torch.matmul(q.float(), k.float().transpose(-2, -1)) * self.scale
+            scores = torch.matmul(q.float(), k.float().transpose(-2, -1)) * self.attn_scale.to(device=dev, dtype=torch.float32)
             if km is not None:
                 has_valid = km.any(dim=-1, keepdim=True)
                 safe_km = km.clone()
@@ -533,14 +546,14 @@ class _MaskedCrossAttention(nn.Module):
 class LocalWindowCrossAttention(_MaskedCrossAttention):
     """NO-RoPE cross-attention over local conversation window ``M_local: [B, W, d]``."""
 
-    def __init__(self, d_model: int, n_heads: int, *, d_head: int | None = None, window_size: int = 8, qk_norm: bool = True, pre_norm: bool = True, kv_norm: bool = False, norm_type: str = "rmsnorm", norm_eps: float = 1e-6, dropout: float = 0.0) -> None:
+    def __init__(self, d_model: int, n_heads: int, *, d_head: int | None = None, window_size: int = 8, qk_norm: bool = True, pre_norm: bool = True, kv_norm: bool = False, norm_type: str = "rmsnorm", norm_eps: float = 1e-6, dropout: float = 0.0, use_mup: bool = False) -> None:
         self.window_size = require_strict_int(window_size, "window_size", minimum=0)
-        super().__init__(d_model, n_heads, d_head=d_head, qk_norm=qk_norm, pre_norm=pre_norm, kv_norm=kv_norm, norm_type=norm_type, norm_eps=norm_eps, dropout=dropout)
+        super().__init__(d_model, n_heads, d_head=d_head, qk_norm=qk_norm, pre_norm=pre_norm, kv_norm=kv_norm, norm_type=norm_type, norm_eps=norm_eps, dropout=dropout, use_mup=use_mup)
 
     @classmethod
-    def from_config(cls, cfg: EffectiveConfig | ModelConfig | None = None, *, pre_norm: bool = True, kv_norm: bool = False) -> LocalWindowCrossAttention:
+    def from_config(cls, cfg: EffectiveConfig | ModelConfig | None = None, *, pre_norm: bool = True, kv_norm: bool = False, use_mup: bool = False) -> LocalWindowCrossAttention:
         e = ensure_effective_config(cfg)
-        return cls(e.preset.d_model, e.preset.n_heads, d_head=e.preset.d_head, window_size=e.memory.local_window_turns, qk_norm=e.reasoning.qk_norm, pre_norm=pre_norm, kv_norm=kv_norm, norm_type=e.reasoning.norm_type, norm_eps=e.reasoning.norm_eps, dropout=e.preset.reasoning_dropout)
+        return cls(e.preset.d_model, e.preset.n_heads, d_head=e.preset.d_head, window_size=e.memory.local_window_turns, qk_norm=e.reasoning.qk_norm, pre_norm=pre_norm, kv_norm=kv_norm, norm_type=e.reasoning.norm_type, norm_eps=e.reasoning.norm_eps, dropout=e.preset.reasoning_dropout, use_mup=use_mup)
 
     def forward(self, queries: torch.Tensor, m_local: torch.Tensor | None, local_mask: torch.Tensor | None = None, *, query_mask: torch.Tensor | None = None) -> torch.Tensor:
         return self._attend(queries, m_local, local_mask, query_mask, "local_mask")
@@ -549,14 +562,14 @@ class LocalWindowCrossAttention(_MaskedCrossAttention):
 class ExternalFactCrossAttention(_MaskedCrossAttention):
     """Exact permutation-equivariant/invariant cross-attention over ``M_ext: [B, K, d]``."""
 
-    def __init__(self, d_model: int, n_heads: int, *, d_head: int | None = None, max_facts: int | None = 24, qk_norm: bool = True, pre_norm: bool = False, kv_norm: bool = False, norm_type: str = "rmsnorm", norm_eps: float = 1e-6, dropout: float = 0.0) -> None:
+    def __init__(self, d_model: int, n_heads: int, *, d_head: int | None = None, max_facts: int | None = 24, qk_norm: bool = True, pre_norm: bool = False, kv_norm: bool = False, norm_type: str = "rmsnorm", norm_eps: float = 1e-6, dropout: float = 0.0, use_mup: bool = False) -> None:
         self.max_facts = None if max_facts is None else require_strict_int(max_facts, "max_facts", minimum=0)
-        super().__init__(d_model, n_heads, d_head=d_head, qk_norm=qk_norm, pre_norm=pre_norm, kv_norm=kv_norm, norm_type=norm_type, norm_eps=norm_eps, dropout=dropout)
+        super().__init__(d_model, n_heads, d_head=d_head, qk_norm=qk_norm, pre_norm=pre_norm, kv_norm=kv_norm, norm_type=norm_type, norm_eps=norm_eps, dropout=dropout, use_mup=use_mup)
 
     @classmethod
-    def from_config(cls, cfg: EffectiveConfig | ModelConfig | None = None, *, pre_norm: bool = False, kv_norm: bool = False) -> ExternalFactCrossAttention:
+    def from_config(cls, cfg: EffectiveConfig | ModelConfig | None = None, *, pre_norm: bool = False, kv_norm: bool = False, use_mup: bool = False) -> ExternalFactCrossAttention:
         e = ensure_effective_config(cfg)
-        return cls(e.preset.d_model, e.preset.n_heads, d_head=e.preset.d_head, max_facts=e.memory.retrieval.max_total_facts, qk_norm=e.reasoning.qk_norm, pre_norm=pre_norm, kv_norm=kv_norm, norm_type=e.reasoning.norm_type, norm_eps=e.reasoning.norm_eps, dropout=e.preset.reasoning_dropout)
+        return cls(e.preset.d_model, e.preset.n_heads, d_head=e.preset.d_head, max_facts=e.memory.retrieval.max_total_facts, qk_norm=e.reasoning.qk_norm, pre_norm=pre_norm, kv_norm=kv_norm, norm_type=e.reasoning.norm_type, norm_eps=e.reasoning.norm_eps, dropout=e.preset.reasoning_dropout, use_mup=use_mup)
 
     def forward(self, queries: torch.Tensor, m_ext: torch.Tensor | None, ext_mask: torch.Tensor | None = None, *, query_mask: torch.Tensor | None = None) -> torch.Tensor:
         return self._attend(queries, m_ext, ext_mask, query_mask, "ext_mask")

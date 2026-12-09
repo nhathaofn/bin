@@ -886,6 +886,7 @@ class CurriculumGenerator(_VariationsMixin, _MLCMixin, _LevelsMixin):
                 mlc_episode_count=mlc_eval_episodes,
                 reserved_signatures=reserved_sigs,
                 used_oov_words=used_oov,
+                forbidden_combo_keys=non_ood_triples,
             )
             eval_ood_split = CurriculumSplit(
                 name="eval_ood",
@@ -900,6 +901,7 @@ class CurriculumGenerator(_VariationsMixin, _MLCMixin, _LevelsMixin):
                 | eval_id_split.combo_keys
                 | eval_ood_split.combo_keys
                 | held_out_set
+                | non_ood_triples
                 | _extract_split_combo_triples(eval_ood_split)
             )
             calibration_split = self.generate_calibration_split(
@@ -960,10 +962,16 @@ class CurriculumGenerator(_VariationsMixin, _MLCMixin, _LevelsMixin):
         self, *, num_positive: int = 16, num_unknown: int = 12, num_contradiction: int = 16,
         num_ungrounded: int = 16, seed: int | None = None,
         langs: tuple[Lang, ...] = (Lang.EN, Lang.VI), shuffle: bool = True,
+        exclude_claims: Collection[str] | None = None,
+        exclude_claim_keys: Collection[str] | None = None,
+        exclude_combo_keys: Collection[tuple[str, str, str]] | None = None,
+        allow_duplicates: bool = False,
     ) -> list[VerifierExample]:
         """Delegate Gate G3 balanced Verifier dataset generation with this generator's store."""
         return generate_verifier_dataset(
             num_positive=num_positive, num_unknown=num_unknown, num_contradiction=num_contradiction,
             num_ungrounded=num_ungrounded, seed=self.seed if seed is None else int(seed),
             langs=langs, store=self.store, model_config=self.model_config, shuffle=shuffle,
+            exclude_claims=exclude_claims, exclude_claim_keys=exclude_claim_keys,
+            exclude_combo_keys=exclude_combo_keys, allow_duplicates=allow_duplicates,
         )

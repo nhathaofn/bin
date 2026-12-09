@@ -83,37 +83,52 @@ def verify_split_disjointness(
     ov_eid_cal = len(sig_eval_id & sig_cal)
     ov_ood_cal = len(sig_eval_ood & sig_cal)
 
-    ck_train = s_train.combo_keys
     ck_eval_ood = s_eval_ood.combo_keys
     ck_cal = s_cal.combo_keys
 
-    # Audit cross-level combo leakage (L0-L3 + sub_clauses + context_turns + MLC) against eval_ood
+    # Audit cross-level combo leakage (L0-L3 + sub_clauses + context_turns + MLC)
     triples_train = _extract_split_combo_triples(s_train)
     triples_eval_id = _extract_split_combo_triples(s_eval_id)
+    triples_eval_ood = _extract_split_combo_triples(s_eval_ood)
     triples_cal = _extract_split_combo_triples(s_cal)
 
-    ood_leak_train = len(triples_train & ck_eval_ood)
-    ood_leak_cal = len(triples_cal & ck_eval_ood)
-    ood_leak_eid = len(triples_eval_id & ck_eval_ood)
-    tr_cal_ck = len(ck_train & ck_cal)
+    ood_target = ck_eval_ood | triples_eval_ood
+    ood_leak_train = len(triples_train & ood_target)
+    ood_leak_cal = len(triples_cal & ood_target)
+    ood_leak_eid = len(triples_eval_id & ood_target)
+    tr_cal_ck = len(triples_train & ck_cal)
+    eid_cal_ck = len(triples_eval_id & ck_cal)
+    tr_cal_triples = len(triples_train & triples_cal)
+    eid_cal_triples = len(triples_eval_id & triples_cal)
 
     # Memoize canonical QA keys across shared EN/VI canonical frame objects
     qa_memo: dict[tuple[int, int], str] = {}
+
+    def _iter_split_examples(sp: CurriculumSplit):
+        yield from sp.examples
+        for ep in sp.mlc_episodes:
+            for pair in ep.support_pairs:
+                yield pair.en
+                yield pair.vi
+            yield from ep.query_examples
+
+    def _norm_ws(text: str) -> str:
+        return " ".join(normalize_nfc(text).strip().lower().split())
 
     def _norm_text_pairs(sp: CurriculumSplit) -> set[tuple[str, str, str, str]]:
         return {
             (
                 ex.input_lang.name,
                 ex.target_lang.name,
-                normalize_nfc(ex.input_text).strip().lower(),
-                normalize_nfc(ex.target_text).strip().lower(),
+                _norm_ws(ex.input_text),
+                _norm_ws(ex.target_text),
             )
-            for ex in sp.examples
+            for ex in _iter_split_examples(sp)
         }
 
     def _qa_keys(sp: CurriculumSplit) -> set[str]:
         out: set[str] = set()
-        for ex in sp.examples:
+        for ex in _iter_split_examples(sp):
             pair_key = (id(ex.input_frame), id(ex.target_frame))
             qk = qa_memo.get(pair_key)
             if qk is None:
@@ -232,17 +247,49 @@ def verify_split_disjointness(
             ):
                 placeholder_leaks += 1
 
-    mlc_nonce_by_split: dict[str, set[str]] = {
-        sp.name: {nl.concept_id for ep in sp.mlc_episodes for nl in ep.nonce_lexemes}
-        for sp in all_splits
-    }
+    mlc_nonce_by_split: dict[str, set[str]] = {}
+    oov_surf_by_split: dict[str, set[str]] = {}
+    for sp in all_splits:
+        nkeys: set[str] = set()
+        for ep in sp.mlc_episodes:
+            for nl in ep.nonce_lexemes:
+                en_n = _norm_ws(nl.en_surface)
+                vi_n = _norm_ws(nl.vi_surface)
+                nkeys.add(f"cid:{nl.concept_id}")
+                if en_n:
+                    nkeys.add(f"en:{en_n}")
+                if vi_n:
+                    nkeys.add(f"vi:{vi_n}")
+                    nkeys.add(f"vi_na:{strip_vi_accents(vi_n)}")
+        mlc_nonce_by_split[sp.name] = nkeys
+        oov_surfs: set[str] = set()
+        for ex in sp.examples:
+            if ex.task_type == "oov_detect":
+                for tok in ex.oov_tokens:
+                    tn = _norm_ws(tok)
+                    if tn:
+                        oov_surfs.add(tn)
+                        oov_surfs.add(strip_vi_accents(tn))
+        oov_surf_by_split[sp.name] = oov_surfs
+
     split_names = [sp.name for sp in all_splits]
     mlc_nonce_overlap = 0
     for i in range(len(split_names)):
+        ni = split_names[i]
+        mlc_surfs_i = {
+            k.split(":", 1)[1] for k in mlc_nonce_by_split[ni] if not k.startswith("cid:")
+        }
         for j in range(i + 1, len(split_names)):
-            mlc_nonce_overlap += len(
-                mlc_nonce_by_split[split_names[i]] & mlc_nonce_by_split[split_names[j]]
-            )
+            nj = split_names[j]
+            mlc_nonce_overlap += len(mlc_nonce_by_split[ni] & mlc_nonce_by_split[nj])
+            mlc_surfs_j = {
+                k.split(":", 1)[1] for k in mlc_nonce_by_split[nj] if not k.startswith("cid:")
+            }
+            mlc_nonce_overlap += len(mlc_surfs_i & oov_surf_by_split[nj])
+            mlc_nonce_overlap += len(mlc_surfs_j & oov_surf_by_split[ni])
+
+    total_text_dups = sum(cnt for _, cnt in cross_split_text_dups)
+    total_qa_dups = sum(cnt for _, cnt in cross_split_qa_dups)
 
     issues: list[str] = []
     for label, count in (
@@ -256,6 +303,9 @@ def verify_split_disjointness(
         ("eval_id vs eval_ood combo_key leakage", ood_leak_eid),
         ("eval_ood vs calibration combo_key leakage", ood_leak_cal),
         ("train vs calibration combo_key overlap", tr_cal_ck),
+        ("eval_id vs calibration combo_key overlap", eid_cal_ck),
+        ("train vs calibration triple overlap", tr_cal_triples),
+        ("eval_id vs calibration triple overlap", eid_cal_triples),
         *cross_split_text_dups,
         *cross_split_qa_dups,
     ):
@@ -330,4 +380,11 @@ def verify_split_disjointness(
         mlc_oov_leakage_count=mlc_oov_leaks,
         unrendered_placeholder_count=placeholder_leaks,
         issues=tuple(issues),
+        ood_combo_leakage_eval_id=ood_leak_eid,
+        eval_id_calibration_combo_overlap=eid_cal_ck,
+        train_calibration_triple_overlap=tr_cal_triples,
+        eval_id_calibration_triple_overlap=eid_cal_triples,
+        cross_split_text_overlap=total_text_dups,
+        cross_split_qa_overlap=total_qa_dups,
+        mlc_nonce_overlap_count=mlc_nonce_overlap,
     )

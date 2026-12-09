@@ -94,16 +94,25 @@ def _to_additive_mask(mask: torch.Tensor | None, name: str) -> torch.Tensor | No
     return mask
 
 def _pad_ptr_mask(pm: torch.Tensor, m_slots: int, total: int, ext_mask: torch.Tensor | None) -> torch.Tensor:
-    """Extend a caller-supplied ``ptr_mask`` (bool or additive float) after active retrieval."""
+    """Extend a caller-supplied ``ptr_mask`` (bool or additive float) after active retrieval.
+
+    When ``cur > m_slots``, newly appended external indices inherit allow-state strictly from
+    ``pm[..., m_slots:]`` so slot-only phases (``PTR_SRC``/``PTR_DST``/``PTR_NODE``) stay masked.
+    Pass ``grammar_phases`` explicitly when active retrieval grows ``M_ext`` from ``k_init == 0``
+    or all-masked initial external facts.
+    """
     cur = int(pm.shape[-1])
     if cur >= total:
         return pm if cur == total else pm[..., :total]
     extra, dev = total - cur, pm.device
     tail = ext_mask[:, cur - m_slots : total - m_slots].to(device=dev, dtype=torch.bool).unsqueeze(1) if (ext_mask is not None and cur >= m_slots) else None
     valid_fn = (lambda t: t) if pm.dtype == torch.bool else torch.isfinite
-    has_slot = valid_fn(pm[..., :m_slots]).any(dim=-1, keepdim=True) if m_slots > 0 else torch.zeros((*pm.shape[:-1], 1), device=dev, dtype=torch.bool)
-    has_ext = valid_fn(pm[..., m_slots:]).any(dim=-1, keepdim=True) if cur > m_slots else has_slot
-    allow = (has_ext | has_slot).expand(*pm.shape[:-1], extra)
+    if cur > m_slots:
+        has_ext = valid_fn(pm[..., m_slots:]).any(dim=-1, keepdim=True)
+        allow = has_ext.expand(*pm.shape[:-1], extra)
+    else:
+        has_slot = valid_fn(pm[..., :m_slots]).any(dim=-1, keepdim=True) if m_slots > 0 else torch.zeros((*pm.shape[:-1], 1), device=dev, dtype=torch.bool)
+        allow = has_slot.expand(*pm.shape[:-1], extra)
     if pm.dtype == torch.bool:
         return torch.cat([pm, allow & tail if tail is not None else allow], dim=-1)
     pad = torch.where(allow, 0.0, float("-inf")).to(dtype=pm.dtype)
@@ -234,8 +243,8 @@ class BinCoreModel(nn.Module):
         self.closed_embed = _D.ClosedClassEmbeddings(p.d_model, st.max_entity_slots)
         self.concept_encoder = _D.DynamicConceptEncoder(p.d_model, p.concept_vec_dim, st.max_entity_slots, norm_type=r.norm_type, norm_eps=r.norm_eps, slot_embed=self.closed_embed.slot_embed, modifier_proj=self.closed_embed.modifier_proj)
         self.byte_encoder = _D.ByteOOVEncoder(p.d_model, p.oov_byte_dim, norm_type=r.norm_type, norm_eps=r.norm_eps)
-        self.prelude = _P.SoftSurfacePrelude(eff, closed_embed=self.closed_embed, byte_encoder=self.byte_encoder, d_ff_override=self.d_ff_override)
-        self.local_window_attn = _W.LocalWindowCrossAttention.from_config(eff)
+        self.prelude = _P.SoftSurfacePrelude(eff, closed_embed=self.closed_embed, byte_encoder=self.byte_encoder, d_ff_override=self.d_ff_override, use_mup=self.use_mup, d_base=self.d_base)
+        self.local_window_attn = _W.LocalWindowCrossAttention.from_config(eff, use_mup=self.use_mup)
         self.delta_memory: _W.GatedDeltaMemory | None = _W.GatedDeltaMemory.from_config(eff, beta_scale=beta_scale_override) if df else None
         self.fact_encoder = FactEncoder(p.concept_vec_dim, p.d_model, edge_type_embed=self.closed_embed.edge_type_embed, norm_type=r.norm_type, norm_eps=r.norm_eps)
         self.reasoning_core: _R.RecurrentReasoningCore | nn.ModuleList
@@ -243,18 +252,18 @@ class BinCoreModel(nn.Module):
         self.fixed_norm_out: nn.Module | None = None
         self._fixed_world_model: _R.LatentWorldModel | None = None
         if rf:
-            self.reasoning_core = _R.RecurrentReasoningCore(eff, d_ff_override=core_dff, use_active_retrieval=self.use_active_retrieval, use_world_model=self.use_world_model)
+            self.reasoning_core = _R.RecurrentReasoningCore(eff, d_ff_override=core_dff, world_model_d_ff_override=self.d_ff_override, use_active_retrieval=self.use_active_retrieval, use_world_model=self.use_world_model, use_mup=self.use_mup, d_base=self.d_base)
             self.unshared_reason_layers = 0
         else:
             n_sub = p.reason_sublayers if unshared_reason_layers is None else int(unshared_reason_layers)
             if n_sub < 1:
                 raise ValueError(f"unshared_reason_layers must be >= 1, got {n_sub}")
             self.unshared_reason_layers = n_sub
-            self.reasoning_core = nn.ModuleList([_R.ReasonSublayer.from_config(eff, d_ff_override=core_dff) for _ in range(n_sub)])
+            self.reasoning_core = nn.ModuleList([_R.ReasonSublayer.from_config(eff, d_ff_override=core_dff, use_mup=self.use_mup) for _ in range(n_sub)])
             self.fixed_norm_in, self.fixed_norm_out = _L.build_norm(r.norm_type, p.d_model, eps=r.norm_eps), _L.build_norm(r.norm_type, p.d_model, eps=r.norm_eps)
             self._fixed_world_model = _R.LatentWorldModel.from_config(eff, d_ff_override=self.d_ff_override) if self.use_world_model else None
         self.verifier: _C.VerifierHead | None = _C.VerifierHead(p.d_model) if vf else None
-        self.coda = _C.PointerGeneratorCoda(eff, d_ff_override=self.d_ff_override)
+        self.coda = _C.PointerGeneratorCoda(eff, d_ff_override=self.d_ff_override, use_mup=self.use_mup, d_base=self.d_base)
         self.construction_scorer = _C.ConstructionScorer(p.d_model)
         self.init_stats: dict[str, float] = _D.init_weights(self, eff, use_mup=self.use_mup, d_base=self.d_base, mean_recurrence=None if rf else self.unshared_reason_layers / max(1, p.reason_sublayers)) if init_model_weights else {}
 
@@ -434,12 +443,11 @@ class BinBrain(BrainInterface):
         """Encode nodes of a graph-only ``Observation(text='', graph=g)`` into ``[1, M, d]``."""
         m_slots, d_m = int(obs_nm.shape[1]), int(self.cfg.preset.d_model)
         ce, cl = self.model.concept_encoder, self.model.closed_embed
-        out = torch.zeros((1, m_slots, d_m), device=self.device, dtype=cl.node_kind_embed.weight.dtype)
+        out = torch.zeros((1, m_slots, d_m), device=self.device, dtype=cl.slot_embed.weight.dtype)
         nodes = [n for n in graph.nodes if 0 <= int(n.slot_id) < m_slots]
         if not nodes:
             return out
         sids = torch.tensor([int(n.slot_id) for n in nodes], device=self.device, dtype=torch.long)
-        kids = torch.tensor([int(n.kind) for n in nodes], device=self.device, dtype=torch.long)
         mod_bits = torch.tensor([[1.0 if (int(n.modifiers) & int(fl)) else 0.0 for fl in _G.MODIFIER_FLAG_BITS] for n in nodes], device=self.device, dtype=out.dtype)
         c_vecs = torch.zeros((len(nodes), d_m), device=self.device, dtype=out.dtype)
         cid_pairs = [(i, n.concept_id) for i, n in enumerate(nodes) if n.concept_id]
@@ -450,7 +458,7 @@ class BinBrain(BrainInterface):
                 bidxs = torch.tensor([_D.stable_onto_bucket(c, ce.num_onto_buckets) for _, c in cid_pairs], device=self.device, dtype=torch.long)
                 enc = ce.encode_prototype(ce.onto_embed(bidxs), None, None).to(device=self.device, dtype=out.dtype)
             c_vecs[torch.tensor([i for i, _ in cid_pairs], device=self.device, dtype=torch.long)] = enc
-        emb = cl.node_kind_embed(kids) + cl.slot_embed(sids) + cl.embed_node_modifiers(mod_bits).to(dtype=out.dtype) + c_vecs
+        emb = cl.slot_embed(sids) + cl.embed_node_modifiers(mod_bits).to(dtype=out.dtype) + c_vecs
         out[0, sids] = self.model.prelude.input_norm(emb).to(dtype=out.dtype)
         return _L.zero_masked(out, obs_nm)
 
@@ -757,11 +765,14 @@ class BinBrain(BrainInterface):
                 surp = float(out.surprise_delta[0].item()) if out.surprise_delta is not None else None
                 self.working_memory.push_turn(turn_vec, surprise=surp, delta_state=out.delta_state)
                 if out.p_ver is not None:
-                    if self._verifier_temperature is not None:
-                        p_ver_eff = (
-                            apply_temperature_scaling(out.verifier_logits[0], self._verifier_temperature, from_logits=True)
-                            if out.verifier_logits is not None
-                            else apply_temperature_scaling(out.p_ver[0], self._verifier_temperature, from_logits=False)
+                    raw_ver = out.verifier_logits[0] if out.verifier_logits is not None else out.p_ver[0]
+                    if not bool(torch.isfinite(raw_ver).all().item()):
+                        p_ver_eff = raw_ver
+                    elif self._verifier_temperature is not None:
+                        p_ver_eff = apply_temperature_scaling(
+                            raw_ver,
+                            self._verifier_temperature,
+                            from_logits=(out.verifier_logits is not None),
                         )
                     else:
                         p_ver_eff = out.p_ver[0]

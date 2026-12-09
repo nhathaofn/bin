@@ -497,7 +497,7 @@ class SleepTrainer:
         if self.cbp is not None and self.cbp.enabled:
             self.cbp.commit_step()
             if step_cbp:
-                cbp_rep = sum(self.cbp.step_replace(optimizer=self.optimizer).values())
+                cbp_rep = sum(self.cbp.step_replace(optimizer=self.optimizer, ema=self.ema).values())
         peak_vram = (float(torch.cuda.max_memory_allocated(self.device)) / (1024.0**2)) if (self.device_type == "cuda" and torch.cuda.is_available() and (self.global_step == 1 or self.global_step % diag.profile_vram_every_steps == 0)) else None
         return SleepStepMetrics(self.global_step, stage, loss_val, comps, float(lr_val), grad_norm, update_ratio, delta_norm, steps_run, ema_mu, cbp_rep, peak_vram, False)
 

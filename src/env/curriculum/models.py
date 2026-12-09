@@ -338,6 +338,12 @@ def _canonical_qa_key(input_frame: SemanticFrame, target_frame: SemanticFrame) -
     return f"QA|{in_h}|{out_h}"
 
 
+def _canonical_proposition_key(target_frame: SemanticFrame) -> str:
+    """Return a seed-free, intent-independent canonical key for a target proposition frame."""
+    out_h = _hash_canonical_tuple(_canonical_frame_tuple(target_frame, strip_meta=True))
+    return f"PROP|{out_h}"
+
+
 def _collect_entity_concepts(entity: FrameEntity, out: set[str]) -> None:
     if entity.concept_id is not None and entity.concept_id.startswith("CONCEPT:"):
         out.add(entity.concept_id)
@@ -409,8 +415,13 @@ def _collect_entity_combo_triples(
         _collect_entity_combo_triples(entity.possessor, out)
     for rel, child in entity.relations:
         ccid = _concrete_concept(child)
-        if cid is not None and ccid is not None and rel in _SPATIAL_EDGE_SET:
-            out.add((f"CONCEPT:{rel.name.lower()}", cid, ccid))
+        if cid is not None and ccid is not None:
+            if rel in _SPATIAL_EDGE_SET:
+                out.add((f"CONCEPT:{rel.name.lower()}", cid, ccid))
+            elif rel == EdgeType.HAS_PROP:
+                out.add(("CONCEPT:be", cid, ccid))
+            elif rel == EdgeType.POSSESSOR:
+                out.add(("CONCEPT:have", ccid, cid))
         _collect_entity_combo_triples(child, out)
 
 
@@ -429,6 +440,9 @@ def _extract_frame_combo_triples(frame: SemanticFrame) -> set[tuple[str, str, st
         poss_c = _concrete_concept(frame.get_arg(EdgeType.POSSESSOR))
         prop_c = _concrete_concept(frame.get_arg(EdgeType.HAS_PROP))
         isa_c = _concrete_concept(frame.get_arg(EdgeType.IS_A))
+        goal_c = _concrete_concept(frame.get_arg(EdgeType.GOAL))
+        src_c = _concrete_concept(frame.get_arg(EdgeType.SOURCE))
+        rec_c = _concrete_concept(frame.get_arg(EdgeType.RECIPIENT))
 
         if pred in _SPATIAL_PREDS and theme_c is not None and loc_c is not None:
             out.add((pred, theme_c, loc_c))
@@ -447,6 +461,17 @@ def _extract_frame_combo_triples(frame: SemanticFrame) -> set[tuple[str, str, st
                 out.add((pred, agent_c, pat_c))
             if theme_c is not None:
                 out.add((pred, agent_c, theme_c))
+            if pred in {"CONCEPT:go", "CONCEPT:move", "CONCEPT:come"}:
+                if goal_c is not None:
+                    out.add((pred, agent_c, goal_c))
+                if src_c is not None:
+                    out.add((pred, agent_c, src_c))
+
+        # Implied post-state triples (captured even if AGENT is omitted via pro-drop)
+        if pred == "CONCEPT:put" and theme_c is not None and goal_c is not None:
+            out.add(("CONCEPT:at_in", theme_c, goal_c))
+        elif pred == "CONCEPT:give" and rec_c is not None and theme_c is not None:
+            out.add(("CONCEPT:have", rec_c, theme_c))
 
     for sc in frame.sub_clauses:
         out.update(_extract_frame_combo_triples(sc.frame))
@@ -980,7 +1005,19 @@ class CurriculumSplit:
 
     @property
     def signatures(self) -> frozenset[str]:
-        return frozenset(ex.signature for ex in self.examples if ex.signature)
+        sigs = {ex.signature for ex in self.examples if ex.signature}
+        for ep in self.mlc_episodes:
+            if ep.signature:
+                sigs.add(ep.signature)
+            for qex in ep.query_examples:
+                if qex.signature:
+                    sigs.add(qex.signature)
+            for sp in ep.support_pairs:
+                if sp.en.signature:
+                    sigs.add(sp.en.signature)
+                if sp.vi.signature:
+                    sigs.add(sp.vi.signature)
+        return frozenset(sigs)
 
     @property
     def combo_keys(self) -> frozenset[tuple[str, str, str]]:
@@ -1043,6 +1080,13 @@ class SplitAuditReport:
     mlc_oov_leakage_count: int
     unrendered_placeholder_count: int
     issues: tuple[str, ...] = ()
+    ood_combo_leakage_eval_id: int = 0
+    eval_id_calibration_combo_overlap: int = 0
+    train_calibration_triple_overlap: int = 0
+    eval_id_calibration_triple_overlap: int = 0
+    cross_split_text_overlap: int = 0
+    cross_split_qa_overlap: int = 0
+    mlc_nonce_overlap_count: int = 0
 
     def __post_init__(self) -> None:
         if not isinstance(self.split_variation_rates, MappingProxyType):
@@ -1088,6 +1132,13 @@ class SplitAuditReport:
             "bilingual_isomorphism_rate": self.bilingual_isomorphism_rate,
             "mlc_oov_leakage_count": self.mlc_oov_leakage_count,
             "unrendered_placeholder_count": self.unrendered_placeholder_count,
+            "ood_combo_leakage_eval_id": self.ood_combo_leakage_eval_id,
+            "eval_id_calibration_combo_overlap": self.eval_id_calibration_combo_overlap,
+            "train_calibration_triple_overlap": self.train_calibration_triple_overlap,
+            "eval_id_calibration_triple_overlap": self.eval_id_calibration_triple_overlap,
+            "cross_split_text_overlap": self.cross_split_text_overlap,
+            "cross_split_qa_overlap": self.cross_split_qa_overlap,
+            "mlc_nonce_overlap_count": self.mlc_nonce_overlap_count,
             "issues": list(self.issues),
         }
 

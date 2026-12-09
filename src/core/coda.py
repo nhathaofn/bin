@@ -20,6 +20,7 @@ import torch.nn.functional as F
 
 from src.config import EffectiveConfig, ModelConfig, VerifierThresholds
 from src.core.layers import (
+    MupScaleBufferMixin,
     QKNorm,
     SwiGLU,
     apply_rope_1d,
@@ -28,9 +29,11 @@ from src.core.layers import (
     ensure_effective_config,
     linear_f32,
     mark_hidden_linear,
+    mark_input_proj,
     mark_readout_head,
     mark_residual_proj,
     masked_mean_pool,
+    mup_dot_scale,
     zero_masked,
 )
 from src.representation.graph import (
@@ -329,7 +332,7 @@ class VerifierOutput:
         return self.logits
 
 
-class VerifierHead(nn.Module):
+class VerifierHead(MupScaleBufferMixin, nn.Module):
     """Compact 2-layer MLP (``2d -> d//2 -> 3``) predicting ``(p_known, p_consistent, p_grounded)``."""
 
     def __init__(self, d_model: int, *, hidden_dim: int | None = None) -> None:
@@ -338,7 +341,7 @@ class VerifierHead(nn.Module):
             raise ValueError(f"d_model must be >= 2, got {d_model}")
         self.d_model = int(d_model)
         self.hidden_dim = max(1, self.d_model // 2) if hidden_dim is None else int(hidden_dim)
-        self.mup_logit_scale: float = 1.0
+        self._init_mup_logit_scale(1.0)
         self.fc1 = mark_hidden_linear(nn.Linear(2 * self.d_model, self.hidden_dim, bias=True))
         self.fc2 = mark_readout_head(nn.Linear(self.hidden_dim, 3, bias=True))
 
@@ -351,7 +354,7 @@ class VerifierHead(nn.Module):
                 z_p, y_p = z_r.float(), y_r.float()
             else:
                 raise ValueError(f"Expected [B, M, d] or [B, d], got {tuple(z_r.shape)} and {tuple(y_r.shape)}")
-            logits = linear_f32(self.fc2, F.silu(linear_f32(self.fc1, torch.cat([z_p, y_p], dim=-1))), scale=float(self.mup_logit_scale))
+            logits = linear_f32(self.fc2, F.silu(linear_f32(self.fc1, torch.cat([z_p, y_p], dim=-1))), scale=self.mup_logit_scale)
             probs = torch.sigmoid(logits)
         return VerifierOutput(probs, logits, probs[:, 0], probs[:, 1], probs[:, 2])
 
@@ -395,18 +398,32 @@ class VerifierHead(nn.Module):
 
 
 class _CodaAttention(nn.Module):
+    attn_scale: torch.Tensor
+
     def __init__(
         self, d_model: int, n_heads: int, *, qk_norm: bool = True,
         norm_type: str = "rmsnorm", norm_eps: float = 1e-6, dropout: float = 0.0,
+        use_mup: bool = False, d_head_base: float = 32.0,
     ) -> None:
         super().__init__()
         self.d_model, self.n_heads, self.d_head = int(d_model), int(n_heads), int(d_model) // int(n_heads)
-        self.scale, self.dropout = 1.0 / math.sqrt(self.d_head), float(dropout)
+        init_sc = mup_dot_scale(self.d_head, d_head_base, use_mup)
+        self.register_buffer("attn_scale", torch.tensor(init_sc, dtype=torch.float32), persistent=True)
+        self.dropout = float(dropout)
         self.w_q = mark_hidden_linear(nn.Linear(self.d_model, self.d_model, bias=False))
         self.w_k = mark_hidden_linear(nn.Linear(self.d_model, self.d_model, bias=False))
         self.w_v = mark_hidden_linear(nn.Linear(self.d_model, self.d_model, bias=False))
         self.w_o = mark_residual_proj(nn.Linear(self.d_model, self.d_model, bias=False))
         self.qk_norm = QKNorm(self.d_head, eps=norm_eps, norm_type=norm_type) if qk_norm else None
+
+    @property
+    def scale(self) -> float:
+        return float(self.attn_scale.item())
+
+    def set_mup_attention_scale(self, use_mup: bool, *, d_base: float = 128.0, d_head_base: float = 32.0) -> None:
+        _ = d_base
+        with torch.no_grad():
+            self.attn_scale.fill_(mup_dot_scale(self.d_head, d_head_base, use_mup))
 
     def forward(
         self, q_in: torch.Tensor, kv_in: torch.Tensor, *, key_mask: torch.Tensor | None = None,
@@ -425,7 +442,7 @@ class _CodaAttention(nn.Module):
         if rope_cos is not None and rope_sin is not None:
             q, k = apply_rope_1d(q, rope_cos, rope_sin), apply_rope_1d(k, rope_cos, rope_sin)
         with torch.amp.autocast(device_type=q_in.device.type, enabled=False):
-            scores = torch.matmul(q.float(), k.float().transpose(-2, -1)) * self.scale
+            scores = torch.matmul(q.float(), k.float().transpose(-2, -1)) * self.attn_scale.to(device=q_in.device, dtype=torch.float32)
             if causal:
                 future = torch.triu(torch.ones((t_q, t_k), device=q_in.device, dtype=torch.bool), diagonal=1)
                 scores = scores.masked_fill(future[None, None, :, :], float("-inf"))
@@ -443,14 +460,14 @@ class CodaDecoderLayer(nn.Module):
 
     def __init__(
         self, d_model: int, n_heads: int, d_ff: int, *, d_ff_override: int | None = None,
-        qk_norm: bool = True, norm_type: str = "rmsnorm", norm_eps: float = 1e-6, dropout: float = 0.0,
+        qk_norm: bool = True, norm_type: str = "rmsnorm", norm_eps: float = 1e-6, dropout: float = 0.0, use_mup: bool = False,
     ) -> None:
         super().__init__()
         eff_ff = int(d_ff if d_ff_override is None else d_ff_override)
         self.norm_self = build_norm(norm_type, d_model, eps=norm_eps)
-        self.self_attn = _CodaAttention(d_model, n_heads, qk_norm=qk_norm, norm_type=norm_type, norm_eps=norm_eps, dropout=dropout)
+        self.self_attn = _CodaAttention(d_model, n_heads, qk_norm=qk_norm, norm_type=norm_type, norm_eps=norm_eps, dropout=dropout, use_mup=use_mup)
         self.norm_cross = build_norm(norm_type, d_model, eps=norm_eps)
-        self.cross_attn = _CodaAttention(d_model, n_heads, qk_norm=qk_norm, norm_type=norm_type, norm_eps=norm_eps, dropout=dropout)
+        self.cross_attn = _CodaAttention(d_model, n_heads, qk_norm=qk_norm, norm_type=norm_type, norm_eps=norm_eps, dropout=dropout, use_mup=use_mup)
         self.norm_ffn = build_norm(norm_type, d_model, eps=norm_eps)
         self.ffn = SwiGLU(d_model, eff_ff, dropout=dropout)
 
@@ -483,12 +500,15 @@ class CodaOutput:
     copy_logits: torch.Tensor | None = None  # [B, T_out, 1] float32 pre-sigmoid gate logits
 
 
-class PointerGeneratorCoda(nn.Module):
+class PointerGeneratorCoda(MupScaleBufferMixin, nn.Module):
     """Grammar-constrained Pointer-Generator decoder + direct ``BinGraph`` readout heads (§4.3(9))."""
+
+    ptr_scale: torch.Tensor
 
     def __init__(
         self, cfg: EffectiveConfig | ModelConfig | None = None, *, vocab: ClosedOutputVocab | None = None,
         num_layers: int | None = None, d_ff_override: int | None = None, edge_hidden_dim: int = 64,
+        use_mup: bool = False, d_base: float = 128.0,
     ) -> None:
         super().__init__()
         eff = ensure_effective_config(cfg)
@@ -496,20 +516,23 @@ class PointerGeneratorCoda(nn.Module):
         d_ff = eff.preset.d_ff if d_ff_override is None else int(d_ff_override)
         n_layers = max(2, eff.preset.reason_sublayers) if num_layers is None else require_strict_int(num_layers, "num_layers", minimum=1)
         self.d_model, self.vocab = d, ClosedOutputVocab() if vocab is None else vocab
-        self.mup_logit_scale, self.ptr_scale = 1.0, 1.0 / math.sqrt(d)
+        self._init_mup_logit_scale(1.0)
+        ptr_init = mup_dot_scale(d, d_base, use_mup)
+        self.register_buffer("ptr_scale", torch.tensor(ptr_init, dtype=torch.float32), persistent=True)
 
         self.token_embed = nn.Embedding(self.vocab.vocab_size, d, padding_idx=self.vocab.pad_id)
         self.layers = nn.ModuleList([
             CodaDecoderLayer(d, n_heads, d_ff, qk_norm=eff.reasoning.qk_norm, norm_type=eff.reasoning.norm_type,
-                             norm_eps=eff.reasoning.norm_eps, dropout=eff.preset.reasoning_dropout)
+                             norm_eps=eff.reasoning.norm_eps, dropout=eff.preset.reasoning_dropout, use_mup=use_mup)
             for _ in range(n_layers)
         ])
         self.norm_out = build_norm(eff.reasoning.norm_type, d, eps=eff.reasoning.norm_eps)
         self.w_vocab = mark_readout_head(nn.Linear(d, self.vocab.vocab_size, bias=False))
-        self.w_ptr = mark_readout_head(nn.Linear(d, d, bias=False))
+        self.w_ptr = mark_hidden_linear(nn.Linear(d, d, bias=False))
         self.w_copy = mark_readout_head(nn.Linear(2 * d, 1, bias=True))
 
         sizes, eh = closed_vocab_sizes(), int(edge_hidden_dim)
+        self.edge_hidden_dim = eh
         self.intent_head = mark_readout_head(nn.Linear(d, sizes["Intent"], bias=False))
         self.node_kind_head = mark_readout_head(nn.Linear(d, sizes["NodeKind"], bias=False))
         self.node_mod_head = mark_readout_head(nn.Linear(d, sizes["ModifierFlag"], bias=True))
@@ -518,13 +541,19 @@ class PointerGeneratorCoda(nn.Module):
         self.edge_dst_proj = mark_hidden_linear(nn.Linear(d, eh, bias=False))
         self.edge_cls = mark_readout_head(nn.Linear(eh, sizes["EdgeType"], bias=False))
 
+    def set_mup_attention_scale(self, use_mup: bool, *, d_base: float = 128.0, d_head_base: float = 32.0) -> None:
+        _ = d_head_base
+        with torch.no_grad():
+            self.ptr_scale.fill_(mup_dot_scale(self.d_model, d_base, use_mup))
+
     @classmethod
     def from_config(
         cls, cfg: EffectiveConfig | ModelConfig | None = None, *, vocab: ClosedOutputVocab | None = None,
         num_layers: int | None = None, d_ff_override: int | None = None, edge_hidden_dim: int = 64,
+        use_mup: bool = False, d_base: float = 128.0,
     ) -> PointerGeneratorCoda:
         """Construct Coda from config (defaults ``num_layers = max(2, preset.reason_sublayers)`` per §4.6)."""
-        return cls(cfg, vocab=vocab, num_layers=num_layers, d_ff_override=d_ff_override, edge_hidden_dim=edge_hidden_dim)
+        return cls(cfg, vocab=vocab, num_layers=num_layers, d_ff_override=d_ff_override, edge_hidden_dim=edge_hidden_dim, use_mup=use_mup, d_base=d_base)
 
     def _build_context(
         self, y_s: torch.Tensor, nm: torch.Tensor | None, m_ext: torch.Tensor | None, ext_mask: torch.Tensor | None
@@ -573,14 +602,14 @@ class PointerGeneratorCoda(nn.Module):
         dec_h = zero_masked(self.norm_out(dec_h), tm)
 
         with torch.amp.autocast(device_type=dev.type, enabled=False):
-            scale = float(self.mup_logit_scale)
+            scale = self.mup_logit_scale
             d_f, c_f, y_f = dec_h.float(), context.float(), y_s.float()
             logits_vocab = linear_f32(self.w_vocab, d_f, scale=scale)
             if grammar_vocab_mask is not None:
                 logits_vocab = _apply_grammar_mask(logits_vocab, grammar_vocab_mask, "grammar_vocab_mask")
 
             if context.shape[1] > 0:
-                logits_ptr = torch.bmm(linear_f32(self.w_ptr, d_f), c_f.transpose(1, 2)) * (self.ptr_scale * scale)
+                logits_ptr = torch.bmm(linear_f32(self.w_ptr, d_f), c_f.transpose(1, 2)) * self.ptr_scale.to(device=dev, dtype=torch.float32)
                 if ctx_mask is not None:
                     logits_ptr = logits_ptr.masked_fill(~ctx_mask.unsqueeze(1), float("-inf"))
                 if grammar_ptr_mask is not None:
@@ -605,7 +634,7 @@ class PointerGeneratorCoda(nn.Module):
             node_mod_logits = linear_f32(self.node_mod_head, y_f, scale=scale)
             query_slot_logits = linear_f32(self.query_slot_head, y_f, scale=scale).squeeze(-1)
             pair = F.silu(linear_f32(self.edge_src_proj, y_f).unsqueeze(2) + linear_f32(self.edge_dst_proj, y_f).unsqueeze(1))
-            edge_logits = linear_f32(self.edge_cls, pair, scale=scale)
+            edge_logits = linear_f32(self.edge_cls, pair)
 
         return CodaOutput(
             logits_vocab, logits_ptr, g_copy, probs_combined, dec_h,
@@ -614,7 +643,7 @@ class PointerGeneratorCoda(nn.Module):
         )
 
 
-class ConstructionScorer(nn.Module):
+class ConstructionScorer(MupScaleBufferMixin, nn.Module):
     """Lightweight neural scorer ranking SQLite procedural constructions & collocations."""
 
     DEFAULT_FEAT_DIM: int = _DEFAULT_CX_FEAT_DIM
@@ -625,10 +654,10 @@ class ConstructionScorer(nn.Module):
             raise ValueError(f"Invalid d_model={d_model}, feat_dim={feat_dim}")
         self.d_model, self.feat_dim = int(d_model), int(feat_dim)
         self.hidden_dim = max(16, self.d_model // 4) if hidden_dim is None else int(hidden_dim)
-        self.mup_logit_scale: float = 1.0
+        self._init_mup_logit_scale(1.0)
         self.ctx_proj = mark_hidden_linear(nn.Linear(self.d_model, self.hidden_dim, bias=False))
         self.intent_embed = nn.Embedding(closed_vocab_sizes()["Intent"], self.hidden_dim)
-        self.feat_proj = mark_hidden_linear(nn.Linear(self.feat_dim, self.hidden_dim, bias=True))
+        self.feat_proj = mark_input_proj(nn.Linear(self.feat_dim, self.hidden_dim, bias=True))
         self.score_head = mark_readout_head(nn.Linear(self.hidden_dim, 1, bias=True))
 
     def forward(
@@ -660,11 +689,11 @@ class ConstructionScorer(nn.Module):
             cf_safe = zero_masked(cand_features.to(device=dev, dtype=torch.float32), cm)
             feat_h = linear_f32(self.feat_proj, cf_safe)
             ctx_u = ctx.unsqueeze(1)
-            scale = float(self.mup_logit_scale)
-            dot_scale = math.sqrt(max(scale, 0.0) / float(self.hidden_dim))
+            scale_t = self.mup_logit_scale.to(device=dev, dtype=torch.float32)
+            dot_scale = torch.sqrt(scale_t.clamp_min(0.0) / float(self.hidden_dim))
             h = F.silu(feat_h + ctx_u)
             scores = (
-                linear_f32(self.score_head, h, scale=scale).squeeze(-1)
+                linear_f32(self.score_head, h, scale=scale_t).squeeze(-1)
                 + (feat_h * ctx_u).sum(dim=-1) * dot_scale
             )
             if cm is not None:

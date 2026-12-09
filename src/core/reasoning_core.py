@@ -19,6 +19,7 @@ import torch.nn.functional as F
 
 from src.config import EffectiveConfig, HaltingConfig, ModelConfig
 from src.core.layers import (
+    MupScaleBufferMixin,
     QKNorm,
     SwiGLU,
     as_bool_mask,
@@ -30,6 +31,7 @@ from src.core.layers import (
     mark_residual_proj,
     mark_skip_init,
     masked_mean_pool,
+    mup_dot_scale,
     zero_masked,
 )
 from src.core.working_memory import ExternalFactCrossAttention
@@ -113,9 +115,12 @@ def sample_recurrent_depth(
 class EdgeBiasedGraphAttention(nn.Module):
     """Exact permutation-equivariant relational graph self-attention (NO RoPE, §4.3(3))."""
 
+    attn_scale: torch.Tensor
+
     def __init__(
         self, d_model: int, n_heads: int, *, num_edge_types: int | None = None,
         qk_norm: bool = True, norm_type: str = "rmsnorm", norm_eps: float = 1e-6, dropout: float = 0.0,
+        use_mup: bool = False, d_head_base: float = 32.0,
     ) -> None:
         super().__init__()
         if d_model < 1 or n_heads < 1 or d_model % n_heads != 0 or not (0.0 <= dropout < 1.0):
@@ -125,7 +130,9 @@ class EdgeBiasedGraphAttention(nn.Module):
             raise ValueError(f"num_edge_types must be >= 1, got {n_edges}")
         self.d_model, self.n_heads, self.d_head = int(d_model), int(n_heads), int(d_model) // int(n_heads)
         self.num_edge_types, self.no_edge_id = n_edges, int(EdgeType.NO_EDGE)
-        self.scale, self.dropout = 1.0 / math.sqrt(self.d_head), float(dropout)
+        init_sc = mup_dot_scale(self.d_head, d_head_base, use_mup)
+        self.register_buffer("attn_scale", torch.tensor(init_sc, dtype=torch.float32), persistent=True)
+        self.dropout = float(dropout)
 
         self.w_q = mark_hidden_linear(nn.Linear(self.d_model, self.d_model, bias=False))
         self.w_k = mark_hidden_linear(nn.Linear(self.d_model, self.d_model, bias=False))
@@ -138,6 +145,15 @@ class EdgeBiasedGraphAttention(nn.Module):
         nn.init.normal_(self.edge_val_embed.weight, mean=0.0, std=0.02)
         with torch.no_grad():
             self.edge_val_embed.weight[self.no_edge_id].zero_()
+
+    @property
+    def scale(self) -> float:
+        return float(self.attn_scale.item())
+
+    def set_mup_attention_scale(self, use_mup: bool, *, d_base: float = 128.0, d_head_base: float = 32.0) -> None:
+        _ = d_base
+        with torch.no_grad():
+            self.attn_scale.fill_(mup_dot_scale(self.d_head, d_head_base, use_mup))
 
     def forward(
         self, u: torch.Tensor, e_type: torch.Tensor | None = None, node_mask: torch.Tensor | None = None
@@ -163,7 +179,7 @@ class EdgeBiasedGraphAttention(nn.Module):
             q, k = self.qk_norm(q, k)
 
         with torch.amp.autocast(device_type=u.device.type, enabled=False):
-            scores = torch.matmul(q.float(), k.float().transpose(-2, -1)) * self.scale
+            scores = torch.matmul(q.float(), k.float().transpose(-2, -1)) * self.attn_scale.to(device=u.device, dtype=torch.float32)
             scores = scores + self.edge_bias(e_idx).permute(0, 3, 1, 2).float()
             if mask_b is not None:
                 key_ok = mask_b[:, None, None, :]
@@ -188,6 +204,7 @@ class ReasonSublayer(nn.Module):
         self, d_model: int, n_heads: int, d_ff: int, *, d_ff_override: int | None = None,
         num_edge_types: int | None = None, max_facts: int | None = None, qk_norm: bool = True,
         norm_type: str = "rmsnorm", norm_eps: float = 1e-6, dropout: float = 0.0, use_ext_cross_attn: bool = True,
+        use_mup: bool = False,
     ) -> None:
         super().__init__()
         self.d_model, self.n_heads = int(d_model), int(n_heads)
@@ -195,14 +212,14 @@ class ReasonSublayer(nn.Module):
         self.norm_graph = build_norm(norm_type, self.d_model, eps=norm_eps)
         self.graph_attn = EdgeBiasedGraphAttention(
             self.d_model, self.n_heads, num_edge_types=num_edge_types,
-            qk_norm=qk_norm, norm_type=norm_type, norm_eps=norm_eps, dropout=dropout,
+            qk_norm=qk_norm, norm_type=norm_type, norm_eps=norm_eps, dropout=dropout, use_mup=use_mup,
         )
         self.use_ext_cross_attn = bool(use_ext_cross_attn)
         self.norm_ext: nn.Module | None = build_norm(norm_type, self.d_model, eps=norm_eps) if use_ext_cross_attn else None
         self.ext_attn: ExternalFactCrossAttention | None = (
             ExternalFactCrossAttention(
                 self.d_model, self.n_heads, max_facts=max_facts, qk_norm=qk_norm,
-                pre_norm=False, kv_norm=False, norm_type=norm_type, norm_eps=norm_eps, dropout=dropout,
+                pre_norm=False, kv_norm=False, norm_type=norm_type, norm_eps=norm_eps, dropout=dropout, use_mup=use_mup,
             ) if use_ext_cross_attn else None
         )
         self.norm_ffn = build_norm(norm_type, self.d_model, eps=norm_eps)
@@ -211,7 +228,7 @@ class ReasonSublayer(nn.Module):
     @classmethod
     def from_config(
         cls, cfg: EffectiveConfig | ModelConfig | None = None, *, d_ff_override: int | None = None,
-        use_ext_cross_attn: bool = True,
+        use_ext_cross_attn: bool = True, use_mup: bool = False,
     ) -> ReasonSublayer:
         eff = ensure_effective_config(cfg)
         if eff.positional.reasoning_core != "none":
@@ -220,7 +237,7 @@ class ReasonSublayer(nn.Module):
             eff.preset.d_model, eff.preset.n_heads, eff.preset.d_ff, d_ff_override=d_ff_override,
             max_facts=eff.memory.retrieval.max_total_facts, qk_norm=eff.reasoning.qk_norm,
             norm_type=eff.reasoning.norm_type, norm_eps=eff.reasoning.norm_eps,
-            dropout=eff.preset.reasoning_dropout, use_ext_cross_attn=use_ext_cross_attn,
+            dropout=eff.preset.reasoning_dropout, use_ext_cross_attn=use_ext_cross_attn, use_mup=use_mup,
         )
 
     def forward(
@@ -239,9 +256,12 @@ class ReasonSublayer(nn.Module):
 class SharedReasonBlock(nn.Module):
     """Weight-shared dual-state ``(Z_r, Y_r)`` reasoning block (§4.3(6), NO RoPE)."""
 
+    _r_max_train: torch.Tensor
+
     def __init__(
         self, cfg: EffectiveConfig | ModelConfig | None = None, *, d_ff_override: int | None = None,
-        num_sublayers: int | None = None, max_steps: int | None = None, use_ext_cross_attn: bool = True,
+        num_sublayers: int | None = None, max_steps: int | None = None, r_max_train: int | None = None,
+        use_ext_cross_attn: bool = True, use_mup: bool = False,
     ) -> None:
         super().__init__()
         eff = ensure_effective_config(cfg)
@@ -250,14 +270,17 @@ class SharedReasonBlock(nn.Module):
         d, ntype, neps = eff.preset.d_model, eff.reasoning.norm_type, eff.reasoning.norm_eps
         n_sub = eff.preset.reason_sublayers if num_sublayers is None else int(num_sublayers)
         self.max_steps = max(32, eff.hardware.r_max_eval + 4) if max_steps is None else int(max_steps)
-        if n_sub < 1 or self.max_steps < 1:
-            raise ValueError(f"Invalid num_sublayers={n_sub}, max_steps={self.max_steps}")
+        rmt_raw = int(eff.hardware.r_max_train) if r_max_train is None else int(r_max_train)
+        if n_sub < 1 or self.max_steps < 1 or rmt_raw < 1:
+            raise ValueError(f"Invalid num_sublayers={n_sub}, max_steps={self.max_steps}, r_max_train={rmt_raw}")
+        self._r_max_train_int = min(rmt_raw, self.max_steps)
+        self.register_buffer("_r_max_train", torch.tensor(self._r_max_train_int, dtype=torch.long), persistent=True)
         self.d_model = d
         self.dual_state_zy = bool(eff.reasoning.dual_state_zy)
         self.use_input_injection = bool(eff.reasoning.input_injection)
         self.use_step_embeddings = bool(eff.reasoning.use_step_embeddings)
         self.sublayers = nn.ModuleList(
-            [ReasonSublayer.from_config(eff, d_ff_override=d_ff_override, use_ext_cross_attn=use_ext_cross_attn) for _ in range(n_sub)]
+            [ReasonSublayer.from_config(eff, d_ff_override=d_ff_override, use_ext_cross_attn=use_ext_cross_attn, use_mup=use_mup) for _ in range(n_sub)]
         )
         self.w_inj: nn.Linear | None = mark_hidden_linear(nn.Linear(d, d, bias=False)) if self.use_input_injection else None
         self.w_y: nn.Linear | None = mark_hidden_linear(nn.Linear(d, d, bias=False)) if self.dual_state_zy else None
@@ -265,6 +288,25 @@ class SharedReasonBlock(nn.Module):
         self.norm_u = build_norm(ntype, d, eps=neps)
         self.norm_y0 = build_norm(ntype, d, eps=neps)
         self.norm_y: nn.Module | None = build_norm(ntype, d, eps=neps) if self.dual_state_zy else None
+
+    @property
+    def r_max_train(self) -> int:
+        """Trained recurrent step ceiling used to clamp ``step_embed`` indices during eval extrapolation."""
+        return self._r_max_train_int
+
+    @r_max_train.setter
+    def r_max_train(self, value: int) -> None:
+        val = min(require_strict_int(value, "r_max_train", minimum=1), self.max_steps)
+        self._r_max_train_int = val
+        with torch.no_grad():
+            self._r_max_train.fill_(val)
+
+    def _load_from_state_dict(
+        self, state_dict: dict[str, Any], prefix: str, local_metadata: dict[str, Any],
+        strict: bool, missing_keys: list[str], unexpected_keys: list[str], error_msgs: list[str],
+    ) -> None:
+        super()._load_from_state_dict(state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs)
+        self._r_max_train_int = min(self.max_steps, max(1, int(self._r_max_train.item())))
 
     def init_states(self, x_node: torch.Tensor, node_mask: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
         """Initialize ``Z_0 = 0`` and ``Y_0 = Norm(X_node)`` (§4.3(6))."""
@@ -303,7 +345,8 @@ class SharedReasonBlock(nn.Module):
         if self.dual_state_zy and self.w_y is not None:
             acc = acc + self.w_y(y_s)
         if self.step_embed is not None:
-            idx = min(max(int(step_idx) - 1, 0), self.max_steps - 1)
+            max_idx = (self.max_steps - 1) if self.training else (self._r_max_train_int - 1)
+            idx = min(max(int(step_idx) - 1, 0), max_idx)
             sw = self.step_embed.weight[idx]
             acc = acc + (sw if sw.dtype == acc.dtype else sw.to(dtype=acc.dtype)).view(1, 1, -1)
         if wm_ctx is not None:
@@ -318,20 +361,30 @@ class SharedReasonBlock(nn.Module):
         return z_r, y_r
 
 
-class ActiveRetrievalHead(nn.Module):
+class ActiveRetrievalHead(MupScaleBufferMixin, nn.Module):
     """Mid-loop gate + bridge-slot pointer + relation query head (§3.2; ``81,665`` params on ``bin-base``)."""
 
-    def __init__(self, d_model: int, *, num_edge_types: int | None = None, scale_slot_logits: bool = False) -> None:
+    slot_scale: torch.Tensor
+
+    def __init__(self, d_model: int, *, num_edge_types: int | None = None, scale_slot_logits: bool = True, use_mup: bool = False, d_base: float = 128.0) -> None:
         super().__init__()
         n_edges = closed_vocab_sizes()["EdgeType"] if num_edge_types is None else int(num_edge_types)
         if d_model < 1 or n_edges < 1:
             raise ValueError(f"Invalid d_model={d_model}, num_edge_types={n_edges}")
         self.d_model, self.num_edge_types = int(d_model), n_edges
-        self.slot_scale = (1.0 / math.sqrt(self.d_model)) if scale_slot_logits else 1.0
-        self.mup_logit_scale: float = 1.0
+        self.scale_slot_logits = bool(scale_slot_logits)
+        init_ss = mup_dot_scale(self.d_model, d_base, use_mup) if self.scale_slot_logits else 1.0
+        self.register_buffer("slot_scale", torch.tensor(init_ss, dtype=torch.float32), persistent=True)
+        self._init_mup_logit_scale(1.0)
         self.gate_proj = mark_readout_head(nn.Linear(self.d_model, 1, bias=True))
-        self.bridge_proj = mark_readout_head(nn.Linear(self.d_model, self.d_model, bias=False))
+        self.bridge_proj = mark_hidden_linear(nn.Linear(self.d_model, self.d_model, bias=False))
         self.rel_proj = mark_readout_head(nn.Linear(self.d_model, self.num_edge_types, bias=False))
+
+    def set_mup_attention_scale(self, use_mup: bool, *, d_base: float = 128.0, d_head_base: float = 32.0) -> None:
+        _ = d_head_base
+        val = mup_dot_scale(self.d_model, d_base, use_mup) if self.scale_slot_logits else 1.0
+        with torch.no_grad():
+            self.slot_scale.fill_(val)
 
     def forward(self, z_r: torch.Tensor, node_mask: torch.Tensor | None = None) -> ActiveRetrievalOutput:
         if z_r.ndim != 3 or z_r.shape[-1] != self.d_model:
@@ -341,14 +394,14 @@ class ActiveRetrievalHead(nn.Module):
         with torch.amp.autocast(device_type=z_r.device.type, enabled=False):
             z_f = zero_masked(z_r.float(), mask_b)
             pooled = masked_mean_pool(z_f, mask_b)
-            scale = float(self.mup_logit_scale)
+            scale = self.mup_logit_scale
             gate_logits = linear_f32(self.gate_proj, pooled, scale=scale)
             if m_nodes == 0:
                 slot_logits = torch.empty((bsz, 0), device=z_r.device, dtype=torch.float32)
                 pi_slot = slot_logits.clone()
             else:
                 q_b = linear_f32(self.bridge_proj, pooled)
-                raw = torch.bmm(z_f, q_b.unsqueeze(-1)).squeeze(-1) * (self.slot_scale * scale)
+                raw = torch.bmm(z_f, q_b.unsqueeze(-1)).squeeze(-1) * self.slot_scale.to(device=z_r.device, dtype=torch.float32)
                 if mask_b is not None:
                     slot_logits = raw.masked_fill(~mask_b, float("-inf"))
                     safe = torch.where(mask_b.any(dim=-1, keepdim=True), slot_logits, torch.zeros_like(raw))
@@ -425,27 +478,39 @@ class LatentWorldModel(nn.Module):
         return mu
 
 
-class HaltingGate(nn.Module):
+class HaltingGate(MupScaleBufferMixin, nn.Module):
     """Dual-mode halting gate supporting ``convergence`` (default) and ``ponder_kl`` (ablation, §4.3(6))."""
 
     def __init__(self, d_model: int, halting_cfg: HaltingConfig) -> None:
         super().__init__()
         if d_model < 1:
             raise ValueError(f"d_model must be >= 1, got {d_model}")
+        if halting_cfg.mode not in {"convergence", "ponder_kl"}:
+            raise ValueError(f"Unsupported halting mode: {halting_cfg.mode!r}")
         self.d_model, self.halting_cfg, self.mode = int(d_model), halting_cfg, halting_cfg.mode
-        self.mup_logit_scale: float = 1.0
-        self.q_head = mark_readout_head(nn.Linear(self.d_model, 1, bias=True))
-        self.ponder_head = mark_readout_head(nn.Linear(self.d_model, 1, bias=True))
+        self._init_mup_logit_scale(1.0)
+        self.q_head: nn.Linear | None = mark_readout_head(nn.Linear(self.d_model, 1, bias=True)) if self.mode == "convergence" else None
+        self.ponder_head: nn.Linear | None = mark_readout_head(nn.Linear(self.d_model, 1, bias=True)) if self.mode == "ponder_kl" else None
 
     def forward(
         self, z_r: torch.Tensor, y_r: torch.Tensor, node_mask: torch.Tensor | None = None
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         mask_b = as_bool_mask(node_mask, (z_r.shape[0], z_r.shape[1]), z_r.device, "node_mask")
+        bsz = int(z_r.shape[0])
         with torch.amp.autocast(device_type=z_r.device.type, enabled=False):
-            scale = float(self.mup_logit_scale)
-            q_logit = linear_f32(self.q_head, masked_mean_pool(y_r.float(), mask_b), scale=scale)
-            ponder_lam = torch.sigmoid(linear_f32(self.ponder_head, masked_mean_pool(z_r.float(), mask_b), scale=scale))
-            return q_logit, torch.sigmoid(q_logit), ponder_lam
+            scale = self.mup_logit_scale
+            if self.mode == "convergence":
+                if self.q_head is None:
+                    raise RuntimeError("HaltingGate.q_head is unavailable when mode='convergence'")
+                q_logit = linear_f32(self.q_head, masked_mean_pool(y_r.float(), mask_b), scale=scale)
+                return q_logit, torch.sigmoid(q_logit), torch.zeros((bsz, 1), device=z_r.device, dtype=torch.float32)
+            if self.mode == "ponder_kl":
+                if self.ponder_head is None:
+                    raise RuntimeError("HaltingGate.ponder_head is unavailable when mode='ponder_kl'")
+                ponder_lam = torch.sigmoid(linear_f32(self.ponder_head, masked_mean_pool(z_r.float(), mask_b), scale=scale))
+                zeros = torch.zeros((bsz, 1), device=z_r.device, dtype=torch.float32)
+                return zeros, zeros.clone(), ponder_lam
+            raise ValueError(f"Unsupported halting mode: {self.mode!r}")
 
     @staticmethod
     def compute_state_delta(
@@ -501,10 +566,12 @@ class HaltingGate(nn.Module):
                 next_stable = stable_counts
             newly = (~halted) & (next_stable >= self.halting_cfg.stability_steps)
             next_surv, next_cum = surv_prob, cum_halt_prob
-        else:
+        elif self.mode == "ponder_kl":
             lam = ponder_lambda.squeeze(-1)
             next_cum, next_surv, next_stable = cum_halt_prob + lam * surv_prob, surv_prob * (1.0 - lam), stable_counts
             newly = (~halted) & (next_cum >= self.halting_cfg.ponder_halt_threshold)
+        else:
+            raise ValueError(f"Unsupported halting mode: {self.mode!r}")
         return newly, halted | newly, torch.where(newly, torch.full_like(halted_at, int(step_idx)), halted_at), next_stable, next_surv, next_cum
 
 
@@ -513,16 +580,18 @@ class RecurrentReasoningCore(nn.Module):
 
     def __init__(
         self, cfg: EffectiveConfig | ModelConfig | None = None, *, d_ff_override: int | None = None,
+        world_model_d_ff_override: int | None = None,
         use_active_retrieval: bool = True, use_world_model: bool = True, use_ext_cross_attn: bool = True,
+        use_mup: bool = False, d_base: float = 128.0,
     ) -> None:
         super().__init__()
         eff = ensure_effective_config(cfg)
         self.cfg, d = eff, eff.preset.d_model
-        self.shared_block = SharedReasonBlock(eff, d_ff_override=d_ff_override, use_ext_cross_attn=use_ext_cross_attn)
+        self.shared_block = SharedReasonBlock(eff, d_ff_override=d_ff_override, use_ext_cross_attn=use_ext_cross_attn, use_mup=use_mup)
         self.halting_gate = HaltingGate(d, eff.reasoning.halting)
-        self.active_retrieval_head: ActiveRetrievalHead | None = ActiveRetrievalHead(d) if use_active_retrieval else None
+        self.active_retrieval_head: ActiveRetrievalHead | None = ActiveRetrievalHead(d, use_mup=use_mup, d_base=d_base) if use_active_retrieval else None
         self.world_model: LatentWorldModel | None = (
-            LatentWorldModel.from_config(eff, d_ff_override=d_ff_override) if use_world_model else None
+            LatentWorldModel.from_config(eff, d_ff_override=world_model_d_ff_override) if use_world_model else None
         )
         ret = eff.memory.retrieval
         self.active_max_hops, self.active_step_k = int(ret.active_max_hops), int(ret.active_step_k)

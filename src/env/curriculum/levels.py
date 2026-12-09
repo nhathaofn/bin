@@ -39,6 +39,7 @@ from src.env.curriculum.models import (
     ContextTurn,
     CurriculumExample,
     MLCEpisode,
+    _canonical_proposition_key,
     _canonical_qa_key,
     _ComboSpec,
     _compute_bounded_quota,
@@ -114,6 +115,7 @@ _L1_MOD_SCHEDULE: tuple[tuple[str, int], ...] = (
     ("modal_should", int(ModifierFlag.SHOULD)),
     ("modal_want", int(ModifierFlag.WANT)),
 )
+_L1_MOD_NAME_BY_FLAG: dict[int, str] = {flag: name for name, flag in _L1_MOD_SCHEDULE}
 _L1_TRANSFER_ITEMS: tuple[str, ...] = (
     "CONCEPT:key",
     "CONCEPT:book",
@@ -417,8 +419,10 @@ def _build_state_tracking_world(
         _must(w.count(location_id=room_a, concept_id=food_cid, agent_id=agent_a), "count")
         return w, food_id, "QUANTITY", actions_used
 
-    _must(w.take(food_id, agent_id=agent_a, quantity=1), "take")
-    _must(w.eat(food_id, agent_id=agent_a, quantity=1), "eat")
+    take_fb = w.take(food_id, agent_id=agent_a, quantity=1)
+    _must(take_fb, "take")
+    taken_id = str(take_fb.info.get("state_delta", {}).get("taken") or food_id)
+    _must(w.eat(taken_id, agent_id=agent_a, quantity=1), "eat")
     _must(w.open(cont_a, agent_id=agent_a), "open")
     _must(w.take(item_id, agent_id=agent_a), "take")
     _must(w.close(cont_a, agent_id=agent_a), "close")
@@ -803,8 +807,16 @@ class _LevelsMixin:
                     n_isa -= 1
                 elif n_prop > 1:
                     n_prop -= 1
-                else:
+                elif n_oov > 0:
                     n_oov -= 1
+                elif n_count > 0:
+                    n_count -= 1
+                elif n_word > 0:
+                    n_word -= 1
+                elif n_isa > 0:
+                    n_isa -= 1
+                else:
+                    n_prop -= 1
 
             pairs: list[BilingualPair] = []
             seq = 0
@@ -896,7 +908,8 @@ class _LevelsMixin:
                     else assert_f
                 )
                 qa_key = _canonical_qa_key(in_f, assert_f)
-                if qa_key in reserved:
+                prop_key = _canonical_proposition_key(assert_f)
+                if qa_key in reserved or prop_key in reserved:
                     continue
                 if forbidden and (
                     (_extract_frame_combo_triples(in_f) | _extract_frame_combo_triples(assert_f))
@@ -904,6 +917,7 @@ class _LevelsMixin:
                 ):
                     continue
                 reserved.add(qa_key)
+                reserved.add(prop_key)
                 pairs.append(
                     self._make_pair(
                         pair_id=f"{split}_l0_{seq:04d}",
@@ -956,7 +970,8 @@ class _LevelsMixin:
                     else assert_f
                 )
                 qa_key = _canonical_qa_key(in_f, assert_f)
-                if qa_key in reserved:
+                prop_key = _canonical_proposition_key(assert_f)
+                if qa_key in reserved or prop_key in reserved:
                     continue
                 if forbidden and (
                     (_extract_frame_combo_triples(in_f) | _extract_frame_combo_triples(assert_f))
@@ -964,6 +979,7 @@ class _LevelsMixin:
                 ):
                     continue
                 reserved.add(qa_key)
+                reserved.add(prop_key)
                 pairs.append(
                     self._make_pair(
                         pair_id=f"{split}_l0_{seq:04d}",
@@ -1025,7 +1041,8 @@ class _LevelsMixin:
                     else assert_f
                 )
                 qa_key = _canonical_qa_key(in_f, assert_f)
-                if qa_key in reserved:
+                prop_key = _canonical_proposition_key(assert_f)
+                if qa_key in reserved or prop_key in reserved:
                     continue
                 if forbidden and (
                     (_extract_frame_combo_triples(in_f) | _extract_frame_combo_triples(assert_f))
@@ -1033,6 +1050,7 @@ class _LevelsMixin:
                 ):
                     continue
                 reserved.add(qa_key)
+                reserved.add(prop_key)
                 pairs.append(
                     self._make_pair(
                         pair_id=f"{split}_l0_{seq:04d}",
@@ -1168,17 +1186,18 @@ class _LevelsMixin:
             while len(pairs) < count_pairs and attempts < max_attempts:
                 attempts += 1
                 bucket = seq % 6
-                mod_name, pred_mods = _L1_MOD_SCHEDULE[seq % len(_L1_MOD_SCHEDULE)]
+                bucket_idx = seq // 6
+                mod_name, pred_mods = _L1_MOD_SCHEDULE[bucket_idx % len(_L1_MOD_SCHEDULE)]
 
                 if bucket == 0:
                     pred, agents, objs = rng.choice(_ACTION_SPECS)
                     agent_cid = (
                         rng.choice(_IRREGULAR_PLURAL_AGENTS)
-                        if (seq % 4 == 0 and pred in _IRREG_PLURAL_PREDS)
+                        if (bucket_idx % 4 == 0 and pred in _IRREG_PLURAL_PREDS)
                         else rng.choice(agents)
                     )
                     obj_cid = rng.choice(objs)
-                    is_plural = seq % 3 == 0
+                    is_plural = bucket_idx % 3 == 0
                     subj_mod = (
                         int(ModifierFlag.DEF | ModifierFlag.PLURAL)
                         if is_plural
@@ -1202,7 +1221,7 @@ class _LevelsMixin:
                             FrameArgument(EdgeType.PATIENT, obj_ent),
                         ),
                     )
-                    is_qa = (seq % 5 == 2) and not (pred_mods & int(ModifierFlag.NEG))
+                    is_qa = (bucket_idx % 5 == 2) and not (pred_mods & int(ModifierFlag.NEG))
                     if is_qa:
                         in_f = SemanticFrame(
                             intent=Intent.ASK_WH,
@@ -1232,7 +1251,7 @@ class _LevelsMixin:
                     loc_cid = rng.choice(loc_pool)
                     if theme_cid == loc_cid:
                         continue
-                    is_plural = seq % 4 == 1
+                    is_plural = bucket_idx % 4 == 1
                     loc_prop = rng.choice(
                         (
                             "CONCEPT:red",
@@ -1269,9 +1288,9 @@ class _LevelsMixin:
                             FrameArgument(EdgeType.LOCATION, loc_ent),
                         ),
                     )
-                    is_qa = (seq % 3 == 0) and s_mod == 0
+                    is_qa = (bucket_idx % 3 == 0) and s_mod in (0, int(ModifierFlag.NEG))
                     if is_qa:
-                        if rng.random() < 0.6:
+                        if s_mod == 0 and rng.random() < 0.6:
                             in_f = SemanticFrame(
                                 intent=Intent.ASK_WH,
                                 predicate=pred,
@@ -1299,10 +1318,11 @@ class _LevelsMixin:
                     )
 
                 elif bucket == 2:
+                    mod_name, pred_mods = _L1_MOD_SCHEDULE[(bucket_idx + 5) % len(_L1_MOD_SCHEDULE)]
                     pred, agents, locs = rng.choice(_INTRANSITIVE_SPECS)
                     agent_cid = rng.choice(agents)
                     loc_cid = rng.choice(locs)
-                    is_plural = seq % 2 == 0
+                    is_plural = bucket_idx % 2 == 0
                     t_mod = (
                         int(ModifierFlag.DEF | ModifierFlag.PLURAL)
                         if is_plural
@@ -1394,17 +1414,8 @@ class _LevelsMixin:
                     ttype = "vi_marker" if t_mod else "simple_assert"
 
                 elif bucket == 4:
-                    t_mod = rng.choice(
-                        (
-                            0,
-                            int(ModifierFlag.PAST),
-                            int(ModifierFlag.FUT),
-                            int(ModifierFlag.FUT | ModifierFlag.NEG),
-                            int(ModifierFlag.CAN | ModifierFlag.NEG),
-                            int(ModifierFlag.PROG),
-                        )
-                    )
-                    if seq % 3 == 0:
+                    mod_name, t_mod = _L1_MOD_SCHEDULE[(bucket_idx + 10) % len(_L1_MOD_SCHEDULE)]
+                    if bucket_idx % 3 == 0:
                         pred, agents, srcs = rng.choice(_MOTION_SOURCE_SPECS)
                         agent_cid = rng.choice(agents)
                         src_cid = rng.choice(srcs)
@@ -1464,7 +1475,7 @@ class _LevelsMixin:
                                 FrameArgument(EdgeType.THEME, theme_ent),
                             ),
                         )
-                        if s_mod == 0 and rng.random() < 0.5:
+                        if s_mod in (0, int(ModifierFlag.NEG)) and rng.random() < 0.5:
                             in_f = SemanticFrame(
                                 intent=Intent.ASK_YN,
                                 predicate="CONCEPT:have",
@@ -1501,7 +1512,8 @@ class _LevelsMixin:
                         sig = f"L1|prop|{subj_cid}|{prop_cid}|{s_mod}"
 
                 qa_key = _canonical_qa_key(in_f, assert_f)
-                if sig in reserved or qa_key in reserved:
+                prop_key = _canonical_proposition_key(assert_f)
+                if sig in reserved or qa_key in reserved or prop_key in reserved:
                     continue
                 if forbidden and (
                     (_extract_frame_combo_triples(in_f) | _extract_frame_combo_triples(assert_f))
@@ -1510,6 +1522,10 @@ class _LevelsMixin:
                     continue
                 reserved.add(sig)
                 reserved.add(qa_key)
+                reserved.add(prop_key)
+                actual_mod_name = _L1_MOD_NAME_BY_FLAG.get(
+                    int(assert_f.predicate_modifiers), mod_name
+                )
                 pairs.append(
                     self._make_pair(
                         pair_id=f"{split}_l1_{seq:04d}",
@@ -1519,7 +1535,7 @@ class _LevelsMixin:
                         input_frame=in_f,
                         target_frame=assert_f,
                         signature=qa_key,
-                        metadata={"morph_tag": mod_name},
+                        metadata={"morph_tag": actual_mod_name},
                     )
                 )
                 seq += 1
@@ -1572,11 +1588,19 @@ class _LevelsMixin:
                         remainder.append(sp)
                 ordered = priority + remainder
 
+            forbidden_set = frozenset(forbidden_combo_keys)
             for sp in ordered:
                 if len(pairs) >= count_pairs:
                     break
+                if forbidden_set and sp.combo_key in forbidden_set:
+                    continue
                 make_qa = seq % 3 != 0
                 in_f, tgt_f, ttype = self._combo_spec_to_frames(sp, rng, make_qa=make_qa)
+                if forbidden_set and (
+                    (_extract_frame_combo_triples(in_f) | _extract_frame_combo_triples(tgt_f))
+                    & forbidden_set
+                ):
+                    continue
                 qa_key = _canonical_qa_key(in_f, tgt_f)
                 c0, c1, c2 = sp.combo_key
                 base_sig = f"L2|{sp.kind}|{c0}|{c1}|{c2}|{ttype}"
@@ -1657,6 +1681,7 @@ class _LevelsMixin:
         mlc_episode_count: int = 4,
         reserved_signatures: set[str] | None = None,
         used_oov_words: set[str] | None = None,
+        forbidden_combo_keys: Collection[tuple[str, str, str]] | None = None,
     ) -> tuple[list[CurriculumExample], list[BilingualPair], list[MLCEpisode]]:
         """Generate Level 2 compositional + cross-lingual QA pairs and dynamic MLC episodes."""
         base_seed = self.seed if seed is None else int(seed)
@@ -1673,6 +1698,14 @@ class _LevelsMixin:
         eff_var = self.natural_variation_rate if variation_rate is None else float(variation_rate)
         reserved = reserved_signatures if reserved_signatures is not None else set()
         used_oov = used_oov_words if used_oov_words is not None else set()
+        if forbidden_combo_keys is None:
+            eff_forbidden: Collection[tuple[str, str, str]] = (
+                frozenset(sp.combo_key for sp in (*tr_s, *eid_s))
+                if is_ood
+                else frozenset(sp.combo_key for sp in ood_s)
+            )
+        else:
+            eff_forbidden = forbidden_combo_keys
         return self._generate_level_2_from_specs(
             specs,
             count_pairs,
@@ -1685,6 +1718,7 @@ class _LevelsMixin:
             mlc_episode_count=mlc_episode_count,
             reserved_signatures=reserved,
             used_oov_words=used_oov,
+            forbidden_combo_keys=eff_forbidden,
         )
 
     # ------------------------------------------------------------------
@@ -1735,41 +1769,27 @@ class _LevelsMixin:
         for step in sc.chain.hops:
             wf = active_by_triple.get((step.src_id, step.rel_type, step.dst_id))
             if wf is None:
-                continue
+                return None
             try:
                 f = sc.world.fact_to_frame(wf)
                 if forbidden_combo_keys and (
                     _extract_frame_combo_triples(f) & forbidden_combo_keys
                 ):
-                    # Preserve exact legacy behavior: only reject if EN turn would have realized
-                    g = f.to_bin_graph(
-                        max_entity_slots=self.max_entity_slots,
-                        max_frame_depth=self.max_frame_depth,
-                    )
-                    self._realize_with_id(
-                        f, Lang.EN, attach_wrappers=False, label="l3_hop_ctx", skip_validate=True
-                    )
                     return None
                 g = f.to_bin_graph(
                     max_entity_slots=self.max_entity_slots,
                     max_frame_depth=self.max_frame_depth,
                 )
-            except (ValueError, LookupError):
-                continue
-            try:
                 txt_en, _ = self._realize_with_id(
                     f, Lang.EN, attach_wrappers=False, label="l3_hop_ctx", skip_validate=True
                 )
-                ctx_en.append(ContextTurn("world", Lang.EN, txt_en, f, g, tick=step.valid_from_tick))
-            except (ValueError, LookupError):
-                pass
-            try:
                 txt_vi, _ = self._realize_with_id(
                     f, Lang.VI, attach_wrappers=False, label="l3_hop_ctx", skip_validate=True
                 )
-                ctx_vi.append(ContextTurn("world", Lang.VI, txt_vi, f, g, tick=step.valid_from_tick))
             except (ValueError, LookupError):
-                pass
+                return None
+            ctx_en.append(ContextTurn("world", Lang.EN, txt_en, f, g, tick=step.valid_from_tick))
+            ctx_vi.append(ContextTurn("world", Lang.VI, txt_vi, f, g, tick=step.valid_from_tick))
         return tuple(ctx_en), tuple(ctx_vi)
 
     def _build_multihop_pair(
@@ -2261,6 +2281,102 @@ class _LevelsMixin:
         if forbidden_combo_keys and (_extract_frame_combo_triples(qf) & forbidden_combo_keys):
             return None
 
+        # Attach unrelated distracting world context turns to break the len(context_turns)==0 shortcut.
+        target_ctx = rng.choice((2, 3))
+        cand_facts = [
+            wf
+            for wf in w.get_active_facts(fact_kind="TRANSIENT")
+            if wf.rel_type in ("AT_IN", "AT_ON")
+            and wf.src_id != unplaced_id
+            and wf.dst_id != unplaced_id
+        ]
+        rng.shuffle(cand_facts)
+        ctx_en: list[ContextTurn] = []
+        ctx_vi: list[ContextTurn] = []
+        for wf in cand_facts:
+            if len(ctx_en) >= target_ctx:
+                break
+            se = w.get_entity(wf.src_id)
+            de = w.get_entity(wf.dst_id)
+            if (se is not None and se.concept_id == item_cid) or (
+                de is not None and de.concept_id == item_cid
+            ):
+                continue
+            try:
+                cf = w.fact_to_frame(wf, include_entity_meta=False)
+                if forbidden_combo_keys and (
+                    _extract_frame_combo_triples(cf) & forbidden_combo_keys
+                ):
+                    continue
+                cg = cf.to_bin_graph(
+                    max_entity_slots=self.max_entity_slots,
+                    max_frame_depth=self.max_frame_depth,
+                )
+                t_en, _ = self._realize_with_id(
+                    cf, Lang.EN, attach_wrappers=False, label="l3_unk_ctx", skip_validate=True
+                )
+                t_vi, _ = self._realize_with_id(
+                    cf, Lang.VI, attach_wrappers=False, label="l3_unk_ctx", skip_validate=True
+                )
+            except (ValueError, LookupError):
+                continue
+            ctx_en.append(ContextTurn("world", Lang.EN, t_en, cf, cg, tick=len(ctx_en)))
+            ctx_vi.append(ContextTurn("world", Lang.VI, t_vi, cf, cg, tick=len(ctx_vi)))
+        extra_ctx_items: list[tuple[str, str, str, str]] = []
+        if len(ctx_en) < 2:
+            rooms_list = list(w.rooms)
+            rng.shuffle(rooms_list)
+            alt_items = [c for c in _UNK_ITEMS if c != item_cid]
+            rng.shuffle(alt_items)
+            for ac in alt_items:
+                if len(ctx_en) >= 2:
+                    break
+                for rm_id in rooms_list:
+                    rm_ent = w.get_entity(rm_id)
+                    if rm_ent is None:
+                        continue
+                    if forbidden_combo_keys and (
+                        ("CONCEPT:at_in", ac, rm_ent.concept_id) in forbidden_combo_keys
+                    ):
+                        continue
+                    try:
+                        cf = SemanticFrame(
+                            intent=Intent.ASSERT,
+                            predicate="CONCEPT:at_in",
+                            arguments=(
+                                FrameArgument(
+                                    EdgeType.THEME,
+                                    w.entity_to_frame_entity(ac, include_entity_meta=False),
+                                ),
+                                FrameArgument(
+                                    EdgeType.LOCATION,
+                                    w.entity_to_frame_entity(rm_id, include_entity_meta=False),
+                                ),
+                            ),
+                        )
+                        if forbidden_combo_keys and (
+                            _extract_frame_combo_triples(cf) & forbidden_combo_keys
+                        ):
+                            continue
+                        cg = cf.to_bin_graph(
+                            max_entity_slots=self.max_entity_slots,
+                            max_frame_depth=self.max_frame_depth,
+                        )
+                        t_en, _ = self._realize_with_id(
+                            cf, Lang.EN, attach_wrappers=False, label="l3_unk_ctx", skip_validate=True
+                        )
+                        t_vi, _ = self._realize_with_id(
+                            cf, Lang.VI, attach_wrappers=False, label="l3_unk_ctx", skip_validate=True
+                        )
+                    except (ValueError, LookupError):
+                        continue
+                    did = f"ENTITY:unk_ctx_{ac.split(':', 1)[1]}_{world_seed}_{len(extra_ctx_items)}"
+                    w.add_item(did, concept_id=ac, location_id=rm_id, portable=True, location_rel="AT_IN")
+                    extra_ctx_items.append((did, ac, rm_id, "AT_IN"))
+                    ctx_en.append(ContextTurn("world", Lang.EN, t_en, cf, cg, tick=len(ctx_en)))
+                    ctx_vi.append(ContextTurn("world", Lang.VI, t_vi, cf, cg, tick=len(ctx_vi)))
+                    break
+
         d_seed = _derive_seed(world_seed, "unk_distractors", split)
         if sync_store is not None:
             w.sync_to_store(sync_store, include_embeds=True)
@@ -2273,6 +2389,7 @@ class _LevelsMixin:
                 )
 
         cfg = self.model_config
+        frozen_extra_ctx = tuple(extra_ctx_items)
 
         def _sync_unk(store: MemoryStore) -> HopChain:
             ww = MiniWorld(seed=world_seed, model_config=cfg, auto_populate=True)
@@ -2283,6 +2400,8 @@ class _LevelsMixin:
                 color=None if mode == 2 else color_cid,
                 size=size_cid,
             )
+            for did, ac, rm_id, lrel in frozen_extra_ctx:
+                ww.add_item(did, concept_id=ac, location_id=rm_id, portable=True, location_rel=lrel)
             ww.sync_to_store(store, include_embeds=True)
             if distractor_count > 0:
                 ww.inject_distractor_facts(
@@ -2306,6 +2425,8 @@ class _LevelsMixin:
             input_frame=qf,
             target_frame=af,
             signature=qa_key,
+            en_context=tuple(ctx_en),
+            vi_context=tuple(ctx_vi),
             is_unknown=True,
             hop_chain=chain,
             world_seed=world_seed,

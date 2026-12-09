@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import random
+import re
+from collections.abc import Collection
 from dataclasses import replace
 from typing import Any
 
@@ -21,11 +23,73 @@ from src.env.curriculum.models import (
     _OverlayStore,
     apply_partial_unaccented_vi,
 )
-from src.representation.en_surface import tokenize_en
 from src.representation.frames import FrameArgument, FrameEntity, SemanticFrame
 from src.representation.graph import EdgeType, Intent, Lang, ModifierFlag, NodeKind
 from src.representation.realizer import SurfaceRealizer
 from src.representation.vi_surface import tokenize_vi
+from src.utils import normalize_nfc
+
+_POLY_TOKEN_RE = re.compile(r"[^\W_]+", flags=re.UNICODE)
+
+
+def _poly_tokens(text: str) -> list[str]:
+    return _POLY_TOKEN_RE.findall(normalize_nfc(text).lower())
+
+
+def _en_token_matches_base(tok: str, base: str) -> bool:
+    if tok == base:
+        return True
+    if len(base) < 3:
+        return False
+    forms = {f"{base}s", f"{base}es", f"{base}ed", f"{base}ing"}
+    if base.endswith("e"):
+        forms.update({f"{base}d", f"{base[:-1]}ing"})
+    elif (
+        base[-1] not in "aeiouwxy"
+        and base[-2] in "aeiou"
+        and base[-3] not in "aeiou"
+    ):
+        forms.update({f"{base}{base[-1]}ed", f"{base}{base[-1]}ing"})
+    elif base.endswith("y") and base[-2] not in "aeiou":
+        forms.update({f"{base[:-1]}ies", f"{base[:-1]}ied"})
+    return tok in forms
+
+
+def _has_standalone_poly_surface(
+    text: str,
+    target_surf: str,
+    lang: Lang,
+    longer_compounds: Collection[tuple[str, ...]] = (),
+) -> bool:
+    """Return True iff *target_surf* appears as a whole token span outside longer compounds."""
+    text_toks = _poly_tokens(text)
+    target_toks = _poly_tokens(target_surf)
+    t_len = len(target_toks)
+    if not text_toks or t_len == 0 or t_len > len(text_toks):
+        return False
+    n_toks = len(text_toks)
+    for start in range(n_toks - t_len + 1):
+        end = start + t_len
+        if lang == Lang.EN and t_len == 1:
+            matched = _en_token_matches_base(text_toks[start], target_toks[0])
+        else:
+            matched = text_toks[start:end] == target_toks
+        if not matched:
+            continue
+        inside_compound = False
+        for comp in longer_compounds:
+            c_len = len(comp)
+            lo = max(0, end - c_len)
+            hi = min(start, n_toks - c_len)
+            for c_start in range(lo, hi + 1):
+                if tuple(text_toks[c_start : c_start + c_len]) == comp:
+                    inside_compound = True
+                    break
+            if inside_compound:
+                break
+        if not inside_compound:
+            return True
+    return False
 
 _PRONOUN_CONCEPTS = frozenset(
     {
@@ -370,7 +434,17 @@ class _VariationsMixin:
             return None
 
         rng.shuffle(candidates)
-        fallback_hit: tuple[str, str, str, str] | None = None
+        comp_cache: dict[tuple[Lang, str], tuple[tuple[str, ...], ...]] = getattr(
+            self, "_poly_compound_cache", None
+        )
+        if comp_cache is None:
+            comp_cache = {}
+            self._poly_compound_cache = comp_cache  # type: ignore[attr-defined]
+        known_surfs = (
+            getattr(self, "_known_surfaces_en", ())
+            if lang == Lang.EN
+            else getattr(self, "_known_surfaces_vi", ())
+        )
         for cid, target_surf in candidates:
             ov_realizer = self._get_polysemy_realizer(base_store, cid, lang, target_surf)
             try:
@@ -384,41 +458,33 @@ class _VariationsMixin:
             except (ValueError, LookupError):
                 continue
 
-            low_text = new_text.lower()
-            if lang == Lang.EN:
-                toks = [t.lower() for t in tokenize_en(new_text)]
-                stem_pref = target_surf[: max(3, len(target_surf) - 1)]
-                surf_present = (
-                    target_surf in toks
-                    or target_surf in low_text
-                    or any(t.startswith(stem_pref) for t in toks)
-                )
-            else:
-                surf_present = target_surf in low_text
-
-            if not surf_present:
+            if new_text == ex.input_text:
                 continue
-            if new_text != ex.input_text:
-                new_meta = dict(ex.metadata)
-                new_meta["polysemous_concept"] = cid
-                new_meta["polysemous_surface"] = target_surf
-                new_meta["default_input_text"] = ex.input_text
-                return replace(
-                    ex,
-                    input_text=new_text,
-                    construction_id=new_cx_id,
-                    variation_tags=(*ex.variation_tags, "polysemy_homonym"),
-                    is_natural_variant=True,
-                    metadata=new_meta,
-                )
-            if fallback_hit is None:
-                fallback_hit = (cid, target_surf, new_text, new_cx_id)
+            cache_key = (lang, target_surf)
+            longer_comps = comp_cache.get(cache_key)
+            if longer_comps is None:
+                t_toks = tuple(_poly_tokens(target_surf))
+                t_len = len(t_toks)
+                found_comps: list[tuple[str, ...]] = []
+                if t_len > 0:
+                    for ks in known_surfs:
+                        k_toks = tuple(_poly_tokens(ks))
+                        if len(k_toks) <= t_len:
+                            continue
+                        if any(
+                            k_toks[idx : idx + t_len] == t_toks
+                            for idx in range(len(k_toks) - t_len + 1)
+                        ):
+                            found_comps.append(k_toks)
+                longer_comps = tuple(found_comps)
+                comp_cache[cache_key] = longer_comps
 
-        if fallback_hit is not None:
-            cid, target_surf, new_text, new_cx_id = fallback_hit
+            if not _has_standalone_poly_surface(new_text, target_surf, lang, longer_comps):
+                continue
             new_meta = dict(ex.metadata)
             new_meta["polysemous_concept"] = cid
             new_meta["polysemous_surface"] = target_surf
+            new_meta["default_input_text"] = ex.input_text
             return replace(
                 ex,
                 input_text=new_text,

@@ -2442,3 +2442,322 @@ class TestHardeningAndFacadeParity:
                 assert "en_surface" not in node.module, (
                     f"vi_surface.py must not import from en_surface (found {node.module})"
                 )
+
+
+class TestWave2CurriculumAndVerifierFixes:
+    """Regression coverage for V-P0-04/05/06, EV-04..08, EV-13, and EV-14."""
+
+    def test_l1_modifier_schedule_no_aliasing_and_ev14_ev08_fixes(
+        self,
+        _shared_seeded_store: MemoryStore,
+        _cached_default_bundles: dict[int, tuple[CurriculumBundle, Any, Any]],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from src.env.curriculum.levels import (
+            _L1_MOD_NAME_BY_FLAG,
+            _L1_MOD_SCHEDULE,
+            _build_state_tracking_world,
+        )
+
+        gen = CurriculumGenerator(
+            _shared_seeded_store,
+            seed=42,
+            natural_variation_rate=0.0,
+            include_world_snapshots=False,
+        )
+        l1_exs, _ = gen.generate_level_1(count_pairs=48, split="train", seed=42)
+        seen_flags = {int(ex.target_frame.predicate_modifiers) for ex in l1_exs}
+        expected_flags = {flag for _, flag in _L1_MOD_SCHEDULE}
+        assert expected_flags.issubset(seen_flags)
+        for ex in l1_exs:
+            assert ex.metadata["morph_tag"] == _L1_MOD_NAME_BY_FLAG[int(ex.target_frame.predicate_modifiers)]
+        assert any(
+            ex.target_frame.predicate == "CONCEPT:come"
+            and ex.target_frame.get_arg(EdgeType.SOURCE) is not None
+            for ex in l1_exs
+        )
+        assert any(
+            (ag := ex.input_frame.get_arg(EdgeType.AGENT)) is not None
+            and not (ag.modifiers & ModifierFlag.PLURAL)
+            for ex in l1_exs
+        )
+        assert any(
+            (ag := ex.input_frame.get_arg(EdgeType.AGENT)) is not None
+            and ag.literal_value is not None
+            for ex in l1_exs
+        )
+        assert any(
+            ex.task_type == "simple_qa"
+            and ex.target_frame.predicate in {"CONCEPT:at_in", "CONCEPT:at_on", "CONCEPT:at_under", "CONCEPT:at_near", "CONCEPT:at_beside"}
+            for ex in l1_exs
+        )
+
+        # EV-14(1): generate_level_0 respects small count_pairs 1..3
+        for n in (1, 2, 3):
+            exs0, pairs0 = gen.generate_level_0(count_pairs=n, split="train", seed=42)
+            assert len(pairs0) == n and len(exs0) == 2 * n
+
+        # EV-14(2): state-tracking mode 3 consumes the taken split food stack
+        w_st, _, _, _ = _build_state_tracking_world(42, 3, _base_model_config())
+        assert all(not w_st.get_inventory(ag) for ag in w_st.agents)
+
+        # EV-14(3): _scenario_hop_context_pair drops atomically when VI realization fails
+        sc = create_multihop_scenario(42, hops=2, scenario_type="spatial", model_config=_base_model_config())
+        orig_realize = gen._realize_with_id
+
+        def _fail_vi(frame: Any, lang: Lang, **kwargs: Any) -> tuple[str, str]:
+            if lang == Lang.VI:
+                raise LookupError("synthetic VI failure")
+            return orig_realize(frame, lang, **kwargs)
+
+        monkeypatch.setattr(gen, "_realize_with_id", _fail_vi)
+        assert gen._scenario_hop_context_pair(sc, frozenset()) is None
+
+        # EV-08: unknown_abstain carries distracting context turns; MLC queries stay source-language only
+        bundle, _, _ = _cached_default_bundles[42]
+        for sp in (bundle.train, bundle.eval_id, bundle.calibration):
+            for ex in sp.examples:
+                if ex.is_unknown:
+                    assert len(ex.context_turns) >= 1
+        for ep in (*bundle.train.mlc_episodes, *bundle.eval_ood.mlc_episodes):
+            for qex in ep.query_examples:
+                assert len(qex.context_turns) >= 1
+                assert all(ct.lang is qex.input_lang for ct in qex.context_turns)
+
+    def test_verifier_canonical_dedup_cross_lingual_and_exhaustion(
+        self, _shared_seeded_store: MemoryStore
+    ) -> None:
+        from src.env.curriculum.g3_eval import (
+            _UNK_EN_TMPL,
+            _UNKNOWN_TOPICS,
+            _norm_claim,
+            _unknown_claim_key,
+            generate_verifier_dataset,
+        )
+
+        cfg = _base_model_config()
+        va = generate_verifier_dataset(
+            num_positive=16, num_unknown=12, num_contradiction=16, num_ungrounded=16,
+            seed=42, store=_shared_seeded_store, model_config=cfg, shuffle=False,
+        )
+        ka = {ex.claim_key for ex in va}
+        ca = {_norm_claim(ex.claim_text) for ex in va}
+        assert len(ka) == len(va) and len(ca) == len(va)
+
+        # Passing only single-language exclude_claims still blocks EN<->VI canonical claim keys
+        vb = generate_verifier_dataset(
+            num_positive=16, num_unknown=12, num_contradiction=16, num_ungrounded=16,
+            seed=42, store=_shared_seeded_store, model_config=cfg, shuffle=False,
+            exclude_claims=ca,
+        )
+        assert ka.isdisjoint({ex.claim_key for ex in vb})
+        assert ca.isdisjoint({_norm_claim(ex.claim_text) for ex in vb})
+
+        # CurriculumGenerator.generate_verifier_examples forwards all exclusion kwargs
+        gen = CurriculumGenerator(_shared_seeded_store, seed=42, model_config=cfg)
+        blocked_combos = {("CONCEPT:be", "CONCEPT:dog", "CONCEPT:mammal")}
+        vc = gen.generate_verifier_examples(
+            num_positive=8, num_unknown=8, num_contradiction=8, num_ungrounded=8,
+            seed=77, exclude_claim_keys=ka, exclude_combo_keys=blocked_combos,
+        )
+        assert ka.isdisjoint({ex.claim_key for ex in vc})
+
+        all_unk_keys = {
+            _unknown_claim_key(slug, mi)
+            for slug, _, _ in _UNKNOWN_TOPICS
+            for mi in range(len(_UNK_EN_TMPL))
+        }
+        with pytest.raises(RuntimeError, match="unknown"):
+            generate_verifier_dataset(
+                num_positive=0, num_unknown=1, num_contradiction=0, num_ungrounded=0,
+                seed=42, store=_shared_seeded_store, model_config=cfg,
+                exclude_claim_keys=all_unk_keys,
+            )
+        reused = generate_verifier_dataset(
+            num_positive=0, num_unknown=1, num_contradiction=0, num_ungrounded=0,
+            seed=42, store=_shared_seeded_store, model_config=cfg,
+            exclude_claim_keys=all_unk_keys, allow_duplicates=True,
+        )
+        assert len(reused) == 1
+
+    def test_verifier_ev04_ev05_ev06_ev07_invariants(
+        self, _shared_seeded_store: MemoryStore
+    ) -> None:
+        from src.env.curriculum.g3_eval import (
+            _add_colored_transient_world,
+            _ontology_def_pools,
+            generate_ungrounded_examples,
+            generate_verifier_dataset,
+        )
+        from src.env.world.ontology import _load_seed_ontology
+
+        cfg = _base_model_config()
+        # EV-04: extra-world items placed on surfaces use AT_ON
+        ew = _add_colored_transient_world(42, cfg, "test_ev04", 1)
+        surf_set = set(ew.surfaces)
+        for ent in ew.entities.values():
+            if ent.entity_id.startswith("ENTITY:g3x_") and ent.location_id in surf_set:
+                assert ent.location_rel == "AT_ON"
+
+        # EV-05: no FUNCTION pronouns, no water IS_A beverage contradiction, no HAS_PROP label overlap
+        onto = _load_seed_ontology()
+        pos_def, cd_def = _ontology_def_pools()
+        assert all(onto[s].get("onto_type") != "FUNCTION" for s, _, _ in pos_def)
+        assert all(onto[s].get("onto_type") != "FUNCTION" for s, _, _, _, _ in cd_def)
+        assert not any(s == "CONCEPT:water" and r == "IS_A" and w == "CONCEPT:beverage" for s, _, w, r, _ in cd_def)
+        cd_hp = {(s, w) for s, _, w, r, _ in cd_def if r == "HAS_PROP"}
+        ugs = generate_ungrounded_examples(count=80, seed=42, store=_shared_seeded_store, model_config=cfg)
+        for ex in ugs:
+            if ex.fact_kind == "DEFINITIONAL":
+                src, rel, dst = ex.metadata["claim_triple"]
+                if rel == "HAS_PROP":
+                    assert (src, dst) not in cd_hp
+
+        # EV-06 & EV-07: unknown predicate/2nd-arg fidelity + anti-shortcut distributions
+        ds = generate_verifier_dataset(
+            num_positive=32, num_unknown=24, num_contradiction=32, num_ungrounded=32,
+            seed=42, store=_shared_seeded_store, model_config=cfg, shuffle=False,
+        )
+        unks = [ex for ex in ds if ex.category == "unknown"]
+        assert len({ex.metadata["predicate"] for ex in unks}) >= 3
+        assert any(ex.claim_graph.intent is Intent.ASSERT for ex in unks)
+        for ex in unks:
+            assert len(ex.claim_graph.edges) >= 2
+        cds = [ex for ex in ds if ex.category == "contradiction_definitional"]
+        assert all(len(ex.evidence_facts) >= 2 for ex in cds)
+        poss = [ex for ex in ds if ex.category == "positive"]
+        assert any(ex.metadata.get("polarity") == -1 for ex in poss)
+        assert any(ex.metadata.get("entailment") == "multihop" for ex in poss)
+        assert any(ex.metadata.get("polarity") == -1 for ex in ds if ex.category.startswith("contradiction_"))
+        assert any(
+            str(ex.metadata["claim_triple"][0]).startswith("ENTITY:")
+            and ex.metadata["claim_triple"][1] in {"AT_IN", "AT_ON"}
+            for ex in ds if ex.category == "ungrounded"
+        )
+
+    def test_combo_triple_extraction_and_audit_blind_spots(
+        self,
+        _shared_seeded_store: MemoryStore,
+        _cached_default_bundles: dict[int, tuple[CurriculumBundle, Any, Any]],
+    ) -> None:
+        from src.env.curriculum.models import (
+            CurriculumSplit,
+            _extract_frame_combo_triples,
+        )
+
+        put_f = SemanticFrame(
+            intent=Intent.ASSERT,
+            predicate="CONCEPT:put",
+            arguments=(
+                FrameArgument(EdgeType.AGENT, FrameEntity("CONCEPT:student")),
+                FrameArgument(EdgeType.THEME, FrameEntity("CONCEPT:key")),
+                FrameArgument(EdgeType.GOAL, FrameEntity("CONCEPT:box")),
+            ),
+        )
+        assert ("CONCEPT:at_in", "CONCEPT:key", "CONCEPT:box") in _extract_frame_combo_triples(put_f)
+
+        give_f = SemanticFrame(
+            intent=Intent.ASSERT,
+            predicate="CONCEPT:give",
+            arguments=(
+                FrameArgument(EdgeType.AGENT, FrameEntity("CONCEPT:student")),
+                FrameArgument(EdgeType.THEME, FrameEntity("CONCEPT:book")),
+                FrameArgument(EdgeType.RECIPIENT, FrameEntity("CONCEPT:teacher")),
+            ),
+        )
+        assert ("CONCEPT:have", "CONCEPT:teacher", "CONCEPT:book") in _extract_frame_combo_triples(give_f)
+
+        come_f = SemanticFrame(
+            intent=Intent.ASSERT,
+            predicate="CONCEPT:come",
+            arguments=(
+                FrameArgument(EdgeType.AGENT, FrameEntity("CONCEPT:student")),
+                FrameArgument(EdgeType.SOURCE, FrameEntity("CONCEPT:kitchen")),
+            ),
+        )
+        assert ("CONCEPT:come", "CONCEPT:student", "CONCEPT:kitchen") in _extract_frame_combo_triples(come_f)
+
+        nested_ent = FrameEntity(
+            "CONCEPT:key",
+            relations=(
+                (EdgeType.HAS_PROP, FrameEntity("CONCEPT:red", kind=NodeKind.PROPERTY)),
+                (EdgeType.POSSESSOR, FrameEntity("CONCEPT:student")),
+            ),
+        )
+        nested_triples = _extract_frame_combo_triples(
+            SemanticFrame(intent=Intent.ASSERT, predicate="CONCEPT:exist", arguments=(FrameArgument(EdgeType.THEME, nested_ent),))
+        )
+        assert ("CONCEPT:be", "CONCEPT:key", "CONCEPT:red") in nested_triples
+        assert ("CONCEPT:have", "CONCEPT:student", "CONCEPT:key") in nested_triples
+
+        # Audit catches cross-split non-L2 calibration triple overlap & VI nonce surface collisions
+        bundle, _, _ = _cached_default_bundles[42]
+        assert bundle.audit.passed is True
+        assert bundle.audit.train_calibration_triple_overlap == 0
+        assert bundle.audit.eval_id_calibration_triple_overlap == 0
+        assert bundle.audit.ood_combo_leakage_eval_id == 0
+        assert bundle.audit.mlc_nonce_overlap_count == 0
+
+        tr_ep = bundle.train.mlc_episodes[0]
+        ev_ep = bundle.eval_ood.mlc_episodes[0]
+        colliding_nl = dataclasses.replace(ev_ep.nonce_lexemes[0], vi_surface=tr_ep.nonce_lexemes[0].vi_surface)
+        bad_ev_ep = dataclasses.replace(ev_ep, nonce_lexemes=(colliding_nl, *ev_ep.nonce_lexemes[1:]))
+        bad_ood = CurriculumSplit(
+            name=bundle.eval_ood.name,
+            examples=bundle.eval_ood.examples,
+            pairs=bundle.eval_ood.pairs,
+            mlc_episodes=(bad_ev_ep, *bundle.eval_ood.mlc_episodes[1:]),
+        )
+        rep_nonce = verify_split_disjointness(
+            train=bundle.train, eval_id=bundle.eval_id, eval_ood=bad_ood, calibration=bundle.calibration,
+            check_variation_bounds=False, check_unknown_bounds=False, model_config=_base_model_config(),
+        )
+        assert not rep_nonce.passed and rep_nonce.mlc_nonce_overlap_count > 0
+
+        tr_l1 = next(ex for ex in bundle.train.examples if ex.level == 1 and ex.combo_key is None)
+        cloned_l1 = dataclasses.replace(
+            tr_l1, example_id="synthetic_cal_leak", split="calibration", signature="SYNTH|cal_leak",
+            input_text="synthetic input", target_text="synthetic target",
+        )
+        bad_cal = CurriculumSplit(
+            name="calibration",
+            examples=(*bundle.calibration.examples, cloned_l1),
+            pairs=bundle.calibration.pairs,
+            mlc_episodes=(),
+            conformal_alpha=bundle.conformal_alpha,
+        )
+        rep_cal = verify_split_disjointness(
+            train=bundle.train, eval_id=bundle.eval_id, eval_ood=bundle.eval_ood, calibration=bad_cal,
+            check_variation_bounds=False, check_unknown_bounds=False, model_config=_base_model_config(),
+        )
+        assert not rep_cal.passed and rep_cal.train_calibration_triple_overlap > 0
+
+        # Standalone generate_level_2 excludes held-out eval_ood combo keys (including MLC)
+        gen = CurriculumGenerator(_shared_seeded_store, seed=42, include_world_snapshots=False)
+        l2_exs, l2_pairs, l2_mlc = gen.generate_level_2(8, split="train", seed=42, mlc_episode_count=2)
+        l2_sp = CurriculumSplit(name="train", examples=tuple(l2_exs), pairs=tuple(l2_pairs), mlc_episodes=tuple(l2_mlc))
+        from src.env.curriculum.models import _extract_split_combo_triples
+
+        assert _extract_split_combo_triples(l2_sp).isdisjoint(bundle.held_out_combo_keys)
+
+    def test_polysemy_homonym_whole_token_and_no_unmodified_fallback(
+        self, _cached_default_bundles: dict[int, tuple[CurriculumBundle, Any, Any]]
+    ) -> None:
+        from src.env.curriculum.variations import _has_standalone_poly_surface
+
+        assert not _has_standalone_poly_surface("The key is in the bathroom.", "bat", Lang.EN)
+        assert _has_standalone_poly_surface("She placed the key on the desk.", "place", Lang.EN)
+        vi_comps = (("xanh", "dương"), ("xanh", "lá"))
+        assert not _has_standalone_poly_surface("Chiếc hộp xanh dương ở trong nhà.", "xanh", Lang.VI, vi_comps)
+        assert _has_standalone_poly_surface("Chiếc hộp màu xanh ở trong nhà.", "xanh", Lang.VI, vi_comps)
+        assert not _has_standalone_poly_surface("Căn phòng rất lớn.", "ăn", Lang.VI)
+
+        bundle, _, _ = _cached_default_bundles[42]
+        poly_exs = [
+            ex for sp in _all_bundle_splits(bundle) for ex in sp.examples if "polysemy_homonym" in ex.variation_tags
+        ]
+        assert poly_exs
+        for ex in poly_exs:
+            assert "default_input_text" in ex.metadata
+            assert ex.input_text != ex.metadata["default_input_text"]
+

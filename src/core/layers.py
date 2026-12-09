@@ -13,7 +13,8 @@ Follows `docs/AI_RESEARCH_FOUNDATIONS.md` §4.3(2) & §4.5:
 from __future__ import annotations
 
 import dataclasses
-from typing import overload
+import math
+from typing import Any, overload
 
 import torch
 import torch.nn as nn
@@ -90,9 +91,38 @@ def mark_skip_init[M: nn.Module](module: M) -> M:
     return module
 
 
-def should_skip_init(module: nn.Module) -> bool:
-    """Return True when *module* was tagged via :func:`mark_skip_init`."""
+def should_skip_init(module: object) -> bool:
+    """Return True when *module* (or parameter) was tagged via :func:`mark_skip_init`."""
     return bool(getattr(module, SKIP_INIT_ATTR, False))
+
+
+def mup_dot_scale(dim: int, base_dim: float, use_mup: bool) -> float:
+    """Return base-width-anchored dot-product scale: ``sqrt(base_dim) / dim`` under muP, else ``1 / sqrt(dim)``."""
+    return (math.sqrt(float(base_dim)) / float(dim)) if use_mup else (1.0 / math.sqrt(float(dim)))
+
+
+class MupScaleBufferMixin:
+    """Register a persistent float32 ``mup_logit_scale`` buffer with float-assignment compatibility."""
+
+    mup_logit_scale: torch.Tensor
+
+    def _init_mup_logit_scale(self, value: float = 1.0) -> None:
+        self.register_buffer("mup_logit_scale", torch.tensor(float(value), dtype=torch.float32), persistent=True)  # type: ignore[attr-defined]
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name == "mup_logit_scale" and not isinstance(value, torch.Tensor):
+            buffers = self.__dict__.get("_buffers")
+            if isinstance(buffers, dict):
+                buf = buffers.get("mup_logit_scale")
+                if isinstance(buf, torch.Tensor):
+                    val_f = float(value)
+                    if buf.is_inference() and not torch.is_inference_mode_enabled():
+                        buffers["mup_logit_scale"] = torch.tensor(val_f, device=buf.device, dtype=buf.dtype)
+                    else:
+                        with torch.no_grad():
+                            buf.fill_(val_f)
+                    return
+        super().__setattr__(name, value)
 
 
 # ---------------------------------------------------------------------------
@@ -157,11 +187,17 @@ def active_compute_dtype(fallback: torch.dtype, device: torch.device) -> torch.d
     return torch.get_autocast_dtype(device.type) if torch.is_autocast_enabled(device.type) else fallback
 
 
-def linear_f32(layer: nn.Linear, x: torch.Tensor, *, scale: float = 1.0) -> torch.Tensor:
-    """Evaluate `nn.Linear` strictly in `float32` with optional multiplicative output *scale*."""
-    bias = layer.bias.float() if layer.bias is not None else None
-    out = F.linear(x.float(), layer.weight.float(), bias)
-    return out * scale if scale != 1.0 else out
+def linear_f32(layer: nn.Linear, x: torch.Tensor, *, scale: float | torch.Tensor = 1.0) -> torch.Tensor:
+    """Evaluate `nn.Linear` strictly in `float32`, applying *scale* to ``x @ W.T`` before bias."""
+    with torch.amp.autocast(device_type=x.device.type, enabled=False):
+        out = F.linear(x.float(), layer.weight.float(), None)
+        if isinstance(scale, torch.Tensor):
+            out = out * scale.to(device=out.device, dtype=torch.float32)
+        elif scale != 1.0:
+            out = out * scale
+        if layer.bias is not None:
+            out = out + layer.bias.float()
+        return out
 
 
 # ---------------------------------------------------------------------------
@@ -532,6 +568,7 @@ def ensure_effective_config(
 __all__ = [
     "DELTA_BIAS_ATTR",
     "INIT_ROLE_ATTR",
+    "MupScaleBufferMixin",
     "QKNorm",
     "RMSNorm",
     "RotaryEmbedding1D",
@@ -554,6 +591,7 @@ __all__ = [
     "mark_residual_proj",
     "mark_skip_init",
     "masked_mean_pool",
+    "mup_dot_scale",
     "should_skip_init",
     "zero_masked",
 ]

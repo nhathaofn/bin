@@ -596,6 +596,7 @@ def test_init_weights_residual_scaling_and_mup() -> None:
     lrs = C.build_mup_lr_multipliers(m_mup, d_model=256, d_base=128, use_mup=True)
     assert lrs["byte_encoder.byte_embed.weight"] == lrs["concept_encoder.w_onto.weight"] == lrs["delta_memory.w_alpha.bias"] == 1.0
     assert math.isclose(lrs["delta_memory.w_q.weight"], 0.5) and math.isclose(lrs["delta_memory.w_o.weight"], 0.5)
+    assert lrs["coda.w_vocab.weight"] == 1.0 and math.isclose(lrs["coda.w_ptr.weight"], 0.5)
 
 
 def test_fair_parameter_budgets_nano_and_base() -> None:
@@ -686,12 +687,11 @@ def test_full_m1_100pct_parameter_gradient_coverage() -> None:
     cx = model.construction_scorer(out.y_final, torch.randn((bsz, 3, model.construction_scorer.feat_dim)), intent_ids=torch.tensor([0, 1]), node_mask=nm)
     proto = model.concept_encoder.encode_prototype(model.concept_encoder.onto_embed(torch.tensor([[0, 1], [2, 3]])), torch.randn((bsz, 2, d_c)), torch.randn((bsz, d_c)))
     bound = model.concept_encoder.bind_slots(proto.unsqueeze(1), torch.tensor([[0], [1]]), torch.ones((bsz, 1, NUM_MODIFIER_BITS)))
-    aux_closed = sum(
-        emb(torch.tensor([1, 2] if i >= 3 else [0, 1])).pow(2).mean()
-        for i, emb in enumerate((
-            model.closed_embed.domain_embed, model.closed_embed.lang_embed, model.closed_embed.intent_embed,
-            model.closed_embed.node_kind_embed, model.closed_embed.edge_type_embed,
-        ))
+    assert model.closed_embed.domain_embed is None and model.closed_embed.intent_embed is None and model.closed_embed.node_kind_embed is None
+    assert model.concept_encoder.w_id is not None
+    aux_closed = (
+        model.closed_embed.lang_embed(torch.tensor([0, 1])).pow(2).mean()
+        + model.closed_embed.edge_type_embed(torch.tensor([1, 2])).pow(2).mean()
     )
     ar_loss = sum(a.gate_logits.pow(2).mean() + a.slot_logits.pow(2).mean() + a.rel_logits.pow(2).mean() for a in out.active_ret_outputs)
     terms = [
@@ -731,17 +731,21 @@ def test_bool_grammar_masks_produce_neg_inf_logits() -> None:
         _fwd(model, batch, node_mask=nm, dec_input_ids=dec_ids, grammar_vocab_mask=gv.to(torch.int32), fixed_steps=1)
 
 def test_pad_ptr_mask_k0_zero_and_all_padded_allows_tier2() -> None:
-    """P1 #8: _pad_ptr_mask exposes Tier-2 facts on pointer steps when K_0==0 or all-padded."""
+    """CR-02: _pad_ptr_mask exposes Tier-2 when K_0==0 or ext was allowed, never on slot-only masks (cur > M)."""
     m_slots, ext_b, pm_b = 4, torch.tensor([[True, True, False]]), torch.zeros((1, 2, 4), dtype=torch.bool)
     pm_b[0, 1, 0] = True
     out_b = _pad_ptr_mask(pm_b, m_slots, 7, ext_b)
     out_f = _pad_ptr_mask(torch.where(pm_b, 0.0, float("-inf")), m_slots, 7, ext_b)
     assert not out_b[0, 0].any() and out_b[0, 1, m_slots:].tolist() == [True, True, False]
     assert torch.isneginf(out_f[0, 0]).all() and torch.isfinite(out_f[0, 1, m_slots:]).tolist() == [True, True, False]
-    pm2 = torch.full((1, 2, 6), float("-inf"))
-    pm2[0, 1, 1] = 0.0
-    out2 = _pad_ptr_mask(pm2, m_slots, 8, torch.tensor([[False, False, True, False]]))
-    assert torch.isneginf(out2[0, 0]).all() and torch.isfinite(out2[0, 1, 6:]).tolist() == [True, False]
+    pm_slot_only = torch.full((1, 2, 6), float("-inf"))
+    pm_slot_only[0, 1, 1] = 0.0
+    out_so = _pad_ptr_mask(pm_slot_only, m_slots, 8, torch.tensor([[False, False, True, False]]))
+    assert torch.isneginf(out_so[0, 0]).all() and torch.isneginf(out_so[0, 1, 6:]).all()
+    pm_ext = pm_slot_only.clone()
+    pm_ext[0, 1, 4] = 0.0
+    out_ext = _pad_ptr_mask(pm_ext, m_slots, 8, torch.tensor([[True, False, True, False]]))
+    assert torch.isfinite(out_ext[0, 1, 6:]).tolist() == [True, False]
 
 def test_decode_graph_ptr_copy_and_slot_mass_filter() -> None:
     """P1 #9: pointer copy >= M overrides top_sid concept_id; _map_slots filters low-mass slots."""
@@ -994,3 +998,199 @@ def test_collator_slot_align_no_collision_and_cross_lingual_cx(tmp_path: pathlib
         assert en_idx >= 0 and en_rows[en_idx]["construction_id"] == "en_translate_concept"
     finally:
         store.close()
+
+
+def test_wave2_mup_scaling_buffers_and_coordinate_ratio() -> None:
+    """CR-01: persistent mup_logit_scale/attn_scale buffers, bias-after-scale, LR groups & ~1.0 width ratio."""
+    from scripts._common import apply_mup_logit_scale
+    from src.learning.plasticity import build_optimizer
+
+    lin = nn.Linear(4, 2, bias=True)
+    with torch.no_grad():
+        lin.weight.fill_(1.0)
+        lin.bias.copy_(torch.tensor([3.0, -2.0]))
+    y_scaled = C.linear_f32(lin, torch.ones(1, 4), scale=0.25)
+    assert torch.allclose(y_scaled, torch.tensor([[4.0, -1.0]]))
+
+    cfg_b = _cpu_cfg("bin-base", "M1")
+    m_mup = C.BinCoreModel(cfg_b, use_mup=True, d_base=128)
+    mup_mods = [mod for mod in m_mup.modules() if hasattr(mod, "mup_logit_scale")]
+    assert len(mup_mods) == 7
+    assert all(isinstance(mod._buffers.get("mup_logit_scale"), torch.Tensor) for mod in mup_mods)
+    assert m_mup.construction_scorer.DEFAULT_FEAT_DIM == 24
+
+    lrs = C.build_mup_lr_multipliers(m_mup, d_model=256, d_base=128, use_mup=True)
+    assert lrs["coda.intent_head.weight"] == 1.0 and lrs["coda.edge_cls.weight"] == 1.0
+    assert lrs["prelude.slot_extractor.slot_init"] == 1.0 and lrs["construction_scorer.feat_proj.weight"] == 1.0
+    assert math.isclose(lrs["coda.w_ptr.weight"], 0.5)
+    assert math.isclose(lrs["reasoning_core.active_retrieval_head.bridge_proj.weight"], 0.5)
+
+    m_sp = C.BinCoreModel(cfg_b, use_mup=False)
+    assert math.isclose(m_sp.prelude.surface_encoder.layers[0].attn.scale, 1.0 / math.sqrt(64.0))
+    assert math.isclose(m_sp.prelude.slot_extractor.scale, 1.0 / math.sqrt(256.0))
+    m_sp.load_state_dict(m_mup.state_dict(), strict=True)
+    assert all(math.isclose(float(mod.mup_logit_scale), 0.5) for mod in m_sp.modules() if hasattr(mod, "mup_logit_scale"))
+    exp_head = math.sqrt(32.0) / 64.0
+    exp_model = math.sqrt(128.0) / 256.0
+    assert math.isclose(m_sp.prelude.surface_encoder.layers[0].attn.scale, exp_head, rel_tol=1e-6)
+    assert math.isclose(m_sp.prelude.slot_extractor.scale, exp_model, rel_tol=1e-6)
+    assert math.isclose(m_sp.local_window_attn.scale, exp_head, rel_tol=1e-6)
+    assert math.isclose(m_sp.reasoning_core.shared_block.sublayers[0].graph_attn.scale, exp_head, rel_tol=1e-6)  # type: ignore[union-attr]
+    assert math.isclose(m_sp.coda.layers[0].self_attn.scale, exp_head, rel_tol=1e-6)
+    assert math.isclose(float(m_sp.coda.ptr_scale), exp_model, rel_tol=1e-6)
+    assert math.isclose(float(m_sp.reasoning_core.active_retrieval_head.slot_scale), exp_model, rel_tol=1e-6)  # type: ignore[union-attr]
+    # Base-width anchor at d=128 (d_base=128) matches SP 1/sqrt(128), with strict 1/d scaling at 256 (0.5x) and 512 (0.25x).
+    s128 = float(C.ActiveRetrievalHead(128, use_mup=True, d_base=128).slot_scale)
+    s256 = float(C.ActiveRetrievalHead(256, use_mup=True, d_base=128).slot_scale)
+    s512 = float(C.ActiveRetrievalHead(512, use_mup=True, d_base=128).slot_scale)
+    assert math.isclose(s128, 1.0 / math.sqrt(128.0), rel_tol=1e-6)
+    assert math.isclose(s256 / s128, 0.5, rel_tol=1e-6) and math.isclose(s512 / s128, 0.25, rel_tol=1e-6)
+    apply_mup_logit_scale(m_sp, use_mup=True, d_base=64)
+    assert all(math.isclose(float(mod.mup_logit_scale), 0.25) for mod in m_sp.modules() if hasattr(mod, "mup_logit_scale"))
+
+    base_cfg = get_default_model_config()
+    deltas: dict[int, dict[str, float]] = {}
+    for d_m in (128, 256):
+        torch.manual_seed(11)
+        preset = dataclasses.replace(
+            base_cfg.presets["bin-nano"],
+            d_model=d_m, n_heads=4, d_head=d_m // 4, d_ff=d_m * 3, oov_byte_dim=64, concept_vec_dim=32,
+        )
+        cfg_w = dataclasses.replace(base_cfg, presets={**base_cfg.presets, "w": preset})
+        eff = resolve_effective_config(cfg_w, cuda_available=False, profile_override="cpu-debug", preset_override="w", variant_override="M1")
+        mw = C.BinCoreModel(eff, use_mup=True, d_base=128, init_model_weights=False).train()
+        C.init_weights(mw, eff, use_mup=True, d_base=128, zero_init_readout=True)
+        opt = build_optimizer(mw, eff, use_mup=True, d_base=128)
+        for grp in opt.param_groups:
+            grp["lr"], grp["weight_decay"] = 1e-4 * grp["lr_mult"], 0.0
+        gen = torch.Generator().manual_seed(111)
+        bsz, seq_len, m_slots = 4, 6, eff.structure.max_entity_slots
+        sb = torch.randint(3, 90, (bsz, seq_len, eff.structure.max_oov_bytes), generator=gen, dtype=torch.int16)
+        sm = torch.ones((bsz, seq_len), dtype=torch.bool)
+        cc = torch.zeros((bsz, seq_len, 4), dtype=torch.int32)
+        cv = torch.randn((bsz, seq_len, 2, 32), generator=gen)
+        nm = torch.ones((bsz, m_slots), dtype=torch.bool)
+        me = torch.randn((bsz, 4, d_m), generator=gen)
+        em = torch.ones((bsz, 4), dtype=torch.bool)
+        di = torch.tensor([[1, 5, 6]] * bsz, dtype=torch.long)
+
+        def _heads(
+            model: C.BinCoreModel,
+            sb: torch.Tensor = sb,
+            sm: torch.Tensor = sm,
+            cc: torch.Tensor = cc,
+            cv: torch.Tensor = cv,
+            nm: torch.Tensor = nm,
+            me: torch.Tensor = me,
+            em: torch.Tensor = em,
+            di: torch.Tensor = di,
+        ) -> dict[str, torch.Tensor]:
+            o = model(sb, sm, cc, cv, node_mask=nm, m_ext=me, ext_mask=em, dec_input_ids=di, fixed_steps=1, enable_halting=False)
+            assert o.verifier_logits is not None and o.prelude_out.edge_logits is not None
+            return {
+                "intent": o.intent_logits, "vocab": o.logits_vocab, "edge": o.edge_logits,
+                "p_edge": o.prelude_out.edge_logits, "pres": o.prelude_out.slot_presence_logits,
+                "ver": o.verifier_logits, "ptr": o.logits_ptr, "ar_slot": o.active_ret_outputs[-1].slot_logits,
+            }
+
+        h0 = _heads(mw)
+        s0 = {k: v.detach().clone() for k, v in h0.items()}
+        opt.zero_grad()
+        sum((v - 0.5).pow(2).mean() for v in h0.values()).backward()
+        opt.step()
+        with torch.no_grad():
+            h1 = _heads(mw)
+        deltas[d_m] = {k: float((h1[k] - s0[k]).pow(2).mean().sqrt().item()) for k in h0}
+    for key in deltas[128]:
+        ratio = deltas[256][key] / deltas[128][key]
+        assert 0.55 <= ratio <= 1.5, f"{key} muP 1-step ratio out of band: {ratio:.3f}"
+
+
+def test_wave2_core_bugfixes_cr02_to_cr09(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Regressions for CR-02 (bool), CR-03, CR-04, CR-05, CR-06, CR-08, and CR-09."""
+    cfg = _cpu_cfg("bin-nano", "M1")
+
+    # CR-02: bool slot-only mask with cur > m_slots keeps appended external positions False.
+    pm_b = torch.zeros((1, 1, 6), dtype=torch.bool)
+    pm_b[0, 0, 2] = True
+    assert not _pad_ptr_mask(pm_b, 4, 8, torch.ones((1, 4), dtype=torch.bool))[0, 0, 6:].any()
+
+    # CR-03: SharedReasonBlock clamps step_embed to r_max_train - 1 during eval extrapolation and persists buffer.
+    block = C.SharedReasonBlock(cfg, r_max_train=4).eval()
+    assert block.step_embed is not None and block.r_max_train == 4
+    with torch.no_grad():
+        block.step_embed.weight[3].fill_(0.25)
+        block.step_embed.weight[4:].fill_(99.0)
+    x = torch.randn(1, 3, cfg.preset.d_model)
+    z0, y0 = block.init_states(x)
+    with torch.no_grad():
+        z4, y4 = block(x, z0, y0, step_idx=4)
+        z9, y9 = block(x, z0, y0, step_idx=9)
+    assert torch.equal(z4, z9) and torch.equal(y4, y9)
+    block_hi = C.SharedReasonBlock(cfg, r_max_train=10).eval()
+    block_hi.load_state_dict(block.state_dict(), strict=True)
+    assert block_hi.r_max_train == 4
+
+    # CR-04: B2 puts 0% of core_first parameter compensation into world_model.
+    m1 = C.build_variant_model(cfg, variant="M1")
+    b2 = C.build_variant_model(cfg, variant="B2", compensation_scope="core_first")
+    assert b2.parameter_breakdown()["latent_world_model"] == m1.parameter_breakdown()["latent_world_model"]
+    assert b2.reasoning_core.shared_block.sublayers[0].d_ff > m1.reasoning_core.shared_block.sublayers[0].d_ff  # type: ignore[union-attr]
+
+    # CR-05: non-finite raw verifier logits fail closed to abstain even with verifier_temperature set.
+    brain = C.BinBrain(m1, verifier_temperature=(1.0, 1.0, 1.0))
+    orig_ver = m1.verifier
+    assert orig_ver is not None
+    for bad_val in (float("nan"), float("inf")):
+        monkeypatch.setattr(
+            orig_ver,
+            "forward",
+            lambda z, y, nm=None, _v=bad_val: C.VerifierOutput(
+                torch.sigmoid(torch.tensor([[_v, 1.0, 1.0]], device=z.device)),
+                torch.tensor([[_v, 1.0, 1.0]], device=z.device),
+                torch.sigmoid(torch.tensor([_v], device=z.device)),
+                torch.sigmoid(torch.tensor([1.0], device=z.device)),
+                torch.sigmoid(torch.tensor([1.0], device=z.device)),
+            ),
+        )
+        brain.observe(Observation(text="cat", domain=Domain.NL, lang=Lang.EN))
+        tr = brain.think()
+        assert tr["verifier_decision"] == "abstain" and tr["conformal_set_size"] == 0
+
+    # CR-06: intermediate ancestor HAS_PROP negation blocks inheritance; child override wins; negated IS_A excluded.
+    with MemoryStore(tmp_path / "base.db", tmp_path / "user.db", preset_name="bin-nano") as st:
+        for cid in ("CONCEPT:bird", "CONCEPT:penguin", "CONCEPT:emperor", "CONCEPT:super_emp", "CONCEPT:fly", "CONCEPT:swimmer"):
+            st.upsert_concept(cid, "ENTITY", status="VERIFIED")
+        st.add_semantic_fact("CONCEPT:bird", "HAS_PROP", "CONCEPT:fly", polarity=1, status="VERIFIED")
+        st.add_semantic_fact("CONCEPT:penguin", "IS_A", "CONCEPT:bird", polarity=1, status="VERIFIED")
+        st.add_semantic_fact("CONCEPT:penguin", "HAS_PROP", "CONCEPT:fly", polarity=-1, status="VERIFIED")
+        st.add_semantic_fact("CONCEPT:penguin", "IS_A", "CONCEPT:swimmer", polarity=1, status="VERIFIED")
+        st.add_semantic_fact("CONCEPT:emperor", "IS_A", "CONCEPT:penguin", polarity=1, status="VERIFIED")
+        st.add_semantic_fact("CONCEPT:emperor", "IS_A", "CONCEPT:swimmer", polarity=-1, status="VERIFIED")
+        st.add_semantic_fact("CONCEPT:super_emp", "IS_A", "CONCEPT:penguin", polarity=1, status="VERIFIED")
+        st.add_semantic_fact("CONCEPT:super_emp", "HAS_PROP", "CONCEPT:fly", polarity=1, status="VERIFIED")
+        emp_c = m1.concept_encoder.resolve_concept_components(st, "CONCEPT:emperor")
+        sup_c = m1.concept_encoder.resolve_concept_components(st, "CONCEPT:super_emp")
+        assert "CONCEPT:fly" not in emp_c["properties"]
+        assert "CONCEPT:swimmer" not in emp_c["ancestors"]
+        assert "CONCEPT:fly" in sup_c["properties"]
+
+    # CR-08: ActiveRetrievalHead defaults to scale_slot_logits=True (1/sqrt(d) SP, sqrt(d_base)/d muP).
+    ar_sp = C.ActiveRetrievalHead(256)
+    ar_mup = C.ActiveRetrievalHead(256, use_mup=True, d_base=128)
+    assert ar_sp.scale_slot_logits is True
+    assert math.isclose(float(ar_sp.slot_scale), 1.0 / math.sqrt(256.0), rel_tol=1e-6)
+    assert math.isclose(float(ar_mup.slot_scale), math.sqrt(128.0) / 256.0, rel_tol=1e-6)
+
+    # CR-09: HaltingGate instantiates only the active head; graph-only encoding omits node_kind_embed.
+    hg_c = C.HaltingGate(32, dataclasses.replace(cfg.reasoning.halting, mode="convergence"))
+    hg_p = C.HaltingGate(32, dataclasses.replace(cfg.reasoning.halting, mode="ponder_kl"))
+    assert hg_c.q_head is not None and hg_c.ponder_head is None
+    assert hg_p.ponder_head is not None and hg_p.q_head is None
+    hg_c.q_head = None
+    with pytest.raises(RuntimeError, match="q_head"):
+        hg_c(torch.zeros(1, 2, 32), torch.zeros(1, 2, 32))
+    assert C.ClosedClassEmbeddings(32, 4, include_unused_embeds=True).domain_embed is not None
+    g_only = BinGraph(Domain.NL, Intent.ASSERT, (GraphNode(0, NodeKind.ENTITY, "CONCEPT:bird"),), ())
+    enc_slots = brain._encode_obs_graph_slots(g_only, torch.tensor([[True] + [False] * (cfg.structure.max_entity_slots - 1)]))
+    assert enc_slots.shape == (1, cfg.structure.max_entity_slots, cfg.preset.d_model) and torch.isfinite(enc_slots).all()

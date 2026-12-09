@@ -7,7 +7,6 @@ competitive Slot Attention along the slot axis ``M``).
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -17,6 +16,7 @@ import torch.nn.functional as F
 
 from src.config import EffectiveConfig, ModelConfig
 from src.core.layers import (
+    MupScaleBufferMixin,
     QKNorm,
     RotaryEmbedding1D,
     SwiGLU,
@@ -31,6 +31,7 @@ from src.core.layers import (
     mark_readout_head,
     mark_residual_proj,
     masked_mean_pool,
+    mup_dot_scale,
     zero_masked,
 )
 from src.representation.graph import closed_vocab_sizes
@@ -81,16 +82,29 @@ def _check_3d(x: torch.Tensor, dim: int, name: str) -> tuple[int, int]:
 class SurfaceAttention(nn.Module):
     """Multi-head bidirectional self-attention for 1D surface sequences (pre-normed externally)."""
 
-    def __init__(self, d_model: int, n_heads: int, *, dropout: float = 0.0, use_qk_norm: bool = True, norm_type: str = "rmsnorm", norm_eps: float = 1e-6) -> None:
+    attn_scale: torch.Tensor
+
+    def __init__(self, d_model: int, n_heads: int, *, dropout: float = 0.0, use_qk_norm: bool = True, norm_type: str = "rmsnorm", norm_eps: float = 1e-6, use_mup: bool = False, d_head_base: float = 32.0) -> None:
         super().__init__()
         if n_heads < 1 or d_model % n_heads != 0 or not (0.0 <= dropout < 1.0):
             raise ValueError(f"Invalid SurfaceAttention config: d_model={d_model}, n_heads={n_heads}, dropout={dropout}")
         self.d_model, self.n_heads, self.head_dim, self.dropout = d_model, n_heads, d_model // n_heads, float(dropout)
+        init_sc = mup_dot_scale(self.head_dim, d_head_base, use_mup)
+        self.register_buffer("attn_scale", torch.tensor(init_sc, dtype=torch.float32), persistent=True)
         self.w_q = mark_hidden_linear(nn.Linear(d_model, d_model, bias=False))
         self.w_k = mark_hidden_linear(nn.Linear(d_model, d_model, bias=False))
         self.w_v = mark_hidden_linear(nn.Linear(d_model, d_model, bias=False))
         self.w_o = mark_residual_proj(nn.Linear(d_model, d_model, bias=False))
         self.qk_norm = QKNorm(self.head_dim, eps=norm_eps, norm_type=norm_type) if use_qk_norm else None
+
+    @property
+    def scale(self) -> float:
+        return float(self.attn_scale.item())
+
+    def set_mup_attention_scale(self, use_mup: bool, *, d_base: float = 128.0, d_head_base: float = 32.0) -> None:
+        _ = d_base
+        with torch.no_grad():
+            self.attn_scale.fill_(mup_dot_scale(self.head_dim, d_head_base, use_mup))
 
     def forward(self, x: torch.Tensor, surf_mask: torch.Tensor | None = None, *, rope_cos: torch.Tensor | None = None, rope_sin: torch.Tensor | None = None) -> torch.Tensor:
         bsz, seq_len = _check_3d(x, self.d_model, "x")
@@ -104,7 +118,8 @@ class SurfaceAttention(nn.Module):
         if rope_cos is not None and rope_sin is not None:
             q, k = apply_rope_1d(q, rope_cos, rope_sin), apply_rope_1d(k, rope_cos, rope_sin)
         attn_mask = _safe_nonempty_mask(valid)[:, None, None, :] if valid is not None else None
-        out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, dropout_p=self.dropout if self.training else 0.0)
+        q_scaled = q * self.attn_scale.to(device=q.device, dtype=q.dtype)
+        out = F.scaled_dot_product_attention(q_scaled, k, v, attn_mask=attn_mask, dropout_p=self.dropout if self.training else 0.0, scale=1.0)
         out = self.w_o(out.transpose(1, 2).contiguous().view(bsz, seq_len, self.d_model))
         return zero_masked(out, valid)
 
@@ -112,10 +127,10 @@ class SurfaceAttention(nn.Module):
 class SurfaceEncoderLayer(nn.Module):
     """Pre-Norm surface transformer block: ``SurfaceAttention`` + ``SwiGLU`` with padding zero-out."""
 
-    def __init__(self, d_model: int, n_heads: int, d_ff: int, *, dropout: float = 0.0, use_qk_norm: bool = True, norm_type: str = "rmsnorm", norm_eps: float = 1e-6) -> None:
+    def __init__(self, d_model: int, n_heads: int, d_ff: int, *, dropout: float = 0.0, use_qk_norm: bool = True, norm_type: str = "rmsnorm", norm_eps: float = 1e-6, use_mup: bool = False) -> None:
         super().__init__()
         self.attn_norm = build_norm(norm_type, d_model, eps=norm_eps)
-        self.attn = SurfaceAttention(d_model, n_heads, dropout=dropout, use_qk_norm=use_qk_norm, norm_type=norm_type, norm_eps=norm_eps)
+        self.attn = SurfaceAttention(d_model, n_heads, dropout=dropout, use_qk_norm=use_qk_norm, norm_type=norm_type, norm_eps=norm_eps, use_mup=use_mup)
         self.ffn_norm = build_norm(norm_type, d_model, eps=norm_eps)
         self.ffn = SwiGLU(d_model, d_ff, dropout=dropout)
 
@@ -133,24 +148,24 @@ class SurfaceEncoderLayer(nn.Module):
 class SurfaceComprehensionEncoder(nn.Module):
     """1D RoPE surface comprehension encoder producing padding-zeroed ``H_surf: [B, L, d]``."""
 
-    def __init__(self, d_model: int, n_heads: int, d_ff: int, num_layers: int, *, dropout: float = 0.0, use_qk_norm: bool = True, use_rope: bool = True, rope_base: float = 10000.0, max_seq_len: int = 512, norm_type: str = "rmsnorm", norm_eps: float = 1e-6) -> None:
+    def __init__(self, d_model: int, n_heads: int, d_ff: int, num_layers: int, *, dropout: float = 0.0, use_qk_norm: bool = True, use_rope: bool = True, rope_base: float = 10000.0, max_seq_len: int = 512, norm_type: str = "rmsnorm", norm_eps: float = 1e-6, use_mup: bool = False) -> None:
         super().__init__()
         if num_layers < 1 or n_heads < 1 or d_model % n_heads != 0:
             raise ValueError(f"Invalid encoder config: d_model={d_model}, n_heads={n_heads}, num_layers={num_layers}")
         self.d_model, self.use_rope = d_model, bool(use_rope)
-        self.layers = nn.ModuleList([SurfaceEncoderLayer(d_model, n_heads, d_ff, dropout=dropout, use_qk_norm=use_qk_norm, norm_type=norm_type, norm_eps=norm_eps) for _ in range(num_layers)])
+        self.layers = nn.ModuleList([SurfaceEncoderLayer(d_model, n_heads, d_ff, dropout=dropout, use_qk_norm=use_qk_norm, norm_type=norm_type, norm_eps=norm_eps, use_mup=use_mup) for _ in range(num_layers)])
         self.rope = RotaryEmbedding1D(d_model // n_heads, base=rope_base, max_seq_len=max_seq_len) if self.use_rope else None
         self.final_norm = build_norm(norm_type, d_model, eps=norm_eps)
 
     @classmethod
-    def from_config(cls, cfg: EffectiveConfig | ModelConfig | None = None, *, d_ff_override: int | None = None, encoder_layers_override: int | None = None) -> SurfaceComprehensionEncoder:
+    def from_config(cls, cfg: EffectiveConfig | ModelConfig | None = None, *, d_ff_override: int | None = None, encoder_layers_override: int | None = None, use_mup: bool = False) -> SurfaceComprehensionEncoder:
         eff = ensure_effective_config(cfg)
         p, r, pos = eff.preset, eff.reasoning, eff.positional
         return cls(
             p.d_model, p.n_heads, p.d_ff if d_ff_override is None else d_ff_override,
             p.encoder_layers if encoder_layers_override is None else encoder_layers_override,
             dropout=p.surface_dropout, use_qk_norm=r.qk_norm, use_rope=(pos.surface_encoder == "rope"),
-            rope_base=pos.surface_rope_base, max_seq_len=max(512, eff.hardware.max_surface_len), norm_type=r.norm_type, norm_eps=r.norm_eps,
+            rope_base=pos.surface_rope_base, max_seq_len=max(512, eff.hardware.max_surface_len), norm_type=r.norm_type, norm_eps=r.norm_eps, use_mup=use_mup,
         )
 
     def forward(self, x_surf: torch.Tensor, surf_mask: torch.Tensor | None = None) -> torch.Tensor:
@@ -167,20 +182,25 @@ class SurfaceComprehensionEncoder(nn.Module):
         return zero_masked(h, valid)
 
 
-class SlotAttentionExtractor(nn.Module):
+class SlotAttentionExtractor(MupScaleBufferMixin, nn.Module):
     """Competitive Slot Attention extractor (Locatello et al., NeurIPS 2020 — §4.3(2b)).
 
     Computes ``softmax`` along the slot axis ``M`` in ``float32`` so every valid surface token
     distributes ``1.0`` mass across active slots (``0.0`` for padded tokens).
     """
 
-    def __init__(self, d_model: int, num_slots: int, *, num_iters: int = 3, d_slot_ff: int | None = None, norm_type: str = "rmsnorm", norm_eps: float = 1e-6, eps: float = 1e-6, stochastic_init: bool = False, init_noise_std: float = 0.05, active_mass_threshold: float | None = None) -> None:
+    attn_scale: torch.Tensor
+
+    def __init__(self, d_model: int, num_slots: int, *, num_iters: int = 3, d_slot_ff: int | None = None, norm_type: str = "rmsnorm", norm_eps: float = 1e-6, eps: float = 1e-6, stochastic_init: bool = False, init_noise_std: float = 0.05, active_mass_threshold: float | None = None, use_mup: bool = False, d_base: float = 128.0) -> None:
         super().__init__()
         if d_model < 1 or num_slots < 1 or num_iters < 1 or eps <= 0.0 or init_noise_std < 0.0:
             raise ValueError("Invalid SlotAttentionExtractor hyperparameters")
         self.d_model, self.num_slots, self.num_iters = d_model, num_slots, num_iters
         self.d_slot_ff = d_model if d_slot_ff is None else d_slot_ff
-        self.eps, self.scale = float(eps), 1.0 / math.sqrt(d_model)
+        self.eps = float(eps)
+        init_sc = mup_dot_scale(d_model, d_base, use_mup)
+        self.register_buffer("attn_scale", torch.tensor(init_sc, dtype=torch.float32), persistent=True)
+        self._init_mup_logit_scale(1.0)
         self.stochastic_init, self.init_noise_std = bool(stochastic_init), float(init_noise_std)
         self.active_mass_threshold = active_mass_threshold
         self.slot_init = nn.Parameter(torch.empty(1, num_slots, d_model))
@@ -194,8 +214,16 @@ class SlotAttentionExtractor(nn.Module):
         self.mlp_in = mark_hidden_linear(nn.Linear(d_model, self.d_slot_ff, bias=False))
         self.mlp_out = mark_residual_proj(nn.Linear(self.d_slot_ff, d_model, bias=False))
         self.presence_head = mark_readout_head(nn.Linear(d_model, 1, bias=True))
-        self.presence_head.mup_logit_scale = 1.0  # type: ignore[attr-defined]
         self.reset_parameters()
+
+    @property
+    def scale(self) -> float:
+        return float(self.attn_scale.item())
+
+    def set_mup_attention_scale(self, use_mup: bool, *, d_base: float = 128.0, d_head_base: float = 32.0) -> None:
+        _ = d_head_base
+        with torch.no_grad():
+            self.attn_scale.fill_(mup_dot_scale(self.d_model, d_base, use_mup))
 
     def reset_parameters(self) -> None:
         """Initialize pairwise-orthogonal distinct slot queries to prevent early slot collapse."""
@@ -205,7 +233,7 @@ class SlotAttentionExtractor(nn.Module):
                 self.presence_head.bias.zero_()
 
     @classmethod
-    def from_config(cls, cfg: EffectiveConfig | ModelConfig | None = None, *, d_ff_override: int | None = None, d_slot_ff_override: int | None = None, num_iters_override: int | None = None, stochastic_init: bool = False, active_mass_threshold: float | None = None) -> SlotAttentionExtractor:
+    def from_config(cls, cfg: EffectiveConfig | ModelConfig | None = None, *, d_ff_override: int | None = None, d_slot_ff_override: int | None = None, num_iters_override: int | None = None, stochastic_init: bool = False, active_mass_threshold: float | None = None, use_mup: bool = False, d_base: float = 128.0) -> SlotAttentionExtractor:
         eff = ensure_effective_config(cfg)
         p, r = eff.preset, eff.reasoning
         d_ff_eff = p.d_ff if d_ff_override is None else d_ff_override
@@ -214,13 +242,12 @@ class SlotAttentionExtractor(nn.Module):
             p.d_model, eff.structure.max_entity_slots,
             num_iters=r.slot_attention_iters if num_iters_override is None else num_iters_override,
             d_slot_ff=slot_ff, norm_type=r.norm_type, norm_eps=r.norm_eps, eps=r.norm_eps,
-            stochastic_init=stochastic_init, active_mass_threshold=active_mass_threshold,
+            stochastic_init=stochastic_init, active_mass_threshold=active_mass_threshold, use_mup=use_mup, d_base=d_base,
         )
 
     def _presence_logits_f32(self, slots: torch.Tensor) -> torch.Tensor:
         with torch.amp.autocast(device_type=slots.device.type, enabled=False):
-            scale = float(getattr(self.presence_head, "mup_logit_scale", 1.0))
-            return linear_f32(self.presence_head, slots, scale=scale).squeeze(-1)
+            return linear_f32(self.presence_head, slots, scale=self.mup_logit_scale).squeeze(-1)
 
     def forward(self, h_surf: torch.Tensor, surf_mask: torch.Tensor | None = None, *, num_iters: int | None = None, stochastic_init: bool | None = None, node_mask: torch.Tensor | None = None, active_mass_threshold: float | None = None, init_slots: torch.Tensor | None = None) -> SlotAttentionOutput:
         bsz, seq_len = _check_3d(h_surf, self.d_model, "h_surf")
@@ -259,7 +286,7 @@ class SlotAttentionExtractor(nn.Module):
         for _ in range(iters):
             q = self.w_q(self.norm_slots(slots))
             with torch.amp.autocast(device_type=device.type, enabled=False):
-                logits = torch.bmm(k_f32, q.float().transpose(1, 2)) * self.scale
+                logits = torch.bmm(k_f32, q.float().transpose(1, 2)) * self.attn_scale.to(device=device, dtype=torch.float32)
                 if safe_slot is not None:
                     logits = logits.masked_fill(~safe_slot.unsqueeze(1), float("-inf"))
                 attn = F.softmax(logits, dim=-1)
@@ -291,7 +318,7 @@ class SlotAttentionExtractor(nn.Module):
         return SlotAttentionOutput(slots, attn, attn_norm, out_mask, self._presence_logits_f32(slots), logits)
 
 
-class SoftSurfacePrelude(nn.Module):
+class SoftSurfacePrelude(MupScaleBufferMixin, nn.Module):
     """End-to-end Soft Surface Prelude fusing bytes, closed hints & candidate lattice concepts.
 
     Pass shared ``closed_embed`` / ``byte_encoder`` from ``BinCoreModel`` (PyTorch deduplicates
@@ -299,7 +326,9 @@ class SoftSurfacePrelude(nn.Module):
     ``byte_embeds`` / ``hint_embeds``. Call :meth:`parameter_breakdown` for non-overlapping counts.
     """
 
-    def __init__(self, cfg: EffectiveConfig | ModelConfig | None = None, *, closed_embed: ClosedClassEmbeddings | None = None, byte_encoder: ByteOOVEncoder | None = None, create_embedders: bool = True, d_ff_override: int | None = None, encoder_layers_override: int | None = None, num_slot_iters: int | None = None, d_slot_ff_override: int | None = None, edge_rank: int | None = None, stochastic_slot_init: bool = False, active_mass_threshold: float | None = None, cand_pool: str = "mean", preset: str | None = None, variant: str | None = None, profile: str | None = None) -> None:
+    cand_attn_scale: torch.Tensor
+
+    def __init__(self, cfg: EffectiveConfig | ModelConfig | None = None, *, closed_embed: ClosedClassEmbeddings | None = None, byte_encoder: ByteOOVEncoder | None = None, create_embedders: bool = True, d_ff_override: int | None = None, encoder_layers_override: int | None = None, num_slot_iters: int | None = None, d_slot_ff_override: int | None = None, edge_rank: int | None = None, stochastic_slot_init: bool = False, active_mass_threshold: float | None = None, cand_pool: str = "mean", use_mup: bool = False, d_base: float = 128.0, preset: str | None = None, variant: str | None = None, profile: str | None = None) -> None:
         super().__init__()
         if cand_pool not in {"mean", "attn"}:
             raise ValueError(f"cand_pool must be 'mean' or 'attn', got {cand_pool!r}")
@@ -307,9 +336,13 @@ class SoftSurfacePrelude(nn.Module):
         p, r = eff.preset, eff.reasoning
         self.cfg, self.d_model, self.concept_vec_dim = eff, p.d_model, p.concept_vec_dim
         self.num_slots, self.num_edge_types, self.cand_pool = eff.structure.max_entity_slots, closed_vocab_sizes()["EdgeType"], cand_pool
+        self._fixed_edge_rank = edge_rank is not None
         self.edge_rank = min(64, max(16, p.d_model // 4)) if edge_rank is None else edge_rank
         if self.edge_rank < 1:
             raise ValueError(f"edge_rank must be >= 1, got {self.edge_rank}")
+        self._init_mup_logit_scale(1.0)
+        cand_sc = mup_dot_scale(p.d_model, d_base, use_mup)
+        self.register_buffer("cand_attn_scale", torch.tensor(cand_sc, dtype=torch.float32), persistent=True)
         if create_embedders and (closed_embed is None or byte_encoder is None):
             from src.core.dynamic_embed import ByteOOVEncoder as _ByteOOV
             from src.core.dynamic_embed import ClosedClassEmbeddings as _ClosedEmb
@@ -318,12 +351,16 @@ class SoftSurfacePrelude(nn.Module):
         self.closed_embed, self.byte_encoder = closed_embed, byte_encoder
         self.cand_proj = mark_input_proj(nn.Linear(p.concept_vec_dim, p.d_model, bias=False))
         self.input_norm = build_norm(r.norm_type, p.d_model, eps=r.norm_eps)
-        self.surface_encoder = SurfaceComprehensionEncoder.from_config(eff, d_ff_override=d_ff_override, encoder_layers_override=encoder_layers_override)
-        self.slot_extractor = SlotAttentionExtractor.from_config(eff, d_ff_override=d_ff_override, d_slot_ff_override=d_slot_ff_override, num_iters_override=num_slot_iters, stochastic_init=stochastic_slot_init, active_mass_threshold=active_mass_threshold)
+        self.surface_encoder = SurfaceComprehensionEncoder.from_config(eff, d_ff_override=d_ff_override, encoder_layers_override=encoder_layers_override, use_mup=use_mup)
+        self.slot_extractor = SlotAttentionExtractor.from_config(eff, d_ff_override=d_ff_override, d_slot_ff_override=d_slot_ff_override, num_iters_override=num_slot_iters, stochastic_init=stochastic_slot_init, active_mass_threshold=active_mass_threshold, use_mup=use_mup, d_base=d_base)
         self.edge_src_proj = mark_hidden_linear(nn.Linear(p.d_model, self.edge_rank, bias=False))
         self.edge_dst_proj = mark_hidden_linear(nn.Linear(p.d_model, self.edge_rank, bias=False))
         self.edge_cls = mark_readout_head(nn.Linear(self.edge_rank, self.num_edge_types, bias=False))
-        self.edge_cls.mup_logit_scale = 1.0  # type: ignore[attr-defined]
+
+    def set_mup_attention_scale(self, use_mup: bool, *, d_base: float = 128.0, d_head_base: float = 32.0) -> None:
+        _ = d_head_base
+        with torch.no_grad():
+            self.cand_attn_scale.fill_(mup_dot_scale(self.d_model, d_base, use_mup))
 
     def encode_candidates(self, cand_concept_vecs: torch.Tensor, cand_mask: torch.Tensor | None = None, *, context: torch.Tensor | None = None) -> torch.Tensor:
         """Project and pool ``[B, L, A, d_c]`` soft lexicon lattice candidates into ``[B, L, d]``."""
@@ -339,7 +376,7 @@ class SoftSurfacePrelude(nn.Module):
             cand_in = zero_masked(cand_concept_vecs, c_mask)
             cand_h = self.cand_proj(cand_in if torch.is_autocast_enabled(device.type) else cand_in.to(proj_dt))
             with torch.amp.autocast(device_type=device.type, enabled=False):
-                scores = (cand_h.float() * context.float().unsqueeze(2)).sum(dim=-1) / math.sqrt(self.d_model)
+                scores = (cand_h.float() * context.float().unsqueeze(2)).sum(dim=-1) * self.cand_attn_scale.to(device=device, dtype=torch.float32)
                 weights = F.softmax(scores.masked_fill(~_safe_nonempty_mask(c_mask), float("-inf")), dim=-1) * c_mask.float()
                 pooled_h = (cand_h.float() * weights.unsqueeze(-1)).sum(dim=2)
             return pooled_h.to(cand_h.dtype)
@@ -353,7 +390,12 @@ class SoftSurfacePrelude(nn.Module):
         x_in = zero_masked(x_node, valid)
         pair = F.silu(self.edge_src_proj(x_in).unsqueeze(2) + self.edge_dst_proj(x_in).unsqueeze(1))
         with torch.amp.autocast(device_type=x_node.device.type, enabled=False):
-            logits = linear_f32(self.edge_cls, pair, scale=float(getattr(self.edge_cls, "mup_logit_scale", 1.0)))
+            if self._fixed_edge_rank:
+                edge_scale: float | torch.Tensor = 1.0
+            else:
+                d_base_eff = self.mup_logit_scale.to(device=pair.device, dtype=torch.float32) * float(self.d_model)
+                edge_scale = d_base_eff.mul(0.25).clamp(min=16.0, max=64.0) / float(self.edge_rank)
+            logits = linear_f32(self.edge_cls, pair, scale=edge_scale)
         pair_mask = (valid.unsqueeze(2) & valid.unsqueeze(1)) if valid is not None else None
         return zero_masked(logits, pair_mask)
 

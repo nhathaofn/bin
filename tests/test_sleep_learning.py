@@ -919,3 +919,72 @@ def test_p1_chunked_delta_scan_and_p2_validation_regressions() -> None:
             generate_associative_recall_episode(num_turns=bad_arg, include_world_snapshots=False)  # type: ignore[arg-type]
     with pytest.raises(ValueError):
         generate_associative_recall_episode(num_turns=MAX_RECALL_TURNS + 1, allow_short_debug=True, include_world_snapshots=False)
+
+
+def test_wave2_cbp_ema_sync_use_ema_rollback_and_ln12() -> None:
+    """Regressions for LN-09 (CBP->EMA sync), LN-10 (mid-swap rollback), and LN-12 (muon & shrink-perturb guards)."""
+    from src.config import VALID_OPTIMIZERS
+    from src.core.layers import mark_skip_init
+
+    assert "muon" not in VALID_OPTIMIZERS
+
+    # LN-09: ContinualBackprop.step_replace syncs replaced slices into EMAModel.shadow (incl. tied SwiGLU).
+    torch.manual_seed(209)
+    shared_ffn = SwiGLU(16, 8, bias=True)
+
+    class _TiedWrap(nn.Module):
+        def __init__(self, ffn: SwiGLU) -> None:
+            super().__init__()
+            self.a = ffn
+            self.b = ffn
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.a(x)
+
+    wrap = _TiedWrap(shared_ffn).train()
+    ema = L.EMAModel(wrap, decay=0.999, warmup=False)
+    with torch.no_grad():
+        ema.shadow["a.w_down.weight"].fill_(7.5)
+        ema.shadow["a.w_gate.weight"].fill_(3.0)
+        ema.shadow["a.w_up.weight"].fill_(-3.0)
+    with L.ContinualBackprop(wrap, maturity_steps=1) as cbp:
+        wrap(torch.randn(2, 16)).sum().backward()
+        cbp.commit_step()
+        rep = cbp.step_replace(ema=ema, maturity_override=1, force_count=2, generator=torch.Generator().manual_seed(9))
+        assert sum(rep.values()) == 2
+        sel = torch.nonzero(cbp.get_ages()["a"] == 0, as_tuple=False).squeeze(-1)
+        assert int(sel.numel()) == 2
+        assert torch.allclose(ema.shadow["a.w_gate.weight"][sel], shared_ffn.w_gate.weight.detach()[sel].float())
+        assert torch.allclose(ema.shadow["a.w_up.weight"][sel], shared_ffn.w_up.weight.detach()[sel].float())
+        assert (ema.shadow["a.w_down.weight"][:, sel] == 0.0).all()
+        assert (ema.shadow["a.w_gate.bias"][sel] == 0.0).all()
+        assert (ema.shadow["a.w_up.bias"][sel] == 0.0).all()
+        keep = torch.nonzero(cbp.get_ages()["a"] > 0, as_tuple=False).squeeze(-1)
+        assert (ema.shadow["a.w_down.weight"][:, keep] == 7.5).all()
+
+    # LN-10: Mid-loop failure inside EMAModel.use_ema_weights restores already-swapped parameters.
+    pair = nn.Sequential(nn.Linear(4, 4, bias=False), nn.Linear(4, 4, bias=False))
+    ema_p = L.EMAModel(pair, decay=0.9, warmup=False)
+    with torch.no_grad():
+        pair[0].weight.fill_(1.0)
+        pair[1].weight.fill_(2.0)
+        ema_p.shadow["0.weight"].fill_(9.0)
+        ema_p.shadow["1.weight"] = torch.zeros(3, 3)  # force shape mismatch on second param mid-swap
+    with pytest.raises(ValueError, match="shape mismatch"), ema_p.use_ema_weights(pair):
+        pass
+    assert (pair[0].weight == 1.0).all() and (pair[1].weight == 2.0).all()
+
+    # LN-12: apply_shrink_perturb skips frozen params, mark_skip_init modules (e.g. edge_bias), and skip-init params.
+    cfg = _cfg("bin-nano", "M1")
+    model = BinCoreModel(cfg)
+    frozen_p = model.coda.intent_head.weight
+    frozen_p.requires_grad_(False)
+    frozen_before = frozen_p.detach().clone()
+    skip_mod_p = model.reasoning_core.shared_block.sublayers[0].graph_attn.edge_bias.weight
+    skip_mod_before = skip_mod_p.detach().clone()
+    marked_p = mark_skip_init(model.coda.node_kind_head.weight)
+    marked_before = marked_p.detach().clone()
+    L.apply_shrink_perturb(model, shrink_lambda=0.5, perturb_noise=0.1, cfg=cfg, generator=torch.Generator().manual_seed(5))
+    assert torch.equal(frozen_p, frozen_before)
+    assert torch.equal(skip_mod_p, skip_mod_before)
+    assert torch.equal(marked_p, marked_before)

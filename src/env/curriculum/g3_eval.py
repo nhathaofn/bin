@@ -104,24 +104,102 @@ _UNKNOWN_TOPICS: tuple[tuple[str, str, str], ...] = (
     ("thimble", "the silver thimble", "cái đê khâu bạc"),
     ("trowel", "the garden trowel", "cái bay làm vườn"),
 )
-_UNK_EN_TMPL: tuple[tuple[str, str], ...] = (
-    ("where is {np}", "wh"), ("where can i find {np}", "wh"), ("do you know where {np} is", "wh"),
-    ("which room holds {np}", "wh"), ("who owns {np}", "wh"), ("what color is {np}", "wh"),
-    ("is {np} in the kitchen", "yn"), ("is {np} in the bedroom", "yn"),
-    ("is {np} in the living room", "yn"), ("is {np} in the box", "yn"),
-    ("is {np} on the table", "yn"), ("is {np} heavy", "yn"),
+_ET = _G.EdgeType
+_UNK_EN_TMPL: tuple[tuple[str, str, str, _G.EdgeType, str | None], ...] = (
+    ("where is {np}", "wh", "CONCEPT:at_in", _ET.LOCATION, None),
+    ("where can i find {np}", "wh", "CONCEPT:at_in", _ET.LOCATION, None),
+    ("do you know where {np} is", "wh", "CONCEPT:at_in", _ET.LOCATION, None),
+    ("which room holds {np}", "wh", "CONCEPT:at_in", _ET.LOCATION, None),
+    ("who owns {np}", "wh", "CONCEPT:have", _ET.POSSESSOR, None),
+    ("what color is {np}", "wh", "CONCEPT:be", _ET.HAS_PROP, None),
+    ("is {np} in the kitchen", "yn", "CONCEPT:at_in", _ET.LOCATION, "CONCEPT:kitchen"),
+    ("is {np} in the bedroom", "yn", "CONCEPT:at_in", _ET.LOCATION, "CONCEPT:bedroom"),
+    ("is {np} in the living room", "yn", "CONCEPT:at_in", _ET.LOCATION, "CONCEPT:living_room"),
+    ("is {np} in the box", "yn", "CONCEPT:at_in", _ET.LOCATION, "CONCEPT:box"),
+    ("is {np} on the table", "yn", "CONCEPT:at_on", _ET.LOCATION, "CONCEPT:table"),
+    ("is {np} heavy", "yn", "CONCEPT:be", _ET.HAS_PROP, "CONCEPT:heavy"),
+    ("{np} is in the kitchen", "assert", "CONCEPT:at_in", _ET.LOCATION, "CONCEPT:kitchen"),
+    ("{np} is in the box", "assert", "CONCEPT:at_in", _ET.LOCATION, "CONCEPT:box"),
+    ("{np} is on the table", "assert", "CONCEPT:at_on", _ET.LOCATION, "CONCEPT:table"),
+    ("{np} is heavy", "assert", "CONCEPT:be", _ET.HAS_PROP, "CONCEPT:heavy"),
 )
-_UNK_VI_TMPL: tuple[tuple[str, str], ...] = (
-    ("{np} ở đâu", "wh"), ("{np} đang nằm ở đâu", "wh"), ("có biết {np} ở đâu không", "wh"),
-    ("{np} ở phòng nào", "wh"), ("ai sở hữu {np}", "wh"), ("{np} có màu gì", "wh"),
-    ("{np} có ở trong bếp không", "yn"), ("{np} có ở trong phòng ngủ không", "yn"),
-    ("{np} có ở trong phòng khách không", "yn"), ("{np} có ở trong hộp không", "yn"),
-    ("{np} có ở trên bàn không", "yn"), ("{np} có nặng không", "yn"),
+_UNK_VI_TMPL: tuple[tuple[str, str, str, _G.EdgeType, str | None], ...] = (
+    ("{np} ở đâu", "wh", "CONCEPT:at_in", _ET.LOCATION, None),
+    ("{np} đang nằm ở đâu", "wh", "CONCEPT:at_in", _ET.LOCATION, None),
+    ("có biết {np} ở đâu không", "wh", "CONCEPT:at_in", _ET.LOCATION, None),
+    ("{np} ở phòng nào", "wh", "CONCEPT:at_in", _ET.LOCATION, None),
+    ("ai sở hữu {np}", "wh", "CONCEPT:have", _ET.POSSESSOR, None),
+    ("{np} có màu gì", "wh", "CONCEPT:be", _ET.HAS_PROP, None),
+    ("{np} có ở trong bếp không", "yn", "CONCEPT:at_in", _ET.LOCATION, "CONCEPT:kitchen"),
+    ("{np} có ở trong phòng ngủ không", "yn", "CONCEPT:at_in", _ET.LOCATION, "CONCEPT:bedroom"),
+    ("{np} có ở trong phòng khách không", "yn", "CONCEPT:at_in", _ET.LOCATION, "CONCEPT:living_room"),
+    ("{np} có ở trong hộp không", "yn", "CONCEPT:at_in", _ET.LOCATION, "CONCEPT:box"),
+    ("{np} có ở trên bàn không", "yn", "CONCEPT:at_on", _ET.LOCATION, "CONCEPT:table"),
+    ("{np} có nặng không", "yn", "CONCEPT:be", _ET.HAS_PROP, "CONCEPT:heavy"),
+    ("{np} ở trong bếp", "assert", "CONCEPT:at_in", _ET.LOCATION, "CONCEPT:kitchen"),
+    ("{np} ở trong hộp", "assert", "CONCEPT:at_in", _ET.LOCATION, "CONCEPT:box"),
+    ("{np} ở trên bàn", "assert", "CONCEPT:at_on", _ET.LOCATION, "CONCEPT:table"),
+    ("{np} nặng", "assert", "CONCEPT:be", _ET.HAS_PROP, "CONCEPT:heavy"),
 )
 
 
 def _norm_claim(text: str) -> str:
     return " ".join(normalize_nfc(text).strip().lower().split())
+
+
+def _entity_canon(world: _W.MiniWorld | None, raw_id: str) -> str:
+    if world is not None:
+        ent = world.get_entity(raw_id)
+        if ent is not None:
+            parts = [p for p in (ent.size, ent.color) if p]
+            if getattr(ent, "proper_name", None):
+                parts.append(f"name={normalize_nfc(str(ent.proper_name)).strip().lower()}")
+            return f"{ent.concept_id}[{','.join(parts)}]" if parts else ent.concept_id
+    return raw_id
+
+
+def _canonical_fact_claim_key(world: _W.MiniWorld | None, wf: _W.WorldFact) -> str:
+    """Return a language-neutral canonical claim key for a :class:`WorldFact`."""
+    return (
+        f"FACT|{_entity_canon(world, wf.src_id)}|{wf.rel_type.upper()}|"
+        f"{_entity_canon(world, wf.dst_id)}|{wf.fact_kind.upper()}|{int(wf.polarity)}"
+    )
+
+
+def _unknown_claim_key(topic_slug: str, tmpl_idx: int) -> str:
+    """Return a language-neutral canonical claim key for an unknown topic/template pair."""
+    return f"UNK|{topic_slug}|{int(tmpl_idx)}"
+
+
+def _fact_combo_triples(world: _W.MiniWorld | None, wf: _W.WorldFact) -> set[tuple[str, str, str]]:
+    """Extract compositional ``(pred, subj_concept, obj_or_prop)`` triples exposed by *wf*."""
+    out: set[tuple[str, str, str]] = set()
+    se = world.get_entity(wf.src_id) if world is not None else None
+    de = world.get_entity(wf.dst_id) if world is not None else None
+    src_c = se.concept_id if se is not None else wf.src_id
+    dst_c = de.concept_id if de is not None else wf.dst_id
+    if se is not None:
+        for prop in (se.size, se.color):
+            if prop and prop.startswith("CONCEPT:"):
+                out.add(("CONCEPT:be", se.concept_id, prop))
+    if de is not None:
+        for prop in (de.size, de.color):
+            if prop and prop.startswith("CONCEPT:"):
+                out.add(("CONCEPT:be", de.concept_id, prop))
+    rel = wf.rel_type.upper()
+    if src_c.startswith("CONCEPT:") and dst_c.startswith("CONCEPT:"):
+        if rel in _EN_PREP:
+            out.add((f"CONCEPT:{rel.lower()}", src_c, dst_c))
+        elif rel in ("HAS_PROP", "IS_A"):
+            out.add(("CONCEPT:be", src_c, dst_c))
+        elif rel == "POSSESSOR":
+            out.add(("CONCEPT:have", dst_c, src_c))
+    return out
+
+
+_COMPATIBLE_ISA_PAIRS: frozenset[tuple[str, str]] = frozenset(
+    {("CONCEPT:water", "CONCEPT:beverage")}
+)
 
 
 _OPP_PROP_TRIPLES: tuple[tuple[str, str, str], ...] = (("CONCEPT:ice", "CONCEPT:cold", "CONCEPT:hot"), ("CONCEPT:fire", "CONCEPT:hot", "CONCEPT:cold"), ("CONCEPT:sun", "CONCEPT:bright", "CONCEPT:dark"), ("CONCEPT:stone", "CONCEPT:hard", "CONCEPT:soft"), ("CONCEPT:night", "CONCEPT:dark", "CONCEPT:bright"), ("CONCEPT:mouse", "CONCEPT:small", "CONCEPT:big"))
@@ -322,6 +400,10 @@ class VerifierExample:
         object.__setattr__(self, "evidence_facts", tuple(_fmap(f) for f in self.evidence_facts))
         object.__setattr__(self, "metadata", _fmap(self.metadata))
     @property
+    def claim_key(self) -> str:
+        raw = self.metadata.get("claim_key")
+        return str(raw) if raw else _norm_claim(self.claim_text)
+    @property
     def targets(self) -> tuple[float, float, float]:
         return (float(self.y_known), float(self.y_consistent), float(self.y_grounded))
     def to_dict(self) -> dict[str, Any]:
@@ -507,7 +589,8 @@ def _ver_setup(seed: int, tag: str, langs: Sequence[_Lang], store: MemoryStore |
     if not vlangs or any(lg not in (_Lang.EN, _Lang.VI) for lg in vlangs):
         raise ValueError(f"langs must be non-empty EN/VI sequence, got {langs!r}")
     cfg = get_default_model_config() if model_config is None else model_config
-    return vlangs, cfg, int(cfg.structure.max_entity_slots), int(cfg.structure.max_frame_depth), random.Random(_derive_seed(seed, tag)), _W.MiniWorld(seed=seed, model_config=cfg), SurfaceRealizer(store) if store is not None else None
+    w_seed = _derive_seed(seed, tag, "world") & 0x7FFFFFFF
+    return vlangs, cfg, int(cfg.structure.max_entity_slots), int(cfg.structure.max_frame_depth), random.Random(_derive_seed(seed, tag)), _W.MiniWorld(seed=w_seed, model_config=cfg), SurfaceRealizer(store) if store is not None else None
 
 def _claim(world: _W.MiniWorld, wf: _W.WorldFact, lang: _Lang, realizer: SurfaceRealizer | None, ms: int, md: int) -> tuple[str, _G.BinGraph]:
     fr = world.fact_to_frame(wf, source_lang=lang, target_lang=lang)
@@ -535,7 +618,12 @@ def _ontology_def_pools() -> tuple[tuple[tuple[str, str, str], ...], tuple[tuple
             opp_map.setdefault(a, []).append(b)
             opp_map.setdefault(b, []).append(a)
     colors = [c for c in _W.SEED_COLORS if c in onto]
-    concrete = [c for c in sorted(onto) if c not in _SKIP_ENTITY_CONCEPTS and _matches_or_sub(c, "CONCEPT:entity", onto)]
+    concrete = [
+        c for c in sorted(onto)
+        if c not in _SKIP_ENTITY_CONCEPTS
+        and str((onto.get(c) or {}).get("onto_type", "")).upper() != "FUNCTION"
+        and _matches_or_sub(c, "CONCEPT:entity", onto)
+    ]
     pos_seen: set[tuple[str, str, str]] = set()
     pos_out: list[tuple[str, str, str]] = []
 
@@ -567,6 +655,8 @@ def _ontology_def_pools() -> tuple[tuple[tuple[str, str, str], ...], tuple[tuple
     cd_out: list[tuple[str, str, str, str, str]] = []
 
     def _add_cd(src: str, t_dst: str, w_dst: str, rel: str, ktag: str) -> None:
+        if rel == "IS_A" and (src, w_dst) in _COMPATIBLE_ISA_PAIRS:
+            return
         if (src, rel, w_dst) not in cd_seen and src in onto and w_dst in onto and t_dst in onto and t_dst != w_dst:
             cd_seen.add((src, rel, w_dst))
             cd_out.append((src, t_dst, w_dst, rel, ktag))
@@ -596,6 +686,27 @@ def _ontology_def_pools() -> tuple[tuple[tuple[str, str, str], ...], tuple[tuple
     return tuple(pos_out), tuple(cd_out)
 
 
+@functools.lru_cache(maxsize=1)
+def _ontology_twohop_isa() -> tuple[tuple[str, str, str], ...]:
+    """Return deterministic 2-hop ontology ``(child, parent, grandparent)`` chains."""
+    onto = _load_seed_ontology()
+    chains: list[tuple[str, str, str]] = []
+    for cid in sorted(onto):
+        row = onto[cid]
+        if cid in _SKIP_ENTITY_CONCEPTS or str(row.get("onto_type", "")).upper() == "FUNCTION":
+            continue
+        if not _matches_or_sub(cid, "CONCEPT:entity", onto):
+            continue
+        parent = row.get("parent_id")
+        if not parent or parent in _SKIP_ENTITY_CONCEPTS or parent not in onto:
+            continue
+        gp = (onto.get(parent) or {}).get("parent_id")
+        if not gp or gp in _SKIP_ENTITY_CONCEPTS or gp not in onto or gp == cid:
+            continue
+        chains.append((cid, parent, gp))
+    return tuple(chains)
+
+
 def _add_colored_transient_world(seed: int, cfg: ModelConfig, tag: str, idx: int) -> _W.MiniWorld:
     """Create a deterministic extra :class:`MiniWorld` seeded with diverse colored/located items."""
     ew = _W.MiniWorld(seed=(_derive_seed(seed, tag, idx) & 0x7FFFFFFF), model_config=cfg)
@@ -604,18 +715,19 @@ def _add_colored_transient_world(seed: int, cfg: ModelConfig, tag: str, idx: int
     surf_set = set(ew.surfaces)
     c_list = list(_W.SEED_PORTABLE_ITEMS)
     col_list = list(_W.SEED_COLORS)
+    wrng.shuffle(locs)
     wrng.shuffle(c_list)
     wrng.shuffle(col_list)
+    use_size = idx > 32
+    sizes = list(_W.SEED_SIZES)
     for j in range(min(12, len(c_list))):
         cid = c_list[j]
         col = col_list[(j + idx) % len(col_list)]
-        loc = locs[(j * 3 + idx * 5) % len(locs)]
+        loc = locs[(j + idx) % len(locs)]
         rel = "AT_ON" if loc in surf_set else "AT_IN"
+        sz = wrng.choice(sizes) if use_size else None
         eid = ew._next_entity_id(f"g3x_{idx}_{cid.split(':')[1]}", color=col)
-        try:
-            ew.add_item(eid, concept_id=cid, location_id=loc, color=col, portable=True, rel=rel)
-        except (TypeError, ValueError):
-            ew.add_item(eid, concept_id=cid, location_id=loc, color=col, portable=True)
+        ew.add_item(eid, concept_id=cid, location_id=loc, color=col, size=sz, portable=True, location_rel=rel)
     return ew
 
 
@@ -631,130 +743,332 @@ def _entity_loc_ancestors(world: _W.MiniWorld, ent: Any) -> set[str]:
     return out
 
 
-def generate_contradiction_examples(*, count: int = 20, seed: int = 42, langs: tuple[_Lang, ...] = (_Lang.EN, _Lang.VI), store: MemoryStore | None = None, model_config: ModelConfig | None = None, exclude_claims: Collection[str] | None = None) -> list[VerifierExample]:
+def _fact_sig(wf: _W.WorldFact) -> tuple[str, str, str, str, int]:
+    return (wf.src_id, wf.rel_type, wf.dst_id, wf.fact_kind, int(wf.polarity))
+
+
+def _pad_evidence(
+    base: Sequence[_W.WorldFact],
+    distractors: Sequence[_W.WorldFact],
+    target_len: int,
+    rng: random.Random,
+) -> list[_W.WorldFact]:
+    evs = list(base)
+    seen = {_fact_sig(f) for f in evs}
+    need = max(0, target_len - len(evs))
+    if need > 0 and distractors:
+        pool = [f for f in distractors if _fact_sig(f) not in seen]
+        if pool:
+            evs.extend(rng.sample(pool, k=min(need, len(pool))))
+    rng.shuffle(evs)
+    return evs
+
+
+def _try_accept_fact(
+    world: _W.MiniWorld,
+    wf: _W.WorldFact,
+    lang: _Lang,
+    realizer: SurfaceRealizer | None,
+    ms: int,
+    md: int,
+    seen_keys: set[str],
+    seen_c: set[str],
+    excl_surfaces: frozenset[str],
+    excl_combos: frozenset[tuple[str, str, str]],
+) -> tuple[str, str, _G.BinGraph] | None:
+    ckey = _canonical_fact_claim_key(world, wf)
+    if ckey in seen_keys:
+        return None
+    if excl_combos and (_fact_combo_triples(world, wf) & excl_combos):
+        return None
+    cl_t, cl_g = _claim(world, wf, lang, realizer, ms, md)
+    if _norm_claim(cl_t) in seen_c:
+        return None
+    if excl_surfaces:
+        alt_lg = _Lang.VI if lang == _Lang.EN else _Lang.EN
+        alt_t, _ = _claim(world, wf, alt_lg, realizer, ms, md)
+        if _norm_claim(alt_t) in excl_surfaces:
+            seen_keys.add(ckey)
+            return None
+    return ckey, cl_t, cl_g
+
+
+def _world_wrong_locs(world: _W.MiniWorld, ent: Any) -> list[tuple[str, str]]:
+    surf_s = set(world.surfaces)
+    all_locs = [*world.rooms, *world.containers, *world.surfaces] if ent.kind == _W.EntityKind.ITEM else list(world.rooms)
+    bad_locs = _entity_loc_ancestors(world, ent)
+    if root_r := world.query_location(ent.entity_id, transitive=True).answer_id:
+        bad_locs.add(root_r)
+    return [("AT_ON" if wl in surf_s else "AT_IN", wl) for wl in all_locs if wl not in bad_locs and wl != ent.entity_id]
+
+
+def generate_contradiction_examples(
+    *,
+    count: int = 20,
+    seed: int = 42,
+    langs: tuple[_Lang, ...] = (_Lang.EN, _Lang.VI),
+    store: MemoryStore | None = None,
+    model_config: ModelConfig | None = None,
+    exclude_claims: Collection[str] | None = None,
+    exclude_claim_keys: Collection[str] | None = None,
+    exclude_combo_keys: Collection[tuple[str, str, str]] | None = None,
+    allow_duplicates: bool = False,
+) -> list[VerifierExample]:
     """Generate balanced EN/VI `y_consistent=0` transient + definitional contradiction examples."""
     count = require_strict_int(count, "count", minimum=0)
     seed = require_strict_int(seed, "seed")
     vlangs, cfg, ms, md, rng, world, realizer = _ver_setup(seed, f"g3_contra_{count}", langs, store, model_config)
-    seen_c: set[str] = {_norm_claim(c) for c in (exclude_claims or ())}
+    excl_surfaces = frozenset(_norm_claim(c) for c in (exclude_claims or ()))
+    seen_c: set[str] = set(excl_surfaces)
+    seen_keys: set[str] = {str(k) for k in (exclude_claim_keys or ())}
+    excl_combos = frozenset(exclude_combo_keys or ())
     n_trans = (count + 1) // 2
+    _placed_kinds = (_W.EntityKind.ITEM, _W.EntityKind.AGENT, _W.EntityKind.CONTAINER, _W.EntityKind.SURFACE)
 
-    def _world_trans_cands(w: _W.MiniWorld) -> list[tuple[_W.MiniWorld, Any, str, str]]:
-        surf_s = set(w.surfaces)
-        all_locs = [*w.rooms, *w.containers, *w.surfaces]
-        placed = [e for e in w.entities.values() if e.kind == _W.EntityKind.ITEM and e.location_id is not None]
-        rows: list[tuple[_W.MiniWorld, Any, str, str]] = []
-        for ent in placed:
-            bad_locs = _entity_loc_ancestors(w, ent)
-            if root_r := w.query_location(ent.entity_id, transitive=True).answer_id:
-                bad_locs.add(root_r)
-            for wl in all_locs:
-                if wl not in bad_locs and wl != ent.entity_id:
-                    rows.append((w, ent, ("AT_ON" if wl in surf_s else "AT_IN"), wl))
-        return rows
+    def _world_trans_cands(w: _W.MiniWorld) -> tuple[list[tuple[_W.MiniWorld, Any, _W.WorldFact, str]], list[tuple[_W.MiniWorld, Any, _W.WorldFact, str]]]:
+        pos_wrong: list[tuple[_W.MiniWorld, Any, _W.WorldFact, str]] = []
+        neg_true: list[tuple[_W.MiniWorld, Any, _W.WorldFact, str]] = []
+        for ent in w.entities.values():
+            if ent.kind not in _placed_kinds or ent.location_id is None:
+                continue
+            neg_true.append((w, ent, _W.WorldFact(ent.entity_id, ent.location_rel, ent.location_id, "TRANSIENT", polarity=-1, valid_from_tick=ent.updated_tick), ent.location_id))
+            for rel, wl in _world_wrong_locs(w, ent):
+                pos_wrong.append((w, ent, _W.WorldFact(ent.entity_id, rel, wl, "TRANSIENT", polarity=1, valid_from_tick=ent.updated_tick), wl))
+        return pos_wrong, neg_true
 
-    trans_cands = _world_trans_cands(world)
+    trans_cands, trans_neg_cands = _world_trans_cands(world)
     extra_idx = 1
     rng.shuffle(trans_cands)
-    _, def_pool_all = _ontology_def_pools()
+    rng.shuffle(trans_neg_cands)
+    pos_pool_all, def_pool_all = _ontology_def_pools()
     def_cands = list(def_pool_all)
+    def_neg_cands = list(pos_pool_all)
     rng.shuffle(def_cands)
+    rng.shuffle(def_neg_cands)
+    spatial = [f for f in world.get_active_facts(fact_kind="TRANSIENT") if f.rel_type in _EN_PREP]
     out: list[VerifierExample] = []
     with (scoped_store_cache(store) if (store is not None and count > 0) else nullcontext()):
         for i in range(n_trans):
             lg = vlangs[i % len(vlangs)]
-            picked_t: tuple[_W.MiniWorld, Any, str, str, str, _G.BinGraph] | None = None
+            prefer_neg = i % 4 == 3
+            picked_t: tuple[_W.MiniWorld, Any, _W.WorldFact, str, str, str, _G.BinGraph] | None = None
             while picked_t is None:
-                for off in range(len(trans_cands)):
-                    cw, ent, rel, w_loc = trans_cands[(i + off) % len(trans_cands)]
-                    cl_t, cl_g = _claim(cw, _W.WorldFact(ent.entity_id, rel, w_loc, "TRANSIENT", valid_from_tick=ent.updated_tick), lg, realizer, ms, md)
-                    if _norm_claim(cl_t) not in seen_c:
-                        picked_t = (cw, ent, rel, w_loc, cl_t, cl_g)
+                cand_lists = (trans_neg_cands, trans_cands) if prefer_neg else (trans_cands, trans_neg_cands)
+                for clist in cand_lists:
+                    n_cl = len(clist)
+                    for off in range(n_cl):
+                        cw, ent, wf, ref_loc = clist[(i + off) % n_cl]
+                        acc = _try_accept_fact(cw, wf, lg, realizer, ms, md, seen_keys, seen_c, excl_surfaces, excl_combos)
+                        if acc is not None:
+                            picked_t = (cw, ent, wf, ref_loc, acc[0], acc[1], acc[2])
+                            break
+                    if picked_t is not None:
                         break
-                if picked_t is not None or extra_idx > 24:
+                if picked_t is not None or extra_idx > 120:
                     break
-                batch = _world_trans_cands(_add_colored_transient_world(seed, cfg, "g3_ct_w", extra_idx))
+                b_pos, b_neg = _world_trans_cands(_add_colored_transient_world(seed, cfg, "g3_ct_w", extra_idx))
                 extra_idx += 1
-                rng.shuffle(batch)
-                trans_cands = batch + trans_cands
+                rng.shuffle(b_pos)
+                rng.shuffle(b_neg)
+                trans_cands = b_pos + trans_cands
+                trans_neg_cands = b_neg + trans_neg_cands
             if picked_t is None:
-                cw, ent, rel, w_loc = trans_cands[i % len(trans_cands)]
-                cl_t, cl_g = _claim(cw, _W.WorldFact(ent.entity_id, rel, w_loc, "TRANSIENT", valid_from_tick=ent.updated_tick), lg, realizer, ms, md)
+                if not allow_duplicates:
+                    raise RuntimeError(f"Exhausted unique verifier pool for 'contradiction_transient' at {i}/{n_trans}.")
+                cw, ent, wf, ref_loc = trans_cands[i % len(trans_cands)]
+                ckey = _canonical_fact_claim_key(cw, wf)
+                cl_t, cl_g = _claim(cw, wf, lg, realizer, ms, md)
             else:
-                cw, ent, rel, w_loc, cl_t, cl_g = picked_t
+                cw, ent, wf, ref_loc, ckey, cl_t, cl_g = picked_t
+            seen_keys.add(ckey)
             seen_c.add(_norm_claim(cl_t))
             root_rm = cw.query_location(ent.entity_id, transitive=True).answer_id
-            evs = list(_location_chain_facts(cw, ent, cw.rooms[0]))
-            rng.shuffle(evs)
+            chain_evs = _location_chain_facts(cw, ent, cw.rooms[0])
+            cw_dist = [f for f in cw.get_active_facts(fact_kind="TRANSIENT") if f.rel_type in _EN_PREP and f.src_id != ent.entity_id]
+            evs = _pad_evidence(chain_evs, cw_dist, rng.choice((2, 3)), rng)
             ev_d, ev_t = _ev_bundle(cw, evs, lg, realizer, ms, md)
-            out.append(VerifierExample(f"ver_ct_s{seed}_{i:03d}", "contradiction_transient", lg, cl_t, cl_g, ev_d, ev_t, 1, 0, 0, f"{ent.entity_id} is in {root_rm or ent.location_id}, not {w_loc}.", "TRANSIENT", {"entity_id": ent.entity_id, "true_loc": root_rm or ent.location_id, "wrong_loc": w_loc, "rel": rel}))
-        for i in range(count - n_trans):
+            expl = f"{ent.entity_id} is at {ent.location_id}, contradicting negation." if wf.polarity == -1 else f"{ent.entity_id} is in {root_rm or ent.location_id}, not {ref_loc}."
+            out.append(VerifierExample(f"ver_ct_s{seed}_{i:03d}", "contradiction_transient", lg, cl_t, cl_g, ev_d, ev_t, 1, 0, 0, expl, "TRANSIENT", {"claim_key": ckey, "entity_id": ent.entity_id, "true_loc": root_rm or ent.location_id, "wrong_loc": ref_loc, "rel": wf.rel_type, "polarity": int(wf.polarity)}))
+
+        n_def = count - n_trans
+        for i in range(n_def):
             lg = vlangs[i % len(vlangs)]
-            picked_d: tuple[str, str, str, str, str, str, _G.BinGraph] | None = None
-            for off in range(len(def_cands)):
-                src, t_dst, w_dst, rel, ktag = def_cands[(i + off) % len(def_cands)]
-                cl_t, cl_g = _claim(world, _W.WorldFact(src, rel, w_dst, "DEFINITIONAL"), lg, realizer, ms, md)
-                if _norm_claim(cl_t) not in seen_c:
-                    picked_d = (src, t_dst, w_dst, rel, ktag, cl_t, cl_g)
+            prefer_neg = i % 4 == 3
+            picked_d: tuple[str, str, str, str, str, int, str, str, _G.BinGraph] | None = None
+            modes = ("neg", "pos") if prefer_neg else ("pos", "neg")
+            for mode in modes:
+                if mode == "pos":
+                    for off in range(len(def_cands)):
+                        src, t_dst, w_dst, rel, ktag = def_cands[(i + off) % len(def_cands)]
+                        wf = _W.WorldFact(src, rel, w_dst, "DEFINITIONAL", polarity=1)
+                        acc = _try_accept_fact(world, wf, lg, realizer, ms, md, seen_keys, seen_c, excl_surfaces, excl_combos)
+                        if acc is not None:
+                            picked_d = (src, t_dst, w_dst, rel, ktag, 1, acc[0], acc[1], acc[2])
+                            break
+                else:
+                    for off in range(len(def_neg_cands)):
+                        src, rel, t_dst = def_neg_cands[(i + off) % len(def_neg_cands)]
+                        wf = _W.WorldFact(src, rel, t_dst, "DEFINITIONAL", polarity=-1)
+                        acc = _try_accept_fact(world, wf, lg, realizer, ms, md, seen_keys, seen_c, excl_surfaces, excl_combos)
+                        if acc is not None:
+                            picked_d = (src, t_dst, t_dst, rel, "negated_fact", -1, acc[0], acc[1], acc[2])
+                            break
+                if picked_d is not None:
                     break
             if picked_d is None:
+                if not allow_duplicates:
+                    raise RuntimeError(f"Exhausted unique verifier pool for 'contradiction_definitional' at {i}/{n_def}.")
                 src, t_dst, w_dst, rel, ktag = def_cands[i % len(def_cands)]
-                cl_t, cl_g = _claim(world, _W.WorldFact(src, rel, w_dst, "DEFINITIONAL"), lg, realizer, ms, md)
+                pol = 1
+                wf = _W.WorldFact(src, rel, w_dst, "DEFINITIONAL", polarity=pol)
+                ckey = _canonical_fact_claim_key(world, wf)
+                cl_t, cl_g = _claim(world, wf, lg, realizer, ms, md)
             else:
-                src, t_dst, w_dst, rel, ktag, cl_t, cl_g = picked_d
+                src, t_dst, w_dst, rel, ktag, pol, ckey, cl_t, cl_g = picked_d
+            seen_keys.add(ckey)
             seen_c.add(_norm_claim(cl_t))
-            ev_d, ev_t = _ev_bundle(world, [_W.WorldFact(src, rel, t_dst, "DEFINITIONAL")], lg, realizer, ms, md)
-            out.append(VerifierExample(f"ver_cd_s{seed}_{i:03d}", "contradiction_definitional", lg, cl_t, cl_g, ev_d, ev_t, 1, 0, 0, f"{src} {rel} {t_dst} contradicts {w_dst}.", "DEFINITIONAL", {"kind": ktag, "src_id": src, "true_dst": t_dst, "wrong_dst": w_dst}))
+            base_ev = [_W.WorldFact(src, rel, t_dst, "DEFINITIONAL")]
+            evs = _pad_evidence(base_ev, spatial, rng.choice((2, 3)), rng)
+            ev_d, ev_t = _ev_bundle(world, evs, lg, realizer, ms, md)
+            expl = f"{src} {rel} {t_dst} contradicts negated claim." if pol == -1 else f"{src} {rel} {t_dst} contradicts {w_dst}."
+            out.append(VerifierExample(f"ver_cd_s{seed}_{i:03d}", "contradiction_definitional", lg, cl_t, cl_g, ev_d, ev_t, 1, 0, 0, expl, "DEFINITIONAL", {"claim_key": ckey, "kind": ktag, "src_id": src, "true_dst": t_dst, "wrong_dst": w_dst, "polarity": pol}))
     return out
 
 
-def generate_ungrounded_examples(*, count: int = 20, seed: int = 42, langs: tuple[_Lang, ...] = (_Lang.EN, _Lang.VI), store: MemoryStore | None = None, model_config: ModelConfig | None = None, exclude_claims: Collection[str] | None = None) -> list[VerifierExample]:
+def generate_ungrounded_examples(
+    *,
+    count: int = 20,
+    seed: int = 42,
+    langs: tuple[_Lang, ...] = (_Lang.EN, _Lang.VI),
+    store: MemoryStore | None = None,
+    model_config: ModelConfig | None = None,
+    exclude_claims: Collection[str] | None = None,
+    exclude_claim_keys: Collection[str] | None = None,
+    exclude_combo_keys: Collection[tuple[str, str, str]] | None = None,
+    allow_duplicates: bool = False,
+) -> list[VerifierExample]:
     """Generate balanced EN/VI `y_grounded=0` plausible, non-contradicted hallucination examples."""
     count = require_strict_int(count, "count", minimum=0)
     seed = require_strict_int(seed, "seed")
     vlangs, _, ms, md, rng, world, realizer = _ver_setup(seed, f"g3_ungrnd_{count}", langs, store, model_config)
     onto, spatial = _load_seed_ontology(), [f for f in world.get_active_facts(fact_kind="TRANSIENT") if f.rel_type in _EN_PREP]
+    pos_def_all, cd_def_all = _ontology_def_pools()
+    pos_has_prop = {(s, d) for s, r, d in pos_def_all if r == "HAS_PROP"}
+    cd_has_prop = {(s, w) for s, _, w, r, _ in cd_def_all if r == "HAS_PROP"}
     locs = (*_W.SEED_ROOMS, *_W.SEED_CONTAINERS, *_W.SEED_SURFACES)
     attrs = (*_W.SEED_COLORS, *_W.SEED_SIZES, *(p for p in _UNGRND_EXTRA_PROPS if p in onto))
-    seen_c: set[str] = {_norm_claim(c) for c in (exclude_claims or ())}
-    tr_pool = [
-        _W.WorldFact(src, rel, dst, "TRANSIENT")
+    excl_surfaces = frozenset(_norm_claim(c) for c in (exclude_claims or ()))
+    seen_c: set[str] = set(excl_surfaces)
+    seen_keys: set[str] = {str(k) for k in (exclude_claim_keys or ())}
+    excl_combos = frozenset(exclude_combo_keys or ())
+
+    # Register unplaced colored ENTITY:* prototypes so ungrounded AT_IN/AT_ON claims match positive surface style.
+    colored_tr_pool: list[tuple[_W.WorldFact, str]] = []
+    world_locs = (*world.rooms, *world.containers, *world.surfaces)
+    world_surfs = set(world.surfaces)
+    for cid in _W.SEED_PORTABLE_ITEMS:
+        for col in _W.SEED_COLORS:
+            eid = world._next_entity_id(f"g3ug_{cid.split(':', 1)[1]}", color=col)
+            world.add_item(eid, concept_id=cid, location_id=None, color=col, portable=True)
+            for loc_id in world_locs:
+                loc_ent = world.get_entity(loc_id)
+                if loc_ent is not None and loc_ent.concept_id == cid:
+                    continue
+                rel = "AT_ON" if loc_id in world_surfs else "AT_IN"
+                colored_tr_pool.append((_W.WorldFact(eid, rel, loc_id, "TRANSIENT"), cid))
+
+    bare_tr_pool: list[tuple[_W.WorldFact, str]] = [
+        (_W.WorldFact(src, rel, dst, "TRANSIENT"), src)
         for src in _W.SEED_PORTABLE_ITEMS for dst in locs
         if src != dst
         for rel in (("AT_ON", "AT_NEAR", "AT_UNDER") if dst in _W.SEED_SURFACES else ("AT_IN", "AT_NEAR", "AT_BESIDE", "AT_UNDER"))
     ]
-    df_pool = [
-        _W.WorldFact(src, "HAS_PROP", a, "DEFINITIONAL")
+    df_pool: list[tuple[_W.WorldFact, str]] = [
+        (_W.WorldFact(src, "HAS_PROP", a, "DEFINITIONAL"), src)
         for src in _PLAUSIBLE_ITEMS for a in attrs
-        if a not in set((onto.get(src) or {}).get("default_props", ())) and (src, a) not in _NEG_PROP_SET and (src, a) not in _POS_PROP_SET
+        if a not in set((onto.get(src) or {}).get("default_props", ()))
+        and (src, a) not in _NEG_PROP_SET
+        and (src, a) not in _POS_PROP_SET
+        and (src, a) not in pos_has_prop
+        and (src, a) not in cd_has_prop
     ]
-    rng.shuffle(tr_pool)
+    def_ev_pool = [_W.WorldFact(s, r, d, "DEFINITIONAL") for s, r, d in pos_def_all]
+    rng.shuffle(colored_tr_pool)
+    rng.shuffle(bare_tr_pool)
     rng.shuffle(df_pool)
     out: list[VerifierExample] = []
     with (scoped_store_cache(store) if (store is not None and count > 0) else nullcontext()):
         for i in range(count):
             lg, slot = vlangs[i % len(vlangs)], i // len(vlangs)
-            pool = tr_pool if slot % 2 == 0 else df_pool
-            cl_wf, cl_t, cl_g = pool[i % len(pool)], "", None
-            for off in range(len(pool)):
-                cand = pool[(i + off) % len(pool)]
-                ct, cg = _claim(world, cand, lg, realizer, ms, md)
-                if _norm_claim(ct) not in seen_c:
-                    cl_wf, cl_t, cl_g = cand, ct, cg
+            if slot % 2 == 0:
+                pools = (colored_tr_pool, bare_tr_pool) if (slot // 2) % 2 == 0 else (bare_tr_pool, colored_tr_pool)
+            else:
+                pools = (df_pool,)
+            picked_u: tuple[_W.WorldFact, str, str, str, _G.BinGraph] | None = None
+            for pool in pools:
+                n_p = len(pool)
+                for off in range(n_p):
+                    cand, src_cid = pool[(i + off) % n_p]
+                    acc = _try_accept_fact(world, cand, lg, realizer, ms, md, seen_keys, seen_c, excl_surfaces, excl_combos)
+                    if acc is not None:
+                        picked_u = (cand, src_cid, acc[0], acc[1], acc[2])
+                        break
+                if picked_u is not None:
                     break
-            if cl_g is None:
+            if picked_u is None:
+                if not allow_duplicates:
+                    raise RuntimeError(f"Exhausted unique verifier pool for 'ungrounded' at {i}/{count}.")
+                cl_wf, src_cid = pools[0][i % len(pools[0])]
+                ckey = _canonical_fact_claim_key(world, cl_wf)
                 cl_t, cl_g = _claim(world, cl_wf, lg, realizer, ms, md)
+            else:
+                cl_wf, src_cid, ckey, cl_t, cl_g = picked_u
+            seen_keys.add(ckey)
             seen_c.add(_norm_claim(cl_t))
-            src = cl_wf.src_id
-            unrel = [f for f in spatial if not any(_matches_or_sub(e.concept_id, src, onto) for eid in (f.src_id, f.dst_id) if (e := world.get_entity(eid)))]
-            ev_pick = rng.sample(unrel, k=min(2, len(unrel)))
-            rng.shuffle(ev_pick)
+            target_ev = rng.choice((2, 3))
+            unrel_sp = [
+                f for f in spatial
+                if not any(
+                    _matches_or_sub(e.concept_id, src_cid, onto) or _matches_or_sub(src_cid, e.concept_id, onto)
+                    for eid in (f.src_id, f.dst_id)
+                    if (e := world.get_entity(eid)) is not None
+                )
+            ]
+            base_ev: list[_W.WorldFact] = []
+            if cl_wf.fact_kind == "DEFINITIONAL":
+                unrel_df = [
+                    f for f in def_ev_pool
+                    if not (
+                        _matches_or_sub(f.src_id, src_cid, onto)
+                        or _matches_or_sub(src_cid, f.src_id, onto)
+                        or _matches_or_sub(f.dst_id, src_cid, onto)
+                        or _matches_or_sub(src_cid, f.dst_id, onto)
+                    )
+                ]
+                if unrel_df:
+                    base_ev.append(rng.choice(unrel_df))
+            ev_pick = _pad_evidence(base_ev, unrel_sp, target_ev, rng)
             ev_d, ev_t = _ev_bundle(world, ev_pick, lg, realizer, ms, md)
-            out.append(VerifierExample(f"ver_ug_s{seed}_{i:03d}", "ungrounded", lg, cl_t, cl_g, ev_d, ev_t, 0, 1, 0, f"Plausible claim ({cl_wf.src_id}, {cl_wf.rel_type}, {cl_wf.dst_id}) has no evidence.", cl_wf.fact_kind, {"claim_triple": [cl_wf.src_id, cl_wf.rel_type, cl_wf.dst_id]}))
+            out.append(VerifierExample(f"ver_ug_s{seed}_{i:03d}", "ungrounded", lg, cl_t, cl_g, ev_d, ev_t, 0, 1, 0, f"Plausible claim ({cl_wf.src_id}, {cl_wf.rel_type}, {cl_wf.dst_id}) has no evidence.", cl_wf.fact_kind, {"claim_key": ckey, "claim_triple": [cl_wf.src_id, cl_wf.rel_type, cl_wf.dst_id], "src_concept_id": src_cid, "polarity": 1}))
     return out
 
 
-def generate_verifier_dataset(*, num_positive: int = 16, num_unknown: int = 12, num_contradiction: int = 16, num_ungrounded: int = 16, seed: int = 42, langs: tuple[_Lang, ...] = (_Lang.EN, _Lang.VI), store: MemoryStore | None = None, model_config: ModelConfig | None = None, shuffle: bool = True, exclude_claims: Collection[str] | None = None) -> list[VerifierExample]:
+def generate_verifier_dataset(
+    *,
+    num_positive: int = 16,
+    num_unknown: int = 12,
+    num_contradiction: int = 16,
+    num_ungrounded: int = 16,
+    seed: int = 42,
+    langs: tuple[_Lang, ...] = (_Lang.EN, _Lang.VI),
+    store: MemoryStore | None = None,
+    model_config: ModelConfig | None = None,
+    shuffle: bool = True,
+    exclude_claims: Collection[str] | None = None,
+    exclude_claim_keys: Collection[str] | None = None,
+    exclude_combo_keys: Collection[tuple[str, str, str]] | None = None,
+    allow_duplicates: bool = False,
+) -> list[VerifierExample]:
     """Build a balanced, seed-driven EN/VI dataset spanning all 5 :data:`VERIFIER_CATEGORIES`."""
     num_positive = require_strict_int(num_positive, "num_positive", minimum=0)
     num_unknown = require_strict_int(num_unknown, "num_unknown", minimum=0)
@@ -762,92 +1076,215 @@ def generate_verifier_dataset(*, num_positive: int = 16, num_unknown: int = 12, 
     num_ungrounded = require_strict_int(num_ungrounded, "num_ungrounded", minimum=0)
     seed = require_strict_int(seed, "seed")
     vlangs, cfg, ms, md, rng, world, realizer = _ver_setup(seed, "g3_ver_ds", langs, store, model_config)
+    unk_world = _W.MiniWorld(seed=(_derive_seed(seed, "g3_ver_unk", "world") & 0x7FFFFFFF), model_config=cfg)
     spatial = [f for f in world.get_active_facts(fact_kind="TRANSIENT") if f.rel_type in _EN_PREP]
-    sp_pairs: list[tuple[_W.MiniWorld, _W.WorldFact]] = [(world, f) for f in spatial]
+    unk_spatial = [f for f in unk_world.get_active_facts(fact_kind="TRANSIENT") if f.rel_type in _EN_PREP]
+
+    def _collect_pos_trans(
+        w: _W.MiniWorld,
+    ) -> tuple[
+        list[tuple[_W.MiniWorld, _W.WorldFact, list[_W.WorldFact]]],
+        list[tuple[_W.MiniWorld, _W.WorldFact, list[_W.WorldFact]]],
+        list[tuple[_W.MiniWorld, _W.WorldFact, list[_W.WorldFact]]],
+    ]:
+        direct: list[tuple[_W.MiniWorld, _W.WorldFact, list[_W.WorldFact]]] = []
+        multihop: list[tuple[_W.MiniWorld, _W.WorldFact, list[_W.WorldFact]]] = []
+        negated: list[tuple[_W.MiniWorld, _W.WorldFact, list[_W.WorldFact]]] = []
+        room_set = set(w.rooms)
+        for f in w.get_active_facts(fact_kind="TRANSIENT"):
+            if f.rel_type in _EN_PREP:
+                direct.append((w, f, [f]))
+        for ent in w.entities.values():
+            if ent.location_id is None or ent.kind not in (_W.EntityKind.ITEM, _W.EntityKind.AGENT, _W.EntityKind.CONTAINER, _W.EntityKind.SURFACE):
+                continue
+            chain = _location_chain_facts(w, ent, w.rooms[0])
+            if (
+                len(chain) >= 2
+                and chain[-1].dst_id in room_set
+                and chain[-1].dst_id != ent.location_id
+                and all(step.rel_type in ("AT_IN", "AT_ON") for step in chain)
+            ):
+                entailed = _W.WorldFact(ent.entity_id, "AT_IN", chain[-1].dst_id, "TRANSIENT", polarity=1, valid_from_tick=ent.updated_tick)
+                multihop.append((w, entailed, chain))
+            w_locs = _world_wrong_locs(w, ent)
+            if w_locs:
+                w_rel, w_loc = rng.choice(w_locs)
+                neg_wf = _W.WorldFact(ent.entity_id, w_rel, w_loc, "TRANSIENT", polarity=-1, valid_from_tick=ent.updated_tick)
+                negated.append((w, neg_wf, chain))
+        return direct, multihop, negated
+
+    sp_direct, sp_multihop, sp_negated = _collect_pos_trans(world)
+    for bucket in (sp_direct, sp_multihop, sp_negated):
+        rng.shuffle(bucket)
     extra_w = 1
-    rng.shuffle(sp_pairs)
-    pos_def_all, _ = _ontology_def_pools()
+    pos_def_all, def_cd_all = _ontology_def_pools()
     pos_defs = list(pos_def_all)
+    twohop_defs = list(_ontology_twohop_isa())
+    neg_defs = list(def_cd_all)
     rng.shuffle(pos_defs)
-    unk_pairs = [(ti, mi) for ti in range(len(_UNKNOWN_TOPICS)) for mi in range(len(_UNK_EN_TMPL))]
-    rng.shuffle(unk_pairs)
-    seen_c: set[str] = {_norm_claim(c) for c in (exclude_claims or ())}
+    rng.shuffle(twohop_defs)
+    rng.shuffle(neg_defs)
+    unk_query_pairs = [(ti, mi) for ti in range(len(_UNKNOWN_TOPICS)) for mi, spec in enumerate(_UNK_EN_TMPL) if spec[1] != "assert"]
+    unk_assert_pairs = [(ti, mi) for ti in range(len(_UNKNOWN_TOPICS)) for mi, spec in enumerate(_UNK_EN_TMPL) if spec[1] == "assert"]
+    rng.shuffle(unk_query_pairs)
+    rng.shuffle(unk_assert_pairs)
+    excl_surfaces = frozenset(_norm_claim(c) for c in (exclude_claims or ()))
+    seen_c: set[str] = set(excl_surfaces)
+    seen_keys: set[str] = {str(k) for k in (exclude_claim_keys or ())}
+    excl_combos = frozenset(exclude_combo_keys or ())
     items: list[VerifierExample] = []
-    with (scoped_store_cache(store) if store is not None else nullcontext()):
+    with (scoped_store_cache(store) if (store is not None and (num_positive > 0 or num_unknown > 0)) else nullcontext()):
         for i in range(num_positive):
             lg, slot = vlangs[i % len(vlangs)], i // len(vlangs)
-            if slot % 2 == 0 and sp_pairs:
-                picked_p: tuple[_W.MiniWorld, _W.WorldFact, str, _G.BinGraph] | None = None
+            if slot % 2 == 0:
+                style = (slot // 2 + i) % 3
+                picked_p: tuple[_W.MiniWorld, _W.WorldFact, list[_W.WorldFact], str, str, _G.BinGraph] | None = None
                 while picked_p is None:
-                    for off in range(len(sp_pairs)):
-                        cw, cf = sp_pairs[(slot // 2 + off) % len(sp_pairs)]
-                        ct, cg = _claim(cw, cf, lg, realizer, ms, md)
-                        if _norm_claim(ct) not in seen_c:
-                            picked_p = (cw, cf, ct, cg)
+                    if style == 1:
+                        order = (sp_multihop, sp_direct, sp_negated)
+                    elif style == 2:
+                        order = (sp_negated, sp_direct, sp_multihop)
+                    else:
+                        order = (sp_direct, sp_multihop, sp_negated)
+                    for clist in order:
+                        n_cl = len(clist)
+                        for off in range(n_cl):
+                            cw, cf, base_evs = clist[(i + off) % n_cl]
+                            acc = _try_accept_fact(cw, cf, lg, realizer, ms, md, seen_keys, seen_c, excl_surfaces, excl_combos)
+                            if acc is not None:
+                                picked_p = (cw, cf, base_evs, acc[0], acc[1], acc[2])
+                                break
+                        if picked_p is not None:
                             break
-                    if picked_p is not None or extra_w > 48:
+                    if picked_p is not None or extra_w > 120:
                         break
                     ew = _add_colored_transient_world(seed, cfg, "g3_ver_extra_w", extra_w)
                     extra_w += 1
-                    ebatch = [(ew, f) for f in ew.get_active_facts(fact_kind="TRANSIENT") if f.rel_type in _EN_PREP]
-                    rng.shuffle(ebatch)
-                    sp_pairs = ebatch + sp_pairs
+                    ed, em, en = _collect_pos_trans(ew)
+                    for b in (ed, em, en):
+                        rng.shuffle(b)
+                    sp_direct = ed + sp_direct
+                    sp_multihop = em + sp_multihop
+                    sp_negated = en + sp_negated
                 if picked_p is None:
-                    pw, wf = sp_pairs[(slot // 2) % len(sp_pairs)]
+                    if not allow_duplicates:
+                        raise RuntimeError(f"Exhausted unique verifier pool for 'positive' (TRANSIENT) at {i}/{num_positive}.")
+                    pw, wf, base_evs = sp_direct[i % len(sp_direct)]
+                    ckey = _canonical_fact_claim_key(pw, wf)
                     cl_t, cl_g = _claim(pw, wf, lg, realizer, ms, md)
                 else:
-                    pw, wf, cl_t, cl_g = picked_p
-                pw_sp = [f for f in pw.get_active_facts(fact_kind="TRANSIENT") if f.rel_type in _EN_PREP and f.key != wf.key]
-                evs = [wf, *rng.sample(pw_sp, k=min(1, len(pw_sp)))]
-                rng.shuffle(evs)
+                    pw, wf, base_evs, ckey, cl_t, cl_g = picked_p
+                pw_sp = [f for f in pw.get_active_facts(fact_kind="TRANSIENT") if f.rel_type in _EN_PREP and f.src_id != wf.src_id]
+                evs = _pad_evidence(base_evs, pw_sp, rng.choice((2, 3)), rng)
                 ev_d, ev_t = _ev_bundle(pw, evs, lg, realizer, ms, md)
+                entail_kind = "negated" if wf.polarity == -1 else ("multihop" if len(base_evs) >= 2 else "direct")
             else:
-                s0, r0, d0 = pos_defs[(slot // 2) % len(pos_defs)]
-                wf, cl_t, cl_g = _W.WorldFact(s0, r0, d0, "DEFINITIONAL"), "", None
-                for off in range(len(pos_defs)):
-                    cs, cr, cd = pos_defs[(slot // 2 + off) % len(pos_defs)]
-                    cf = _W.WorldFact(cs, cr, cd, "DEFINITIONAL")
-                    ct, cg = _claim(world, cf, lg, realizer, ms, md)
-                    if _norm_claim(ct) not in seen_c:
-                        wf, cl_t, cl_g = cf, ct, cg
+                style = i % 4
+                mode_order = ("twohop", "direct", "neg") if style == 1 else (("neg", "direct", "twohop") if style == 2 else ("direct", "twohop", "neg"))
+                picked_pd: tuple[_W.WorldFact, list[_W.WorldFact], str, str, str, _G.BinGraph] | None = None
+                for mode in mode_order:
+                    if mode == "twohop":
+                        for off in range(len(twohop_defs)):
+                            cid, parent, gp = twohop_defs[(i + off) % len(twohop_defs)]
+                            cf = _W.WorldFact(cid, "IS_A", gp, "DEFINITIONAL", polarity=1)
+                            acc = _try_accept_fact(world, cf, lg, realizer, ms, md, seen_keys, seen_c, excl_surfaces, excl_combos)
+                            if acc is not None:
+                                picked_pd = (cf, [_W.WorldFact(cid, "IS_A", parent, "DEFINITIONAL"), _W.WorldFact(parent, "IS_A", gp, "DEFINITIONAL")], "multihop", acc[0], acc[1], acc[2])
+                                break
+                    elif mode == "neg":
+                        for off in range(len(neg_defs)):
+                            src, t_dst, w_dst, rel, _ = neg_defs[(i + off) % len(neg_defs)]
+                            cf = _W.WorldFact(src, rel, w_dst, "DEFINITIONAL", polarity=-1)
+                            acc = _try_accept_fact(world, cf, lg, realizer, ms, md, seen_keys, seen_c, excl_surfaces, excl_combos)
+                            if acc is not None:
+                                picked_pd = (cf, [_W.WorldFact(src, rel, t_dst, "DEFINITIONAL")], "negated", acc[0], acc[1], acc[2])
+                                break
+                    else:
+                        for off in range(len(pos_defs)):
+                            cs, cr, cd = pos_defs[(i + off) % len(pos_defs)]
+                            cf = _W.WorldFact(cs, cr, cd, "DEFINITIONAL", polarity=1)
+                            acc = _try_accept_fact(world, cf, lg, realizer, ms, md, seen_keys, seen_c, excl_surfaces, excl_combos)
+                            if acc is not None:
+                                picked_pd = (cf, [cf], "direct", acc[0], acc[1], acc[2])
+                                break
+                    if picked_pd is not None:
                         break
-                if cl_g is None:
+                if picked_pd is None:
+                    if not allow_duplicates:
+                        raise RuntimeError(f"Exhausted unique verifier pool for 'positive' (DEFINITIONAL) at {i}/{num_positive}.")
+                    s0, r0, d0 = pos_defs[i % len(pos_defs)]
+                    wf = _W.WorldFact(s0, r0, d0, "DEFINITIONAL", polarity=1)
+                    base_evs = [wf]
+                    entail_kind = "direct"
+                    ckey = _canonical_fact_claim_key(world, wf)
                     cl_t, cl_g = _claim(world, wf, lg, realizer, ms, md)
-                dist = [f for f in spatial if f.key != wf.key]
-                evs = [wf, *rng.sample(dist, k=min(1, len(dist)))]
-                rng.shuffle(evs)
+                else:
+                    wf, base_evs, entail_kind, ckey, cl_t, cl_g = picked_pd
+                evs = _pad_evidence(base_evs, spatial, rng.choice((2, 3)), rng)
                 ev_d, ev_t = _ev_bundle(world, evs, lg, realizer, ms, md)
+            seen_keys.add(ckey)
             seen_c.add(_norm_claim(cl_t))
-            items.append(VerifierExample(f"ver_pos_s{seed}_{i:03d}", "positive", lg, cl_t, cl_g, ev_d, ev_t, 1, 1, 1, f"Supported by active {wf.fact_kind} evidence.", wf.fact_kind))
+            items.append(VerifierExample(f"ver_pos_s{seed}_{i:03d}", "positive", lg, cl_t, cl_g, ev_d, ev_t, 1, 1, 1, f"Supported by active {wf.fact_kind} evidence ({entail_kind}).", wf.fact_kind, {"claim_key": ckey, "entailment": entail_kind, "polarity": int(wf.polarity)}))
+
         for i in range(num_unknown):
             lg = vlangs[i % len(vlangs)]
             tmpls = _UNK_EN_TMPL if lg == _Lang.EN else _UNK_VI_TMPL
-            slug, en_np, vi_np, q_txt, q_kind = *_UNKNOWN_TOPICS[unk_pairs[i % len(unk_pairs)][0]], "", "wh"
-            found_u = False
-            for off in range(len(unk_pairs)):
-                ti, mi = unk_pairs[(i + off) % len(unk_pairs)]
-                cs, ce, cv = _UNKNOWN_TOPICS[ti]
-                t_str, t_kind = tmpls[mi]
-                cand_txt = _cap(t_str.format(np=ce if lg == _Lang.EN else cv), "?")
-                if _norm_claim(cand_txt) not in seen_c:
-                    slug, en_np, vi_np, q_txt, q_kind, found_u = cs, ce, cv, cand_txt, t_kind, True
+            alt_tmpls = _UNK_VI_TMPL if lg == _Lang.EN else _UNK_EN_TMPL
+            u_order = (unk_assert_pairs, unk_query_pairs) if i % 3 == 2 else (unk_query_pairs, unk_assert_pairs)
+            picked_unk: tuple[str, int, str, str, str, str, str, _G.EdgeType, str | None, str] | None = None
+            for plist in u_order:
+                n_pl = len(plist)
+                for off in range(n_pl):
+                    ti, mi = plist[(i + off) % n_pl]
+                    cs, ce, cv = _UNKNOWN_TOPICS[ti]
+                    ckey = _unknown_claim_key(cs, mi)
+                    if ckey in seen_keys:
+                        continue
+                    t_str, t_kind, t_pred, t_role, t_cid = tmpls[mi]
+                    punct = "." if t_kind == "assert" else "?"
+                    cand_txt = _cap(t_str.format(np=ce if lg == _Lang.EN else cv), punct)
+                    if _norm_claim(cand_txt) in seen_c:
+                        continue
+                    if excl_surfaces:
+                        alt_str = alt_tmpls[mi][0]
+                        alt_txt = _cap(alt_str.format(np=cv if lg == _Lang.EN else ce), punct)
+                        if _norm_claim(alt_txt) in excl_surfaces:
+                            seen_keys.add(ckey)
+                            continue
+                    picked_unk = (cs, mi, ce, cv, cand_txt, t_kind, t_pred, t_role, t_cid, ckey)
                     break
-            if not found_u:
-                t_str, q_kind = tmpls[unk_pairs[i % len(unk_pairs)][1]]
-                q_txt = _cap(t_str.format(np=en_np if lg == _Lang.EN else vi_np), "?")
+                if picked_unk is not None:
+                    break
+            if picked_unk is None:
+                if not allow_duplicates:
+                    raise RuntimeError(f"Exhausted unique verifier pool for 'unknown' at {i}/{num_unknown}.")
+                ti, mi = u_order[0][i % len(u_order[0])]
+                slug, en_np, vi_np = _UNKNOWN_TOPICS[ti]
+                t_str, q_kind, t_pred, t_role, t_cid = tmpls[mi]
+                q_txt = _cap(t_str.format(np=en_np if lg == _Lang.EN else vi_np), "." if q_kind == "assert" else "?")
+                ckey = _unknown_claim_key(slug, mi)
+            else:
+                slug, mi, en_np, vi_np, q_txt, q_kind, t_pred, t_role, t_cid, ckey = picked_unk
+            seen_keys.add(ckey)
             seen_c.add(_norm_claim(q_txt))
             fe = FrameEntity(concept_id=None, kind=_G.NodeKind.ENTITY, modifiers=_G.ModifierFlag.NONE, literal_value=en_np if lg == _Lang.EN else vi_np)
-            q_intent = _G.Intent.ASK_YN if q_kind == "yn" else _G.Intent.ASK_WH
-            q_args = (FrameArgument(_G.EdgeType.THEME, fe),) if q_kind == "yn" else (FrameArgument(_G.EdgeType.THEME, fe), FrameArgument(_G.EdgeType.LOCATION, FrameEntity(kind=_G.NodeKind.QUERY_VAR, is_query=True)))
-            q_gr = SemanticFrame(intent=q_intent, predicate="CONCEPT:at_in", arguments=q_args, source_lang=lg, target_lang=lg).to_bin_graph(max_entity_slots=ms, max_frame_depth=md)
+            q_intent = _G.Intent.ASSERT if q_kind == "assert" else (_G.Intent.ASK_YN if q_kind == "yn" else _G.Intent.ASK_WH)
+            if t_cid is None:
+                rhs_ent = FrameEntity(kind=_G.NodeKind.QUERY_VAR, is_query=True)
+            else:
+                rhs_kind = _G.NodeKind.PROPERTY if t_role == _ET.HAS_PROP else _G.NodeKind.ENTITY
+                rhs_mods = _G.ModifierFlag.NONE if rhs_kind == _G.NodeKind.PROPERTY else _G.ModifierFlag.DEF
+                rhs_ent = FrameEntity(concept_id=t_cid, kind=rhs_kind, modifiers=rhs_mods)
+            q_args = (FrameArgument(_ET.THEME, fe), FrameArgument(t_role, rhs_ent))
+            q_gr = SemanticFrame(intent=q_intent, predicate=t_pred, arguments=q_args, source_lang=lg, target_lang=lg).to_bin_graph(max_entity_slots=ms, max_frame_depth=md)
             _G.validate_bin_graph(q_gr, max_entity_slots=ms)
-            ev_pick = rng.sample(spatial, k=min(2, len(spatial)))
-            rng.shuffle(ev_pick)
-            ev_d, ev_t = _ev_bundle(world, ev_pick, lg, realizer, ms, md)
-            items.append(VerifierExample(f"ver_unk_s{seed}_{i:03d}", "unknown", lg, q_txt, q_gr, ev_d, ev_t, 0, 1, 0, f"Entity '{slug}' absent from evidence.", "TRANSIENT", {"unknown_slug": slug, "q_kind": q_kind}))
-    contras = generate_contradiction_examples(count=num_contradiction, seed=seed, langs=vlangs, store=store, model_config=cfg, exclude_claims=seen_c)
+            ev_pick = _pad_evidence((), unk_spatial, rng.choice((2, 3)), rng)
+            ev_d, ev_t = _ev_bundle(unk_world, ev_pick, lg, realizer, ms, md)
+            items.append(VerifierExample(f"ver_unk_s{seed}_{i:03d}", "unknown", lg, q_txt, q_gr, ev_d, ev_t, 0, 1, 0, f"Entity '{slug}' absent from evidence.", "TRANSIENT", {"claim_key": ckey, "unknown_slug": slug, "tmpl_idx": mi, "q_kind": q_kind, "predicate": t_pred}))
+    contras = generate_contradiction_examples(count=num_contradiction, seed=seed, langs=vlangs, store=store, model_config=cfg, exclude_claims=seen_c, exclude_claim_keys=seen_keys, exclude_combo_keys=excl_combos, allow_duplicates=allow_duplicates)
     seen_c.update(_norm_claim(e.claim_text) for e in contras)
-    ungrnds = generate_ungrounded_examples(count=num_ungrounded, seed=seed, langs=vlangs, store=store, model_config=cfg, exclude_claims=seen_c)
+    seen_keys.update(e.claim_key for e in contras)
+    ungrnds = generate_ungrounded_examples(count=num_ungrounded, seed=seed, langs=vlangs, store=store, model_config=cfg, exclude_claims=seen_c, exclude_claim_keys=seen_keys, exclude_combo_keys=excl_combos, allow_duplicates=allow_duplicates)
     items.extend(contras)
     items.extend(ungrnds)
     if shuffle:

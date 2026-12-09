@@ -26,7 +26,7 @@ VALID_RLVR_ALGORITHMS = frozenset({"dr_grpo", "grpo"})
 VALID_PREFERENCE_ALGORITHMS = frozenset({"simpo", "dpo"})
 VALID_SDPA_HEAD_DIMS = frozenset({32, 64, 128})
 VALID_NORM_TYPES = frozenset({"rmsnorm", "layernorm"})
-VALID_OPTIMIZERS = frozenset({"adamw", "adam", "sgd", "muon"})
+VALID_OPTIMIZERS = frozenset({"adamw", "adam", "sgd"})
 
 
 # ---------------------------------------------------------------------------
