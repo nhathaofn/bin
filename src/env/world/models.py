@@ -365,6 +365,10 @@ class HopStep:
     fact_kind: str
     valid_from_tick: int
     fact_id: int | None = None
+    src_concept_id: str | None = None
+    dst_concept_id: str | None = None
+    src_props: tuple[str, ...] = ()
+    dst_props: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize to a JSON-serializable dictionary."""

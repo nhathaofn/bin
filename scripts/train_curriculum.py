@@ -77,8 +77,15 @@ from src.env.curriculum.g3_eval import (  # noqa: E402
     VerifierExample,
     generate_associative_recall_episode,
     generate_verifier_dataset,
+    render_frame,
+)
+from src.env.curriculum.models import (  # noqa: E402
+    ContextTurn,
+    _extract_frame_combo_triples,
+    _extract_split_combo_triples,
 )
 from src.env.curriculum_gen import CurriculumBundle, CurriculumExample  # noqa: E402
+from src.env.mini_world import MiniWorld  # noqa: E402
 from src.experiment import (  # noqa: E402
     append_jsonl,
     configure_torch_runtime,
@@ -91,9 +98,11 @@ from src.learning.plasticity import WSDScheduler  # noqa: E402
 from src.learning.replay import PrioritizedReplayManager, ReplayRecord  # noqa: E402
 from src.learning.sleep_trainer import SleepTrainer, make_g0_sanity_config  # noqa: E402
 from src.memory.store import MemoryStore  # noqa: E402
-from src.representation.graph import Lang  # noqa: E402
-from src.representation.surface_common import clear_store_cache  # noqa: E402
-from src.utils import require_strict_int  # noqa: E402
+from src.representation.frames import FrameArgument, FrameEntity, SemanticFrame  # noqa: E402
+from src.representation.graph import EdgeType, Intent, Lang, NodeKind  # noqa: E402
+from src.representation.realizer import SurfaceRealizer  # noqa: E402
+from src.representation.surface_common import clear_store_cache, scoped_store_cache  # noqa: E402
+from src.utils import require_finite_float, require_strict_int  # noqa: E402
 
 STAGE_ORDER: tuple[str, ...] = ("G0", "G1", "G2", "G3", "G4")
 STAGE_TO_LOSS: dict[str, str] = {
@@ -109,7 +118,7 @@ LOSS_TO_STAGE: dict[str, str] = {
     "stage_2_calibration": "G3",
     "stage_3_interactive": "G4",
 }
-DEFAULT_FULL_STEPS: dict[str, int] = {"G0": 100, "G1": 200, "G2": 300, "G3": 200, "G4": 50}
+DEFAULT_FULL_STEPS: dict[str, int] = {"G0": 150, "G1": 400, "G2": 600, "G3": 400, "G4": 80}
 DEFAULT_SMOKE_STEPS: dict[str, int] = {"G0": 2, "G1": 2, "G2": 2, "G3": 2, "G4": 2}
 DEFAULT_D_BASE: int = 128
 
@@ -203,6 +212,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--ver-n", type=int, default=None, help="G3 verifier train examples per class (default: 80 full = 320 total, 2 smoke).")
     p.add_argument("--ver-cal-n", type=int, default=None, help="G3 verifier calibration examples per class (default: 80 full = 320 total, 4 smoke).")
     p.add_argument("--distractors", type=int, default=0, help="Distractor facts injected for L3 world scenarios.")
+    p.add_argument("--delta-alpha-bias", type=float, default=3.9, help="Initial delta_memory.w_alpha.bias on fresh non-resumed runs (default: 3.9).")
     p.add_argument("--dry-run", action="store_true", help="Resolve config & print stage plan without creating files or training.")
     p.add_argument("--smoke", action="store_true", help="Fast tiny dataset + 2 steps/stage end-to-end smoke mode.")
     return p
@@ -353,6 +363,209 @@ def _build_curriculum_bundle(store: MemoryStore, eff: EffectiveConfig, model_cfg
         eval_ood_pairs=20, calibration_size=40, mlc_train_episodes=3, mlc_eval_episodes=2,
         distractor_count=distractors, include_world_snapshots=DEFAULT_INCLUDE_WORLD_SNAPSHOTS,
     )
+
+
+def _frames_from_recall_query(q: Any, *, max_slots: int, max_depth: int) -> tuple[SemanticFrame, Any, SemanticFrame] | None:
+    """Reconstruct matching ``(input_frame, input_graph, target_frame)`` from a ``RecallQuery``."""
+    eg = q.expected_graph
+    by_sid = {int(n.slot_id): n for n in eg.nodes if n.kind != NodeKind.PAD}
+    th_edge = next((e for e in eg.edges if e.edge_type == EdgeType.THEME and int(e.dst) in by_sid), None)
+    if th_edge is None:
+        return None
+    pred_node = by_sid.get(int(th_edge.src)) or by_sid.get(0)
+    pred_cid = str(pred_node.concept_id) if (pred_node is not None and pred_node.concept_id) else "CONCEPT:at_in"
+
+    def _to_fe(sid: int) -> FrameEntity:
+        nd = by_sid[sid]
+        props = tuple(
+            str(by_sid[int(e.dst)].concept_id)
+            for e in eg.edges
+            if int(e.src) == sid and e.edge_type == EdgeType.HAS_PROP and int(e.dst) in by_sid and by_sid[int(e.dst)].concept_id
+        )
+        return FrameEntity(concept_id=nd.concept_id, kind=nd.kind, modifiers=int(nd.modifiers), literal_value=nd.literal_value, properties=props)
+
+    th_fe = _to_fe(int(th_edge.dst))
+    q_var = FrameEntity(kind=NodeKind.QUERY_VAR, is_query=True)
+    qf = SemanticFrame(intent=Intent.ASK_WH, predicate="CONCEPT:at_in", arguments=(FrameArgument(EdgeType.THEME, th_fe), FrameArgument(EdgeType.LOCATION, q_var)), source_lang=q.lang, target_lang=q.lang)
+    q_gr = qf.to_bin_graph(max_entity_slots=max_slots, max_frame_depth=max_depth)
+    loc_edge = next((e for e in eg.edges if e.edge_type == EdgeType.LOCATION and int(e.dst) in by_sid), None)
+    if loc_edge is None:
+        loc_edge = next((e for e in eg.edges if e.edge_type not in (EdgeType.NO_EDGE, EdgeType.THEME, EdgeType.HAS_PROP) and int(e.dst) in by_sid), None)
+    af_args = (FrameArgument(EdgeType.THEME, th_fe), FrameArgument(EdgeType.LOCATION, _to_fe(int(loc_edge.dst)))) if loc_edge is not None else (FrameArgument(EdgeType.THEME, th_fe),)
+    af = SemanticFrame(intent=eg.intent, predicate=pred_cid, arguments=af_args, source_lang=q.lang, target_lang=q.lang)
+    return qf, q_gr, af
+
+
+def _build_v4_aux_train_pools(
+    store: MemoryStore,
+    eff: EffectiveConfig,
+    model_cfg: ModelConfig,
+    bundle: CurriculumBundle,
+    *,
+    seed: int,
+) -> tuple[list[CurriculumExample], list[CurriculumExample], list[CurriculumExample], list[CurriculumExample]]:
+    """Build strictly disjoint auxiliary L1/L2/L3 and multi-turn WST/AR training pools."""
+    forbidden_sigs: set[str] = set()
+    forbidden_pairs: set[tuple[str, str]] = set()
+    for sp in (bundle.eval_id, bundle.eval_ood, bundle.calibration):
+        forbidden_sigs.update(sp.signatures)
+        for ex in sp.examples:
+            if ex.signature:
+                forbidden_sigs.add(ex.signature)
+            forbidden_pairs.add((ex.input_text, ex.target_text))
+    reserved_sigs = set(forbidden_sigs) | set(bundle.train.signatures)
+    forbidden_ck: set[tuple[str, str, str]] = (
+        set(bundle.held_out_combo_keys)
+        | set(bundle.eval_id.combo_keys)
+        | set(bundle.eval_ood.combo_keys)
+        | set(bundle.calibration.combo_keys)
+        | set(_extract_split_combo_triples(bundle.eval_ood))
+    )
+
+    aux_seed = int(seed) + 300_000
+    base_gen = make_curriculum_generator(store, eff, model_config=model_cfg, seed=int(seed), distractor_count=0)
+    _, eid_part, ood_part, cal_part = base_gen._partition_combo_universe(int(seed))
+    forbidden_ck.update(sp.combo_key for sp in (*eid_part, *ood_part, *cal_part))
+    cal_ev_sp = base_gen.generate_calibration_split(
+        size=200, seed=int(seed) + 202,
+        exclude_signatures=set(reserved_sigs), exclude_combo_keys=forbidden_ck,
+        include_world_snapshots=DEFAULT_INCLUDE_WORLD_SNAPSHOTS,
+    )
+    forbidden_sigs.update(cal_ev_sp.signatures)
+    reserved_sigs.update(cal_ev_sp.signatures)
+    for ex in cal_ev_sp.examples:
+        if ex.signature:
+            forbidden_sigs.add(ex.signature)
+            reserved_sigs.add(ex.signature)
+        forbidden_pairs.add((ex.input_text, ex.target_text))
+    aux_gen = make_curriculum_generator(store, eff, model_config=model_cfg, seed=aux_seed, distractor_count=0)
+
+    def _keep_aux(items: Sequence[CurriculumExample]) -> list[CurriculumExample]:
+        out: list[CurriculumExample] = []
+        for ex in items:
+            if ex.signature and ex.signature in forbidden_sigs:
+                continue
+            if (ex.input_text, ex.target_text) in forbidden_pairs:
+                continue
+            if ex.combo_key is not None and ex.combo_key in forbidden_ck:
+                continue
+            if (_extract_frame_combo_triples(ex.input_frame) | _extract_frame_combo_triples(ex.target_frame)) & forbidden_ck:
+                continue
+            out.append(ex)
+        return out
+
+    raw_l1, _ = aux_gen.generate_level_1(
+        48, split="train_aux", seed=aux_seed, variation_bounds=None,
+        reserved_signatures=reserved_sigs, forbidden_combo_keys=forbidden_ck,
+    )
+    raw_l2, _, _ = aux_gen.generate_level_2(
+        32, split="train", seed=aux_seed, variation_bounds=None, include_cross_lingual=True,
+        mlc_episode_count=0, reserved_signatures=reserved_sigs, forbidden_combo_keys=forbidden_ck,
+    )
+    raw_l3, _ = aux_gen.generate_level_3(
+        48, split="train_aux", seed=aux_seed, variation_bounds=None, unknown_bounds=None,
+        distractor_count=0, sync_store=None, reserved_signatures=reserved_sigs,
+        forbidden_combo_keys=forbidden_ck, include_world_snapshots=DEFAULT_INCLUDE_WORLD_SNAPSHOTS,
+    )
+    aux_l1, aux_l2, aux_l3 = _keep_aux(raw_l1), _keep_aux(raw_l2), _keep_aux(raw_l3)
+
+    ms, md = int(model_cfg.structure.max_entity_slots), int(model_cfg.structure.max_frame_depth)
+    rz = SurfaceRealizer(store)
+    multiturn_pool: list[CurriculumExample] = []
+    with scoped_store_cache(store):
+        # 8 WST episodes (4 EN, 4 VI) in disjoint seed band s + 200_000 + k.
+        for idx in range(8):
+            lang = Lang.EN if idx % 2 == 0 else Lang.VI
+            w_seed = int(seed) + 200_000 + idx
+            w, wrng = MiniWorld(seed=w_seed, model_config=model_cfg, max_history=64), random.Random(w_seed + 500)
+            rooms, agent = list(w.rooms), w.agents[0]
+            openables = [c for c in w.containers if (ce := w.get_entity(c)) and ce.openable and not ce.is_locked]
+            items = [it for it in w.items if (ie := w.get_entity(it)) and ie.portable and ie.held_by is None and ie.location_id in rooms]
+            ctx_turns: list[ContextTurn] = []
+            tracked = items[0] if items else None
+
+            def _append_frame(fr_obj: SemanticFrame, *, _ct: list[ContextTurn] = ctx_turns, _lg: Lang = lang) -> None:
+                _ct.append(ContextTurn("world", _lg, render_frame(fr_obj, _lg, realizer=rz), fr_obj, fr_obj.to_bin_graph(max_entity_slots=ms, max_frame_depth=md), len(_ct) + 1))
+
+            for step in range(8):
+                rec = None
+                if openables and step % 2 == 0:
+                    ct_id, ce, ae = openables[0], w.get_entity(openables[0]), w.get_entity(agent)
+                    if ce and ae and ce.location_id and ae.location_id != ce.location_id and w.move(ce.location_id, agent_id=agent).accepted:
+                        rec = w.history[-1]
+                    elif ce is not None and (w.close_container(ct_id, agent_id=agent) if ce.is_open else w.open_container(ct_id, agent_id=agent)).accepted:
+                        rec = w.history[-1]
+                elif tracked is not None:
+                    ie, ae = w.get_entity(tracked), w.get_entity(agent)
+                    if ie and ie.held_by == agent and ae and ae.location_id:
+                        dest = wrng.choice([r for r in rooms if r != ae.location_id] or rooms)
+                        if w.move(dest, agent_id=agent).accepted and (fm := w.event_to_frame(w.history[-1], source_lang=lang, target_lang=lang)):
+                            _append_frame(fm)
+                        if w.put(tracked, dest, agent_id=agent).accepted:
+                            rec = w.history[-1]
+                    elif ie and ae and ie.location_id in rooms:
+                        if ae.location_id != ie.location_id and w.move(ie.location_id, agent_id=agent).accepted:
+                            if fm := w.event_to_frame(w.history[-1], source_lang=lang, target_lang=lang):
+                                _append_frame(fm)
+                        if w.take(tracked, agent_id=agent).accepted:
+                            rec = w.history[-1]
+                if rec is None:
+                    cur = (ae.location_id if (ae := w.get_entity(agent)) else None) or rooms[0]
+                    if w.move(next((r for r in rooms if r != cur), rooms[0]), agent_id=agent).accepted:
+                        rec = w.history[-1]
+                if rec is not None and (fr := w.event_to_frame(rec, source_lang=lang, target_lang=lang)):
+                    _append_frame(fr)
+            if not ctx_turns:
+                continue
+            qe = tracked if (tracked and w.query_location(tracked).known) else agent
+            ch = w.query_location(qe, transitive=True)
+            qf = w.query_to_frame(qe, "LOCATION", source_lang=lang, target_lang=lang)
+            af = w.answer_to_frame(ch, source_lang=lang, target_lang=lang)
+            if (_extract_frame_combo_triples(qf) | _extract_frame_combo_triples(af)) & forbidden_ck:
+                continue
+            q_gr = qf.to_bin_graph(max_entity_slots=ms, max_frame_depth=md)
+            a_gr = af.to_bin_graph(max_entity_slots=ms, max_frame_depth=md)
+            multiturn_pool.append(CurriculumExample(
+                example_id=f"aux_wst_{idx:02d}_{lang.name.lower()}", split="train_aux", level=3, task_type="aux_wst",
+                input_lang=lang, target_lang=lang, direction=f"{lang.name}->{lang.name}",
+                input_text=render_frame(qf, lang, realizer=rz), target_text=render_frame(af, lang, realizer=rz),
+                input_frame=qf, target_frame=af, input_graph=q_gr, target_graph=a_gr,
+                surface_frame=qf, surface_graph=q_gr, construction_id="",
+                context_turns=tuple(ctx_turns), signature=f"AUX_WST|{w_seed}|{lang.name}",
+                hop_chain=None, hop_depth=1, is_unknown=False,
+            ))
+
+        # 6 associative recall episodes (3 EN, 3 VI; 12/20/32 turns) in disjoint seed band s + 100_000 + k.
+        turn_cycle = (12, 20, 32)
+        for k in range(6):
+            lang = Lang.EN if k % 2 == 0 else Lang.VI
+            nt = turn_cycle[(k // 2) % len(turn_cycle)]
+            ep_seed = int(seed) + 100_000 + k
+            ep = generate_associative_recall_episode(
+                num_turns=nt, num_queries=6, lang=lang, seed=ep_seed,
+                include_world_snapshots=DEFAULT_INCLUDE_WORLD_SNAPSHOTS,
+                store=store, model_config=model_cfg, allow_short_debug=True,
+            )
+            for qi, q in enumerate(ep.queries):
+                ctx_q = tuple(t.to_context_turn() for t in ep.turns if t.tick <= q.query_tick)
+                if not ctx_q:
+                    continue
+                built = _frames_from_recall_query(q, max_slots=ms, max_depth=md)
+                if built is None:
+                    continue
+                qf, q_gr, af = built
+                if (_extract_frame_combo_triples(qf) | _extract_frame_combo_triples(af)) & forbidden_ck:
+                    continue
+                multiturn_pool.append(CurriculumExample(
+                    example_id=f"aux_ar_{k:02d}_{qi:02d}_{q.lang.name.lower()}", split="train_aux", level=3, task_type="aux_ar",
+                    input_lang=q.lang, target_lang=q.lang, direction=f"{q.lang.name}->{q.lang.name}",
+                    input_text=q.text, target_text=q.expected_text,
+                    input_frame=qf, target_frame=af, input_graph=q_gr, target_graph=q.expected_graph,
+                    surface_frame=qf, surface_graph=q_gr, construction_id="",
+                    context_turns=ctx_q, signature=f"AUX_AR|{ep_seed}|{qi}|{q.lang.name}",
+                    hop_chain=None, hop_depth=1, is_unknown=False,
+                ))
+    return aux_l1, aux_l2, aux_l3, multiturn_pool
 
 
 def _make_g3_verifier_datasets(
@@ -567,14 +780,19 @@ def _run_training(args: argparse.Namespace, console: Console) -> int:
     configure_torch_runtime(eff)
     device = torch.device(eff.device)
     model = build_variant_model(eff, use_mup=use_mup, d_base=d_base)
+    delta_alpha_bias = None if args.delta_alpha_bias is None else require_finite_float(args.delta_alpha_bias, "delta_alpha_bias")
+    if resume_ckpt is None and delta_alpha_bias is not None and getattr(model, "delta_memory", None) is not None:
+        with torch.no_grad():
+            model.delta_memory.w_alpha.bias.fill_(delta_alpha_bias)  # type: ignore[union-attr]
     mup_scale = apply_mup_logit_scale(model, use_mup=use_mup, d_base=d_base, d_model=eff.preset.d_model)
     p_counts = count_parameters(model)
     run_paths = create_run_dir(runs_root, eff, tag=args.tag or ("smoke" if args.smoke else None), repo_root=res.repo_root)
-    _atomic_write_yaml(run_paths.config_file, {**eff.to_dict(), "use_mup": use_mup, "d_base": d_base, "mup_logit_scale": mup_scale})
+    _atomic_write_yaml(run_paths.config_file, {**eff.to_dict(), "use_mup": use_mup, "d_base": d_base, "mup_logit_scale": mup_scale, "delta_alpha_bias": delta_alpha_bias})
     append_jsonl(run_paths.metrics_file, {
         "event": "run_start", "run_id": run_paths.run_id, "preset": eff.preset_name, "variant": eff.variant_name,
         "device": eff.device, "params_total": p_counts["total"], "use_mup": use_mup, "d_base": d_base,
         "mup_logit_scale": mup_scale, "width_mult": mup_width_mult(eff.preset.d_model, d_base),
+        "delta_alpha_bias": delta_alpha_bias,
         "ver_n": ver_n_cfg, "ver_cal_n": ver_cal_n_cfg,
         "stages": stages, "stage_steps": stage_steps, "ablations": res.ablations_applied, "resumed_from": args.resume,
     })
@@ -602,6 +820,13 @@ def _run_training(args: argparse.Namespace, console: Console) -> int:
                 append_jsonl(run_paths.metrics_file, {"event": "resumed", "path": resume_ckpt.path, "global_step": trainer.global_step, "stage": resumed_stage, "completed_stages": completed_stages, "conformal_q_hat": conformal_q_hat, "intent_q_hat": intent_q_hat, "verifier_temperature": list(verifier_temperature) if verifier_temperature is not None else None, "use_mup": use_mup, "d_base": d_base})
 
             bundle = _build_curriculum_bundle(store, eff, model_cfg, smoke=bool(args.smoke), distractors=distractors)
+            aux_l1, aux_l2, aux_l3, multiturn_qa_pool = (
+                ([], [], [], [])
+                if args.smoke
+                else _build_v4_aux_train_pools(store, eff, model_cfg, bundle, seed=eff.runtime.seed)
+            )
+            if multiturn_qa_pool:
+                rng.shuffle(multiturn_qa_pool)
             collator = SurfaceBatchCollator(store, eff, model=model)
             tr_by_lv: dict[int, list[CurriculumExample]] = {0: [], 1: [], 2: [], 3: []}
             for ex in bundle.train.examples:
@@ -609,6 +834,7 @@ def _run_training(args: argparse.Namespace, console: Console) -> int:
             mlc_queries = [q for ep in bundle.train.mlc_episodes for q in ep.query_examples]
             mlc_ep_by_id = {q.example_id: ep for ep in bundle.train.mlc_episodes for q in ep.query_examples}
             held_out_ck = frozenset(bundle.held_out_combo_keys)
+            cached_ver_ds: list[VerifierExample] | None = None
             cached_ver_cal_ds: list[VerifierExample] | None = None
             raw_best_st = str(resume_ckpt.metadata.get("best_ckpt_stage", "")).strip().upper() if resume_ckpt is not None else ""
             best_ckpt_stage = raw_best_st if raw_best_st in STAGE_ORDER else (resumed_stage if resumed_stage in STAGE_ORDER else "")
@@ -630,7 +856,7 @@ def _run_training(args: argparse.Namespace, console: Console) -> int:
                 picks = _pick_examples(pool, step_i)
                 return _ensure_fallback_facts(collator.collate_curriculum(picks), store, collator)
 
-            def _step_with_mlc_overlay(pool: Sequence[CurriculumExample], step_i: int, fk: Mapping[str, Any]) -> Any:
+            def _step_with_mlc_overlay(pool: Sequence[CurriculumExample], step_i: int, fk: Mapping[str, Any], *, stage_multihop: bool = False) -> Any:
                 picks = _pick_examples(pool, step_i)
                 eps: list[Any] = []
                 seen_ep: set[str] = set()
@@ -640,15 +866,31 @@ def _run_training(args: argparse.Namespace, console: Console) -> int:
                         seen_ep.add(ep.episode_id)
                         eps.append(ep)
                 if not eps:
-                    b = _ensure_fallback_facts(collator.collate_curriculum(picks), store, collator)
+                    b = _ensure_fallback_facts(collator.collate_curriculum(picks, stage_multihop=stage_multihop), store, collator)
                     return trainer.train_step(b, loss_fn=lambda m, bt, w, _fk=fk: _compute_batch_loss(m, bt, w, store=store, eff=eff, forward_kwargs=_fk), step_cbp=False)
                 with temporary_store_overlay(store) as ov_store:
                     for ep in eps:
                         ep.register_in_store(ov_store, status="VERIFIED")
                     ov_store.invalidate_graph_cache()
                     clear_store_cache(ov_store)
-                    b = _ensure_fallback_facts(collator.collate_curriculum(picks), ov_store, collator)
+                    b = _ensure_fallback_facts(collator.collate_curriculum(picks, stage_multihop=stage_multihop), ov_store, collator)
                     return trainer.train_step(b, loss_fn=lambda m, bt, w, _fk=fk, _st=ov_store: _compute_batch_loss(m, bt, w, store=_st, eff=eff, forward_kwargs=_fk), step_cbp=False)
+
+            def _step_multiturn_qa(step_i: int, cursor: int, fk: Mapping[str, Any]) -> Any:
+                mt_bs = min(8, batch_size, len(multiturn_qa_pool))
+                mt_picks = [multiturn_qa_pool[(cursor * mt_bs + j) % len(multiturn_qa_pool)] for j in range(mt_bs)]
+                mt_batch = collator.collate_curriculum(mt_picks, retrieve_facts=False, include_constructions=False, max_facts=0, max_ep_concepts=64)
+                mt_fk = {**fk, "enable_delta_update": True}
+
+                def _mt_loss(m: Any, bt: Mapping[str, Any], w: Any) -> Any:
+                    mt_ctx = _build_multiturn_context(
+                        m, collator, None, step_idx=step_i, batch_size=int(bt["num_examples"]),
+                        window_turns=win_turns, device=device, examples=mt_picks,
+                        grad_last_turns=4, max_window_override=8, cbp=trainer.cbp,
+                    )
+                    return _compute_batch_loss(m, bt, w, store=store, eff=eff, forward_kwargs=mt_fk, multiturn_ctx=mt_ctx)
+
+                return trainer.train_step(mt_batch, loss_fn=_mt_loss, step_cbp=False)
 
             def _mark_done(st_name: str) -> None:
                 if st_name not in completed_stages:
@@ -661,6 +903,7 @@ def _run_training(args: argparse.Namespace, console: Console) -> int:
                 store=store, model_config=model_cfg, allow_short_debug=bool(args.smoke),
             ) if any(s in stages for s in ("G3", "G4")) else None
             win_turns = int(eff.memory.local_window_turns)
+            use_staged_mh = bool(getattr(model, "use_active_retrieval", False) and getattr(model, "use_adaptive_recurrence", False))
 
             for stage in stages:
                 n_steps = stage_steps[stage]
@@ -671,8 +914,8 @@ def _run_training(args: argparse.Namespace, console: Console) -> int:
                 done_in_stage = int(raw_done) if (isinstance(raw_done, int) and not isinstance(raw_done, bool) and raw_done >= 0) else 0
                 start_idx = (done_in_stage + 1) if (resuming_here and 0 < done_in_stage < n_steps) else 1
                 if stage != "G4":
-                    # Restore base lr_scale=1.0 (handles resuming from a G4 checkpoint with lr_scale < 1).
-                    trainer._apply_lr_scale_to_optimizer(1.0)
+                    # Restore base lr_scale (0.5x in G3 calibration, 1.0x in G0-G2).
+                    trainer._apply_lr_scale_to_optimizer(0.5 if stage == "G3" else 1.0)
                 warmup_ov = 0 if (pending_resume is not None or n_steps <= 4) else min(eff.training.warmup_steps, max(1, n_steps // 5))
                 trainer.scheduler = WSDScheduler.from_config(trainer.optimizer, trainer.cfg, total_steps=n_steps, warmup_override=warmup_ov)
                 if resuming_here and pending_resume is not None and pending_resume.scheduler_state_dict is not None:
@@ -707,7 +950,7 @@ def _run_training(args: argparse.Namespace, console: Console) -> int:
                 elif stage == "G1":
                     r_g1 = min(4, int(eff.hardware.r_max_eval))
                     fwd_kw = {"fixed_steps": r_g1, "enable_halting": False, "enable_delta_update": False}
-                    pool = list(tr_by_lv[0] + tr_by_lv[1]) or list(bundle.train.examples)
+                    pool = list(tr_by_lv[0] + tr_by_lv[1] + aux_l1) or list(bundle.train.examples)
                     rng.shuffle(pool)
                     losses_s, wrote_mid_stable = [], False
                     for idx in range(start_idx, n_steps + 1):
@@ -737,11 +980,16 @@ def _run_training(args: argparse.Namespace, console: Console) -> int:
                 elif stage == "G2":
                     # Full configured step budget — NO premature early-stopping while waiting for L2/L3 grokking.
                     fwd_kw = {"fixed_steps": None, "tbptt_steps_override": int(eff.reasoning.tbptt_steps), "enable_halting": False, "enable_delta_update": False}
-                    pool = list(tr_by_lv[0] + tr_by_lv[1] + tr_by_lv[2] + mlc_queries + tr_by_lv[3]) or list(bundle.train.examples)
+                    pool = list(tr_by_lv[0] + tr_by_lv[1] + tr_by_lv[2] + aux_l1 + aux_l2 + aux_l3 + mlc_queries + tr_by_lv[3]) or list(bundle.train.examples)
                     rng.shuffle(pool)
                     losses_s, step_hist, wrote_mid_stable = [], {}, False
+                    mt_cursor_g2 = 0
                     for idx in range(start_idx, n_steps + 1):
-                        sm = _step_with_mlc_overlay(pool, idx - 1, fwd_kw)
+                        if not args.smoke and multiturn_qa_pool and idx % 4 == 0:
+                            sm = _step_multiturn_qa(idx, mt_cursor_g2, fwd_kw)
+                            mt_cursor_g2 += 1
+                        else:
+                            sm = _step_with_mlc_overlay(pool, idx - 1, fwd_kw, stage_multihop=use_staged_mh)
                         if not sm.skipped_non_finite and math.isfinite(sm.total_loss):
                             losses_s.append(sm.total_loss)
                         if sm.steps_run is not None:
@@ -776,22 +1024,28 @@ def _run_training(args: argparse.Namespace, console: Console) -> int:
                         store, model_cfg, seed=eff.runtime.seed, ver_n=ver_n_cfg, ver_cal_n=ver_cal_n_cfg,
                         held_out_combo_keys=held_out_ck, console=console,
                     )
+                    cached_ver_ds = ver_ds
                     cached_ver_cal_ds = ver_cal_ds
                     ver_chunks = _chunk_examples(ver_ds, batch_size)
-                    pool = list(bundle.train.examples)
+                    pool = list(bundle.train.examples) + aux_l1 + aux_l2 + aux_l3
                     rng.shuffle(pool)
                     fwd_kw = {"fixed_steps": None, "tbptt_steps_override": int(eff.reasoning.tbptt_steps), "enable_halting": False, "enable_delta_update": True}
                     losses_s, delta_norms, wrote_mid_stable = [], [], False
                     stable_q_hat: float | None = None
+                    mt_cursor_g3 = 0
                     for idx in range(start_idx, n_steps + 1):
-                        if idx % 2 == 0 and ver_chunks:
-                            cur_picks: list[CurriculumExample] | None = None
-                            batch_cur = collator.collate_verifier(ver_chunks[(idx // 2) % len(ver_chunks)], include_constructions=True)
+                        if not args.smoke and multiturn_qa_pool and idx % 2 == 1 and idx % 6 == 5:
+                            sm = _step_multiturn_qa(idx, mt_cursor_g3, fwd_kw)
+                            mt_cursor_g3 += 1
                         else:
-                            cur_picks = _pick_examples(pool, idx - 1)
-                            batch_cur = _ensure_fallback_facts(collator.collate_curriculum(cur_picks), store, collator)
-                        mt_ctx = _build_multiturn_context(model, collator, recall_ep, step_idx=idx, batch_size=int(batch_cur["num_examples"]), window_turns=win_turns, device=device, examples=cur_picks)
-                        sm = trainer.train_step(batch_cur, loss_fn=lambda m, b, w, fk=fwd_kw, mt=mt_ctx: _compute_batch_loss(m, b, w, store=store, eff=eff, forward_kwargs=fk, multiturn_ctx=mt), step_cbp=False)
+                            if idx % 2 == 0 and ver_chunks:
+                                cur_picks: list[CurriculumExample] | None = None
+                                batch_cur = collator.collate_verifier(ver_chunks[(idx // 2) % len(ver_chunks)], include_constructions=True)
+                            else:
+                                cur_picks = _pick_examples(pool, idx - 1)
+                                batch_cur = _ensure_fallback_facts(collator.collate_curriculum(cur_picks, stage_multihop=use_staged_mh), store, collator)
+                            mt_ctx = _build_multiturn_context(model, collator, recall_ep, step_idx=idx, batch_size=int(batch_cur["num_examples"]), window_turns=win_turns, device=device, examples=cur_picks)
+                            sm = trainer.train_step(batch_cur, loss_fn=lambda m, b, w, fk=fwd_kw, mt=mt_ctx: _compute_batch_loss(m, b, w, store=store, eff=eff, forward_kwargs=fk, multiturn_ctx=mt), step_cbp=False)
                         if not sm.skipped_non_finite and math.isfinite(sm.total_loss):
                             losses_s.append(sm.total_loss)
                         if sm.delta_state_norm is not None:
@@ -835,6 +1089,31 @@ def _run_training(args: argparse.Namespace, console: Console) -> int:
                     replay_mgr = PrioritizedReplayManager(store, eff)
                     pool = list(bundle.train.examples)
                     seed_n = min(len(pool), 6 if args.smoke else 24)
+                    if cached_ver_ds is None:
+                        cached_ver_ds, cached_ver_cal_ds = _make_g3_verifier_datasets(
+                            store, model_cfg, seed=eff.runtime.seed, ver_n=ver_n_cfg, ver_cal_n=ver_cal_n_cfg,
+                            held_out_combo_keys=held_out_ck, console=console,
+                        )
+                    g4_ver_chunks = _chunk_examples(cached_ver_ds, batch_size) if cached_ver_ds else []
+                    g4_der_steps = min(4, int(eff.hardware.r_max_train))
+                    by_lv_idx: dict[int, list[int]] = {}
+                    for pi_lv, p_ex in enumerate(pool):
+                        by_lv_idx.setdefault(int(p_ex.level), []).append(pi_lv)
+                    lv_keys = sorted(by_lv_idx)
+                    lv_pos = dict.fromkeys(lv_keys, 0)
+                    seed_indices: list[int] = []
+                    while len(seed_indices) < seed_n:
+                        progressed = False
+                        for lk in lv_keys:
+                            if len(seed_indices) >= seed_n:
+                                break
+                            lst_k = by_lv_idx[lk]
+                            if lv_pos[lk] < len(lst_k):
+                                seed_indices.append(lst_k[lv_pos[lk]])
+                                lv_pos[lk] += 1
+                                progressed = True
+                        if not progressed:
+                            break
                     inserted_replay_ids: list[int] = []
                     inserted_correction_ids: list[int] = []
                     g4_run_tag = str(run_paths.run_id)
@@ -848,14 +1127,15 @@ def _run_training(args: argparse.Namespace, console: Console) -> int:
                             model.eval()
                             try:
                                 with ctx_m:
-                                    for ri in range(seed_n):
+                                    for s_ord, ri in enumerate(seed_indices):
                                         ex = pool[ri]
                                         sb_one = _ensure_fallback_facts(collator.collate_curriculum([ex]), store, collator)
                                         me_o, em_o = encode_batch_facts(model, sb_one, device=device)
-                                        t_out = model(sb_one["surf_bytes"].to(device), sb_one["surf_mask"].to(device), sb_one["cand_closed_ids"].to(device), sb_one["cand_concept_vecs"].to(device), cand_mask=sb_one["cand_mask"].to(device), m_ext=me_o, ext_mask=em_o, dec_input_ids=sb_one["dec_input_ids"].to(device), grammar_phases=sb_one["grammar_phases"], enable_halting=False, enable_delta_update=True)
+                                        ep_o = {k: sb_one[k].to(device) for k in ("ep_concept_vecs", "ep_concept_mask") if sb_one.get(k) is not None}
+                                        t_out = model(sb_one["surf_bytes"].to(device), sb_one["surf_mask"].to(device), sb_one["cand_closed_ids"].to(device), sb_one["cand_concept_vecs"].to(device), cand_mask=sb_one["cand_mask"].to(device), m_ext=me_o, ext_mask=em_o, dec_input_ids=sb_one["dec_input_ids"].to(device), grammar_phases=sb_one["grammar_phases"], fixed_steps=g4_der_steps, enable_halting=False, enable_delta_update=True, **ep_o)
                                         t_log = t_out.intent_logits[0].detach().cpu()
-                                        bucket = ("new", "mini_world", "review")[ri % 3]
-                                        if ri == 1:
+                                        bucket = ("new", "mini_world", "review")[s_ord % 3]
+                                        if s_ord == 1:
                                             corr_id, r_rec = replay_mgr.record_correction(ex.target_lang.name if ex.target_lang in (Lang.EN, Lang.VI) else "EN", ex.input_text, ex.target_text, payload={"pool_idx": ri, "synthetic_g4": True, "run_id": g4_run_tag}, level=int(ex.level), teacher_logits=t_log)
                                             inserted_correction_ids.append(int(corr_id))
                                         else:
@@ -869,7 +1149,8 @@ def _run_training(args: argparse.Namespace, console: Console) -> int:
                             _pool: list[CurriculumExample] = pool, _sbase: int = step_base, _ntot: int = n_steps,
                             _box: list[dict[str, Any] | None] = g4_stable_box, _cq: float | None = conformal_q_hat,
                             _iq: float | None = intent_q_hat, _vt: tuple[float, float, float] | None = verifier_temperature,
-                            _rtag: str = g4_run_tag,
+                            _rtag: str = g4_run_tag, _vchunks: list[list[VerifierExample]] = g4_ver_chunks,
+                            _der_steps: int = g4_der_steps,
                         ) -> dict[str, Any]:
                             if step_idx >= 2 and _box[0] is None and trainer.scheduler is not None and trainer.scheduler.is_stable_end:
                                 _box[0] = _snapshot_unified_payload(
@@ -882,8 +1163,12 @@ def _run_training(args: argparse.Namespace, console: Console) -> int:
                                     **ckpt_ver_kw,
                                 )
                             abs_step = _sbase + step_idx
-                            cur_picks = _pick_examples(_pool, abs_step - 1)
-                            cur = _ensure_fallback_facts(collator.collate_curriculum(cur_picks), store, collator)
+                            if abs_step % 4 == 0 and _vchunks:
+                                cur_picks: list[CurriculumExample] | None = None
+                                cur = collator.collate_verifier(_vchunks[(abs_step // 4) % len(_vchunks)], include_constructions=True)
+                            else:
+                                cur_picks = _pick_examples(_pool, abs_step - 1)
+                                cur = _ensure_fallback_facts(collator.collate_curriculum(cur_picks, stage_multihop=use_staged_mh), store, collator)
                             der_pair: tuple[dict[str, Any], torch.Tensor] | None = None
                             if recs:
                                 valid_r = [
@@ -897,6 +1182,7 @@ def _run_training(args: argparse.Namespace, console: Console) -> int:
                                 ]
                                 if valid_r:
                                     rb = _ensure_fallback_facts(collator.collate_curriculum([_pool[i] for i, _ in valid_r]), store, collator)
+                                    rb["teacher_fixed_steps"] = _der_steps
                                     tl = torch.stack([torch.as_tensor(t, dtype=torch.float32) for _, t in valid_r], dim=0)
                                     der_pair = (rb, tl)
                             jp = _collate_jepa_pair(collator, recall_ep, step_idx=abs_step, batch_size=batch_size)

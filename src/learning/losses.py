@@ -75,11 +75,16 @@ def _zero_loss(ref: torch.Tensor | None = None, *, device: torch.device | None =
 
 def _masked_ce(
     logits: torch.Tensor, targets: torch.Tensor, *, mask: torch.Tensor | None = None,
-    ignore_index: int = -100, label_smoothing: float = 0.0,
+    ignore_index: int = -100, label_smoothing: float = 0.0, weight: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Row-masked float32 CE preserving ``-inf`` class masks on valid rows, NaN-free on invalid rows."""
     ls_f = require_finite_float(label_smoothing, "label_smoothing", minimum=0.0, maximum=1.0, exclusive_max=True)
     lead, num_c, dev = tuple(logits.shape[:-1]), int(logits.shape[-1]), logits.device
+    w_t = None
+    if weight is not None:
+        w_t = weight.to(device=dev, dtype=torch.float32)
+        if tuple(w_t.shape) != (num_c,):
+            raise ValueError(f"weight expected shape {(num_c,)}, got {tuple(w_t.shape)}")
     t = targets.to(device=dev, dtype=torch.long)
     if tuple(t.shape) != lead:
         raise ValueError(f"targets expected shape {lead}, got {tuple(t.shape)}")
@@ -93,8 +98,13 @@ def _masked_ce(
     flat_l, flat_v = logits.float().reshape(-1, num_c), valid.reshape(-1)
     safe_l = torch.where(flat_v.unsqueeze(-1), flat_l, torch.zeros_like(flat_l))
     safe_t = torch.where(flat_v, t.reshape(-1), torch.zeros_like(t.reshape(-1)))
-    per = F.cross_entropy(safe_l, safe_t, reduction="none", label_smoothing=ls_f)
-    return torch.where(flat_v, per, torch.zeros_like(per)).sum() / flat_v.float().sum().clamp_min(1.0)
+    per = F.cross_entropy(safe_l, safe_t, weight=w_t, reduction="none", label_smoothing=ls_f)
+    denom = (
+        torch.where(flat_v, w_t.gather(0, safe_t), torch.zeros_like(per)).sum().clamp_min(1e-8)
+        if w_t is not None
+        else flat_v.float().sum().clamp_min(1.0)
+    )
+    return torch.where(flat_v, per, torch.zeros_like(per)).sum() / denom
 
 
 def _masked_bce(
@@ -208,6 +218,8 @@ def _structured_graph_loss(
     coda_out: CodaOutput | None = None, label_smoothing: float | None = None,
     ignore_index: int = -100, cfg: EffectiveConfig | TrainingConfig | None = None,
     component_weights: Mapping[str, float] | None = None, eps: float = 1e-8,
+    mask_edge_diagonal: bool = False, edge_no_edge_weight: float | None = None,
+    node_mod_pos_weight: float | torch.Tensor | None = None,
 ) -> StructuredGraphLossOutput:
     if coda_out is not None:
         intent_logits = coda_out.intent_logits if intent_logits is None else intent_logits
@@ -221,6 +233,9 @@ def _structured_graph_loss(
     ls_raw = (tr.label_smoothing if tr is not None else 0.0) if label_smoothing is None else label_smoothing
     ls = require_finite_float(ls_raw, "label_smoothing", minimum=0.0, maximum=1.0, exclusive_max=True)
     eps_f = require_finite_float(eps, "eps", minimum=0.0, exclusive_min=True)
+    enw = None if edge_no_edge_weight is None else require_finite_float(edge_no_edge_weight, "edge_no_edge_weight", minimum=0.0, exclusive_min=True)
+    if node_mod_pos_weight is not None and not isinstance(node_mod_pos_weight, torch.Tensor):
+        require_finite_float(node_mod_pos_weight, "node_mod_pos_weight", minimum=0.0)
     ref = next((x for x in (intent_logits, node_kind_logits, edge_logits, node_mod_logits, query_slot_logits, probs_combined) if x is not None), None)
     cw = {k: require_finite_float(v, f"component_weights[{k!r}]", minimum=0.0) for k, v in component_weights.items()} if component_weights is not None else {}
 
@@ -230,12 +245,24 @@ def _structured_graph_loss(
         l_nk = _masked_ce(node_kind_logits, node_kind_targets, mask=node_mask, ignore_index=ignore_index, label_smoothing=ls) if (node_kind_logits is not None and node_kind_targets is not None) else z
         if edge_logits is not None and edge_targets is not None:
             nm_e = as_bool_mask(node_mask, (edge_logits.shape[0], edge_logits.shape[1]), edge_logits.device, "node_mask")
-            l_edge = _masked_ce(edge_logits, edge_targets, mask=None if nm_e is None else (nm_e[:, :, None] & nm_e[:, None, :]), ignore_index=ignore_index, label_smoothing=ls)
+            edge_mask = None if nm_e is None else (nm_e[:, :, None] & nm_e[:, None, :])
+            if mask_edge_diagonal:
+                m_sz = int(edge_logits.shape[1])
+                off_diag = ~torch.eye(m_sz, dtype=torch.bool, device=edge_logits.device).unsqueeze(0)
+                edge_mask = off_diag.expand(edge_logits.shape[0], m_sz, m_sz) if edge_mask is None else (edge_mask & off_diag)
+            ew: torch.Tensor | None = None
+            if enw is not None:
+                num_ec = int(edge_logits.shape[-1])
+                ew = torch.ones((num_ec,), device=edge_logits.device, dtype=torch.float32)
+                if num_ec > 0:
+                    ew[0] = enw
+            l_edge = _masked_ce(edge_logits, edge_targets, mask=edge_mask, ignore_index=ignore_index, label_smoothing=ls, weight=ew)
         else:
             l_edge = z
         if node_mod_logits is not None and node_mod_targets is not None:
             nm_m = as_bool_mask(node_mask, (node_mod_logits.shape[0], node_mod_logits.shape[1]), node_mod_logits.device, "node_mask")
-            l_mod = _masked_bce(node_mod_logits, node_mod_targets, mask=None if nm_m is None else nm_m.unsqueeze(-1).expand_as(node_mod_logits))
+            mod_pw = None if node_mod_pos_weight is None else torch.as_tensor(node_mod_pos_weight, device=node_mod_logits.device, dtype=torch.float32)
+            l_mod = _masked_bce(node_mod_logits, node_mod_targets, mask=None if nm_m is None else nm_m.unsqueeze(-1).expand_as(node_mod_logits), pos_weight=mod_pw)
         else:
             l_mod = z
         l_qs = _masked_bce(query_slot_logits, query_slot_targets, mask=node_mask) if (query_slot_logits is not None and query_slot_targets is not None) else z
@@ -269,6 +296,8 @@ def parse_loss(
     coda_out: CodaOutput | None = None, label_smoothing: float | None = None,
     ignore_index: int = -100, cfg: EffectiveConfig | TrainingConfig | None = None,
     component_weights: Mapping[str, float] | None = None, eps: float = 1e-8,
+    mask_edge_diagonal: bool = False, edge_no_edge_weight: float | None = None,
+    node_mod_pos_weight: float | torch.Tensor | None = None,
 ) -> StructuredGraphLossOutput:
     """Supervised surface-to-``BinGraph`` parse loss (`§4.4(1)`)."""
     return _structured_graph_loss(
@@ -279,6 +308,8 @@ def parse_loss(
         probs_combined=probs_combined, pointer_targets=pointer_targets, pointer_mask=pointer_mask,
         coda_out=coda_out, label_smoothing=label_smoothing, ignore_index=ignore_index,
         cfg=cfg, component_weights=component_weights, eps=eps,
+        mask_edge_diagonal=mask_edge_diagonal, edge_no_edge_weight=edge_no_edge_weight,
+        node_mod_pos_weight=node_mod_pos_weight,
     )
 
 
@@ -293,6 +324,8 @@ def reason_loss(
     coda_out: CodaOutput | None = None, label_smoothing: float | None = None,
     ignore_index: int = -100, cfg: EffectiveConfig | TrainingConfig | None = None,
     component_weights: Mapping[str, float] | None = None, eps: float = 1e-8,
+    mask_edge_diagonal: bool = False, edge_no_edge_weight: float | None = None,
+    node_mod_pos_weight: float | torch.Tensor | None = None,
 ) -> StructuredGraphLossOutput:
     """Supervised answer-graph / Pointer-Generator reasoning loss (`§4.4(1)`)."""
     return _structured_graph_loss(
@@ -303,6 +336,8 @@ def reason_loss(
         probs_combined=probs_combined, pointer_targets=pointer_targets, pointer_mask=pointer_mask,
         coda_out=coda_out, label_smoothing=label_smoothing, ignore_index=ignore_index,
         cfg=cfg, component_weights=component_weights, eps=eps,
+        mask_edge_diagonal=mask_edge_diagonal, edge_no_edge_weight=edge_no_edge_weight,
+        node_mod_pos_weight=node_mod_pos_weight,
     )
 
 
@@ -493,8 +528,21 @@ def active_retrieval_loss(
         pw = None if pos_weight is None else torch.as_tensor(pos_weight, device=dev, dtype=torch.float32)
         g_loss = _masked_bce(gl, gt, mask=sm, pos_weight=pw)
         pos_mask = (gt > 0.5) if sm is None else (sm & (gt > 0.5))
-        s_loss = _masked_ce(slot_logits, slot_targets, mask=pos_mask, ignore_index=ignore_index) if (slot_logits is not None and slot_targets is not None) else _zero_loss(slot_logits if slot_logits is not None else gl)
-        r_loss = _masked_ce(rel_logits, rel_targets, mask=pos_mask, ignore_index=ignore_index) if (rel_logits is not None and rel_targets is not None) else _zero_loss(rel_logits if rel_logits is not None else gl)
+
+        def _finite_tgt_mask(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+            num_c = int(logits.shape[-1])
+            if num_c <= 0 or not bool(pos_mask.any().item()):
+                return pos_mask
+            tl = targets.to(device=logits.device, dtype=torch.long)
+            if tuple(tl.shape) != tuple(logits.shape[:-1]):
+                return pos_mask
+            in_rng = tl.ne(ignore_index) & (tl >= 0) & (tl < num_c)
+            safe_i = torch.where(in_rng, tl, torch.zeros_like(tl))
+            tgt_fin = torch.isfinite(logits).gather(-1, safe_i.unsqueeze(-1)).squeeze(-1)
+            return pos_mask.to(device=logits.device) & ((~in_rng) | tgt_fin)
+
+        s_loss = _masked_ce(slot_logits, slot_targets, mask=_finite_tgt_mask(slot_logits, slot_targets), ignore_index=ignore_index) if (slot_logits is not None and slot_targets is not None) else _zero_loss(slot_logits if slot_logits is not None else gl)
+        r_loss = _masked_ce(rel_logits, rel_targets, mask=_finite_tgt_mask(rel_logits, rel_targets), ignore_index=ignore_index) if (rel_logits is not None and rel_targets is not None) else _zero_loss(rel_logits if rel_logits is not None else gl)
         return ActiveRetrievalLossOutput(g_loss + sw * s_loss + rw * r_loss, g_loss, s_loss, r_loss, int(pos_mask.sum().item()))
 
 

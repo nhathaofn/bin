@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import math
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -25,6 +26,7 @@ from src.core import prelude as _P
 from src.core import reasoning_core as _R
 from src.core import working_memory as _W
 from src.env.interface import Action, BrainInterface, Feedback, Observation
+from src.env.world.ontology import _NUMERAL_CONCEPT_TO_INT
 from src.learning.calibration import apply_temperature_scaling
 from src.representation import graph as _G
 from src.representation import oov as _O
@@ -33,6 +35,7 @@ from src.representation.frames import SemanticFrame
 from src.representation.realizer import SurfaceRealizer
 from src.representation.surface_common import (
     ParticleHint,
+    is_punct_token,
     is_query_entity,
     parse_construction_row,
     scoped_store_cache,
@@ -57,6 +60,7 @@ _KIND_ONTO_ALLOW: dict[_G.NodeKind, frozenset[str]] = {
     _G.NodeKind.QUANTITY: frozenset({"QUANTITY"}),
 }
 _NON_ENTITY_ONTO: frozenset[str] = frozenset({"FUNCTION", "PROPERTY", "COLOR", "SIZE", "EVENT", "RELATION", "QUANTITY"})
+_NUM_LITERAL_RE = re.compile(r"-?\d+(?:\.\d+)?")
 
 
 def _validate_verifier_temperature(temp: Sequence[float] | None) -> tuple[float, float, float] | None:
@@ -304,6 +308,30 @@ class BinCoreModel(nn.Module):
         g_on, ones = torch.is_grad_enabled(), torch.ones((bsz, 1, 1), device=dev, dtype=torch.float32)
         return _R.ReasoningOutput(h, h, 1, 0 if g_on else 1, 1 if g_on else 0, _R.HaltingGate.compute_state_delta(h, x_node, nm).unsqueeze(1), torch.zeros((bsz, 1, 1), device=dev, dtype=torch.float32), ones, ones.clone(), torch.ones((bsz, 1), device=dev, dtype=torch.float32), torch.ones((bsz,), device=dev, dtype=torch.long), (), 0, (), cm, cem)
 
+    def _encode_ep_concepts(
+        self,
+        ep_concept_vecs: torch.Tensor | None,
+        ep_concept_mask: torch.Tensor | None,
+        *,
+        batch_size: int,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        """Project optional episode codebook ``[B, U, d_c]`` into ``[B, U, d]`` reusing Prelude weights."""
+        if ep_concept_vecs is None:
+            return None, None
+        d_c = int(self.prelude.concept_vec_dim)
+        if ep_concept_vecs.ndim != 3 or ep_concept_vecs.shape[0] != batch_size or ep_concept_vecs.shape[-1] != d_c:
+            raise ValueError(f"ep_concept_vecs expected [{batch_size}, U, {d_c}], got {tuple(ep_concept_vecs.shape)}")
+        u_ep = int(ep_concept_vecs.shape[1])
+        ep_m = _L.as_bool_mask(ep_concept_mask, (batch_size, u_ep), device, "ep_concept_mask")
+        if u_ep == 0:
+            return torch.empty((batch_size, 0, int(self.prelude.d_model)), device=device, dtype=dtype), ep_m
+        proj_w = self.prelude.cand_proj.weight
+        ep_in = _L.zero_masked(ep_concept_vecs.to(device=device), ep_m)
+        ep_p = self.prelude.cand_proj(ep_in if torch.is_autocast_enabled(device.type) else ep_in.to(dtype=proj_w.dtype))
+        return _L.zero_masked(self.prelude.input_norm(ep_p).to(dtype=dtype), ep_m), ep_m
+
     def forward(
         self, surf_bytes: torch.Tensor, surf_mask: torch.Tensor, cand_closed_ids: torch.Tensor, cand_concept_vecs: torch.Tensor, *,
         cand_mask: torch.Tensor | None = None, e_type: torch.Tensor | None = None, node_mask: torch.Tensor | None = None,
@@ -314,6 +342,8 @@ class BinCoreModel(nn.Module):
         tbptt_steps_override: int | None = None, enable_halting: bool | None = None, enable_delta_update: bool = True,
         active_retrieval_fn: _R.ActiveRetrievalCallback | None = None, world_action_vec: torch.Tensor | None = None,
         prelude_out: _P.PreludeOutput | None = None,
+        ep_concept_vecs: torch.Tensor | None = None, ep_concept_mask: torch.Tensor | None = None,
+        force_active_retrieval_cb: bool = False,
     ) -> BinForwardOutput:
         """Execute full ``Prelude -> WorkingMemory -> Core -> Verifier -> Coda`` forward pass."""
         p_out = self.prelude(surf_bytes, surf_mask, cand_closed_ids, cand_concept_vecs, cand_mask=cand_mask, node_mask=node_mask) if prelude_out is None else prelude_out
@@ -329,7 +359,7 @@ class BinCoreModel(nn.Module):
             dm = self.delta_memory.step(_L.masked_mean_pool(x_node, nm), state=delta_state, update=enable_delta_update, update_mask=has_v)
             new_delta, surp = dm.state, torch.where(has_v, dm.surprise_delta, torch.zeros_like(dm.surprise_delta))
         if isinstance(self.reasoning_core, _R.RecurrentReasoningCore):
-            r_out = self.reasoning_core(x_node, eff_e, node_mask=nm, m_ext=me_in, ext_mask=em_in, fixed_steps=fixed_steps, tbptt_steps_override=tbptt_steps_override, enable_halting=enable_halting, enable_active_retrieval=self.use_active_retrieval, active_retrieval_fn=active_retrieval_fn if self.use_active_retrieval else None, local_window_attn=self.local_window_attn, m_local=ml_in, local_mask=lm_in, delta_memory=self.delta_memory, delta_state=new_delta)
+            r_out = self.reasoning_core(x_node, eff_e, node_mask=nm, m_ext=me_in, ext_mask=em_in, fixed_steps=fixed_steps, tbptt_steps_override=tbptt_steps_override, enable_halting=enable_halting, enable_active_retrieval=self.use_active_retrieval, active_retrieval_fn=active_retrieval_fn if self.use_active_retrieval else None, local_window_attn=self.local_window_attn, m_local=ml_in, local_mask=lm_in, delta_memory=self.delta_memory, delta_state=new_delta, force_active_retrieval_cb=force_active_retrieval_cb)
         else:
             r_out = self._run_fixed_depth(x_node, eff_e, nm, m_local=ml_in, local_mask=lm_in, m_ext=me_in, ext_mask=em_in, delta_state=new_delta)
         vo = self.verifier(r_out.z_final, r_out.y_final, nm) if self.verifier is not None else None
@@ -340,14 +370,26 @@ class BinCoreModel(nn.Module):
             if wm is None:
                 raise RuntimeError("world_action_vec passed but use_world_model=False")
             z_next = wm(_L.masked_mean_pool(r_out.z_final, nm), world_action_vec) if world_action_vec.ndim == 2 else _L.zero_masked(wm(r_out.z_final, _L.zero_masked(world_action_vec.to(dev), nm)), nm)
+        bsz_out = int(r_out.y_final.shape[0])
         m_slots, k_fin = int(r_out.y_final.shape[1]), (0 if r_out.m_ext_final is None else int(r_out.m_ext_final.shape[1]))
+        ep_ctx, ep_m = self._encode_ep_concepts(ep_concept_vecs, ep_concept_mask, batch_size=bsz_out, device=dev, dtype=r_out.y_final.dtype)
+        u_fin = 0 if ep_ctx is None else int(ep_ctx.shape[1])
         gv, gp = _to_additive_mask(grammar_vocab_mask, "grammar_vocab_mask"), _to_additive_mask(grammar_ptr_mask, "grammar_ptr_mask")
         if grammar_phases is not None:
             ex_p = _pad_ptr_mask(gp, m_slots, m_slots + k_fin, r_out.ext_mask_final) if gp is not None else None
-            gv, gp = _C.build_grammar_mask(self.coda.vocab, grammar_phases, m_slots, num_ext=k_fin, node_mask=nm, ext_mask=r_out.ext_mask_final, batch_size=int(r_out.y_final.shape[0]), device=dev, extra_vocab_mask=gv, extra_ptr_mask=ex_p)
-        elif gp is not None and gp.shape[-1] != m_slots + k_fin:
+            if ex_p is not None and u_fin > 0 and ex_p.shape[-1] == m_slots + k_fin:
+                ep_pad = torch.zeros((*ex_p.shape[:-1], u_fin), device=dev, dtype=ex_p.dtype)
+                if ep_m is not None:
+                    ep_pad = ep_pad.masked_fill(~ep_m.unsqueeze(1), float("-inf"))
+                ex_p = torch.cat([ex_p, ep_pad], dim=-1)
+            gv, gp = _C.build_grammar_mask(self.coda.vocab, grammar_phases, m_slots, num_ext=k_fin, node_mask=nm, ext_mask=r_out.ext_mask_final, batch_size=bsz_out, device=dev, extra_vocab_mask=gv, extra_ptr_mask=ex_p, num_ep=u_fin, ep_mask=ep_m)
+        elif gp is not None and gp.shape[-1] != m_slots + k_fin + u_fin and (u_fin == 0 or gp.shape[-1] != m_slots + k_fin):
             gp = _pad_ptr_mask(gp, m_slots, m_slots + k_fin, r_out.ext_mask_final)
-        co = self.coda(r_out.y_final, node_mask=nm, m_ext=r_out.m_ext_final, ext_mask=r_out.ext_mask_final, dec_input_ids=dec_input_ids, grammar_vocab_mask=gv, grammar_ptr_mask=gp)
+        co = (
+            self.coda(r_out.y_final, node_mask=nm, m_ext=r_out.m_ext_final, ext_mask=r_out.ext_mask_final, dec_input_ids=dec_input_ids, grammar_vocab_mask=gv, grammar_ptr_mask=gp)
+            if ep_ctx is None
+            else self.coda(r_out.y_final, node_mask=nm, m_ext=r_out.m_ext_final, ext_mask=r_out.ext_mask_final, dec_input_ids=dec_input_ids, grammar_vocab_mask=gv, grammar_ptr_mask=gp, ep_context=ep_ctx, ep_mask=ep_m)
+        )
         return BinForwardOutput(p_out.h_surf, x_node, nm, eff_e, p_out.slot_attn, r_out.z_final, r_out.y_final, new_delta, surp, r_out.steps_run, r_out.no_grad_steps, r_out.grad_steps, r_out.state_deltas, r_out.p_halt, r_out.q_logits_seq, r_out.ponder_lambdas_seq, p_ver, v_logits, r_out.active_ret_outputs, r_out.retrieval_hops, r_out.retrieval_trace, co.logits_vocab, co.logits_ptr, co.g_copy, co.probs_combined, co.intent_logits, co.node_kind_logits, co.node_mod_logits, co.query_slot_logits, co.edge_logits, z_next, co, r_out, p_out)
 
     def parameter_breakdown(self) -> dict[str, int]:
@@ -504,7 +546,9 @@ class BinBrain(BrainInterface):
         if analysis is None or slot_attn.shape[1] == 0:
             return out, cands_out, []
         attn_np, mask_np, gmass = slot_attn[0].detach().cpu().float().numpy(), nm[0].detach().cpu().numpy(), {}
-        n_tok = min(attn_np.shape[0], len(analysis.cand_concept_ids))
+        toks = getattr(analysis, "tokens", None)
+        real_len = len(toks) if toks is not None else len(analysis.cand_concept_ids)
+        n_tok = min(attn_np.shape[0], len(analysis.cand_concept_ids), real_len)
         if n_tok == 0:
             return out, cands_out, []
         valid_mask = mask_np.astype(bool)
@@ -539,6 +583,44 @@ class BinBrain(BrainInterface):
     def _map_slots(self, slot_attn: torch.Tensor, nm: torch.Tensor, analysis: _O.SurfaceAnalysis | None) -> tuple[dict[int, str | None], list[str]]:
         out, _, seeds = self._map_slots_with_cands(slot_attn, nm, analysis)
         return out, seeds
+
+    def _map_slot_peak_tokens(
+        self, slot_attn: torch.Tensor, nm: torch.Tensor, analysis: _O.SurfaceAnalysis | None
+    ) -> dict[int, _O.LatticeToken]:
+        toks = getattr(analysis, "tokens", None)
+        if analysis is None or not toks or slot_attn.shape[1] == 0:
+            return {}
+        attn_np, mask_np = slot_attn[0].detach().cpu().float().numpy(), nm[0].detach().cpu().numpy()
+        n_tok = min(attn_np.shape[0], len(analysis.cand_concept_ids), len(toks))
+        if n_tok == 0:
+            return {}
+        valid_mask = mask_np.astype(bool)
+        n_valid = max(1, int(valid_mask.sum()))
+        min_peak = 0.5 * float(attn_np[:n_tok, valid_mask].sum()) / float(n_tok * n_valid)
+        peaks: dict[int, _O.LatticeToken] = {}
+        for m in range(int(nm.shape[1])):
+            if not bool(valid_mask[m]):
+                continue
+            col = attn_np[:n_tok, m]
+            top_i = int(np.argmax(col))
+            if float(col[top_i]) > min_peak:
+                peaks[m] = toks[top_i]
+        return peaks
+
+    def _resolve_entity_concept_and_name(self, orig_cid: str) -> tuple[str, str | None]:
+        if not orig_cid.startswith("ENTITY:") or self.store is None:
+            return orig_cid, None
+        row = self.store.get_concept(orig_cid)
+        resolved = str(row["parent_id"]) if (row is not None and row.get("parent_id")) else orig_cid
+        proper_name: str | None = None
+        for frow in self.store.get_active_facts(src_id=orig_cid, rel_type="IS_A"):
+            meta = frow.get("metadata")
+            if isinstance(meta, Mapping):
+                pn = meta.get("proper_name")
+                if isinstance(pn, str) and pn.strip():
+                    proper_name = pn.strip()
+                    break
+        return resolved, proper_name
 
     def _select_slot_concept(
         self, src_sid: int, pred_kind: _G.NodeKind,
@@ -583,14 +665,24 @@ class BinBrain(BrainInterface):
             renum = _G.EdgeType(rid) if 0 <= rid < len(_G.EdgeType) else _G.EdgeType.NO_EDGE
             q_rel = None if renum == _G.EdgeType.NO_EDGE else renum.name
             b_slot, b_cid = -1, None
-            if ro.pi_slot.shape[1] > 0:
-                for cand_s in ro.pi_slot[0].argsort(descending=True).tolist():
-                    cid_s = slot_concepts.get(int(cand_s))
+            m_slots = int(ro.pi_slot.shape[1])
+            pi_vec = getattr(ro, "pi_cand", None)
+            if pi_vec is None:
+                pi_vec = ro.pi_slot
+            if pi_vec.shape[1] > 0:
+                for cand_s in pi_vec[0].argsort(descending=True).tolist():
+                    idx_c = int(cand_s)
+                    if idx_c < m_slots:
+                        cid_s = slot_concepts.get(idx_c)
+                    elif idx_c - m_slots < len(fact_records):
+                        cid_s = str(fact_records[idx_c - m_slots]["dst_id"])
+                    else:
+                        cid_s = None
                     if cid_s is not None and not cid_s.startswith("FUNC:") and (cid_s, q_rel) not in tried_queries:
-                        b_slot, b_cid = int(cand_s), cid_s
+                        b_slot, b_cid = idx_c, cid_s
                         break
                 if b_cid is None:
-                    b_slot = int(ro.pi_slot[0].argmax().item())
+                    b_slot = int(pi_vec[0].argmax().item())
             rem = k_max - len(fact_records)
             added, skipped = [], (b_cid is None or rem <= 0)
             if b_cid is not None and rem > 0:
@@ -621,14 +713,21 @@ class BinBrain(BrainInterface):
     def _decode_slot_pointers(
         self, out: BinForwardOutput, pred_intent: _G.Intent, tgt_lang: _G.Lang,
         active: Sequence[int], pred_kinds: Mapping[int, _G.NodeKind],
+        *, ep_context: torch.Tensor | None = None, ep_mask: torch.Tensor | None = None,
+        ep_concept_vecs: torch.Tensor | None = None, ep_concept_mask: torch.Tensor | None = None,
     ) -> dict[int, int]:
         """Run batched Coda pointer pass matching ``encode_target_graph_sequence`` step indexing."""
         if not active:
             return {}
+        if ep_context is None and ep_concept_vecs is not None:
+            ep_context, ep_mask = self.model._encode_ep_concepts(
+                ep_concept_vecs, ep_concept_mask, batch_size=1, device=self.device, dtype=out.y_final.dtype,
+            )
         v = self.model.coda.vocab
         m_slots = int(out.y_final.shape[1])
         m_ext_f, ext_mask_f = out.reasoning_out.m_ext_final, out.reasoning_out.ext_mask_final
         k_fin = 0 if m_ext_f is None else int(m_ext_f.shape[1])
+        u_fin = 0 if ep_context is None else int(ep_context.shape[1])
         d_seq = [v.bos_id, v.encode_enum(pred_intent), v.encode_enum(tgt_lang)]
         p_seq = ["INTENT", "TARGET_LANG"]
         for j, sid in enumerate(active):
@@ -636,20 +735,42 @@ class BinBrain(BrainInterface):
             if j + 1 < len(active):
                 d_seq.append(v.copy_slot_marker_id)
             p_seq.extend(["NODE_KIND_OR_EOS", "PTR_SLOT"])
-        gv, gp = _C.build_grammar_mask(v, p_seq, m_slots, num_ext=k_fin, node_mask=out.node_mask, ext_mask=ext_mask_f, batch_size=1, device=self.device)
-        co = self.model.coda(
-            out.y_final, node_mask=out.node_mask, m_ext=m_ext_f, ext_mask=ext_mask_f,
-            dec_input_ids=torch.tensor([d_seq], device=self.device, dtype=torch.long),
-            grammar_vocab_mask=gv, grammar_ptr_mask=gp,
-        )
+        if ep_context is None:
+            gv, gp = _C.build_grammar_mask(v, p_seq, m_slots, num_ext=k_fin, node_mask=out.node_mask, ext_mask=ext_mask_f, batch_size=1, device=self.device)
+            co = self.model.coda(
+                out.y_final, node_mask=out.node_mask, m_ext=m_ext_f, ext_mask=ext_mask_f,
+                dec_input_ids=torch.tensor([d_seq], device=self.device, dtype=torch.long),
+                grammar_vocab_mask=gv, grammar_ptr_mask=gp,
+            )
+        else:
+            gv, gp = _C.build_grammar_mask(v, p_seq, m_slots, num_ext=k_fin, node_mask=out.node_mask, ext_mask=ext_mask_f, batch_size=1, device=self.device, num_ep=u_fin, ep_mask=ep_mask)
+            co = self.model.coda(
+                out.y_final, node_mask=out.node_mask, m_ext=m_ext_f, ext_mask=ext_mask_f,
+                dec_input_ids=torch.tensor([d_seq], device=self.device, dtype=torch.long),
+                grammar_vocab_mask=gv, grammar_ptr_mask=gp,
+                ep_context=ep_context, ep_mask=ep_mask,
+            )
         probs = co.probs_combined[0].detach().float()
         return {sid: int(probs[3 + 2 * j].argmax().item()) for j, sid in enumerate(active) if float(probs[3 + 2 * j].max().item()) > 0.0}
+
+    def _decode_fact_dst(self, rec: Mapping[str, Any]) -> tuple[str, str | None]:
+        orig_dst = str(rec["dst_id"])
+        raw_cid = str(rec.get("dst_concept_id") or orig_dst)
+        if raw_cid.startswith("ENTITY:"):
+            return self._resolve_entity_concept_and_name(raw_cid)
+        if orig_dst.startswith("ENTITY:"):
+            _, lit_val = self._resolve_entity_concept_and_name(orig_dst)
+            return raw_cid, lit_val
+        return raw_cid, None
 
     def _decode_graph(
         self, out: BinForwardOutput, obs: Observation, src_lang: _G.Lang, tgt_lang: _G.Lang,
         slot_concepts: Mapping[int, str | None], fact_records: Sequence[Mapping[str, Any]],
         cptr: int | None, *, slot_tokens: Mapping[int, int] | None = None,
         slot_cands: Mapping[int, tuple[str, ...]] | None = None,
+        slot_peak_tokens: Mapping[int, Any] | None = None,
+        ep_concepts: Sequence[str] | None = None,
+        k_facts: int | None = None,
     ) -> _G.BinGraph:
         il = out.intent_logits[0].detach().float().clone()
         if obs.domain == _G.Domain.NL:
@@ -659,9 +780,19 @@ class BinBrain(BrainInterface):
         valid = [m for m, ok in enumerate(mask_row) if ok]
         active = sorted([m for m in valid if pres_row[m] > 0.0] or ([max(valid, key=lambda m: pres_row[m])] if valid else []))
         m_slots = len(mask_row)
+        eff_k = len(fact_records) if k_facts is None else int(k_facts)
         v = self.model.coda.vocab
         vs = v.vocab_size
-        copied_cid = (lambda s: None if _G.is_arbitrary_var_name(s) else s)(str(fact_records[cptr - m_slots]["dst_id"])) if (cptr is not None and 0 <= cptr - m_slots < len(fact_records)) else None
+        copied_cid: str | None = None
+        copied_lit: str | None = None
+        if cptr is not None:
+            if 0 <= cptr - m_slots < eff_k and cptr - m_slots < len(fact_records):
+                rcid, rlit = self._decode_fact_dst(fact_records[cptr - m_slots])
+                if not _G.is_arbitrary_var_name(rcid):
+                    copied_cid, copied_lit = rcid, rlit
+            elif ep_concepts and 0 <= cptr - m_slots - eff_k < len(ep_concepts):
+                ecid = str(ep_concepts[cptr - m_slots - eff_k])
+                copied_cid = None if _G.is_arbitrary_var_name(ecid) else ecid
         kl_all, ml_all, ql_all = (t[0].detach().float() for t in (out.node_kind_logits, out.node_mod_logits, out.query_slot_logits))
         pred_kinds: dict[int, _G.NodeKind] = {}
         for sid in active:
@@ -672,25 +803,54 @@ class BinBrain(BrainInterface):
         nodes, q_slots = [], []
         for sid in active:
             pk = pred_kinds[sid]
+            lit_val: str | None = None
+            src_slot: int | None = None
+            is_marker_none = False
             if slot_tokens is not None and sid in slot_tokens:
                 tok = int(slot_tokens[sid])
                 if tok == v.copy_slot_marker_id:
                     cid: str | None = None
+                    is_marker_none = True
                 elif vs <= tok < vs + m_slots:
-                    cid = self._select_slot_concept(tok - vs, pk, slot_concepts, slot_cands)
-                elif vs + m_slots <= tok < vs + m_slots + len(fact_records):
-                    cid = str(fact_records[tok - vs - m_slots]["dst_id"])
+                    src_slot = tok - vs
+                    cid = self._select_slot_concept(src_slot, pk, slot_concepts, slot_cands)
+                elif vs + m_slots <= tok < vs + m_slots + eff_k:
+                    fidx = tok - vs - m_slots
+                    if 0 <= fidx < len(fact_records):
+                        cid, lit_val = self._decode_fact_dst(fact_records[fidx])
+                    else:
+                        cid = None
+                elif ep_concepts and vs + m_slots + eff_k <= tok < vs + m_slots + eff_k + len(ep_concepts):
+                    cid = str(ep_concepts[tok - vs - m_slots - eff_k])
                 else:
+                    src_slot = sid
                     cid = self._select_slot_concept(sid, pk, slot_concepts, slot_cands)
+            elif sid == top_sid and copied_cid is not None:
+                cid, lit_val = copied_cid, copied_lit
             else:
-                cid = copied_cid if (sid == top_sid and copied_cid is not None) else self._select_slot_concept(sid, pk, slot_concepts, slot_cands)
+                src_slot = sid
+                cid = self._select_slot_concept(sid, pk, slot_concepts, slot_cands)
             if cid is not None and (not cid.strip() or _G.is_arbitrary_var_name(cid)):
                 cid = None
+            if lit_val is None and slot_peak_tokens is not None and not is_marker_none and src_slot is not None:
+                ptok = slot_peak_tokens.get(src_slot)
+                if ptok is not None:
+                    raw_txt = str(getattr(ptok, "text", "")).strip()
+                    non_punct = bool(raw_txt) and not is_punct_token(raw_txt)
+                    if pk == _G.NodeKind.LITERAL and non_punct:
+                        lit_val = raw_txt
+                    elif pk == _G.NodeKind.QUANTITY:
+                        if _NUM_LITERAL_RE.fullmatch(raw_txt):
+                            lit_val = raw_txt
+                        elif cid is not None and cid in _NUMERAL_CONCEPT_TO_INT:
+                            lit_val = str(_NUMERAL_CONCEPT_TO_INT[cid])
+                    elif pk == _G.NodeKind.ENTITY and cid is None and bool(getattr(ptok, "is_oov", False)) and non_punct:
+                        lit_val = raw_txt
             ml, mods = ml_all[sid].tolist(), 0
             for bi, fl in enumerate(_G.MODIFIER_FLAG_BITS):
                 if ml[bi] > 0.0:
                     mods |= int(fl)
-            nodes.append(_G.GraphNode(sid, pk, cid, mods & _G.VALID_MODIFIER_MASK))
+            nodes.append(_G.GraphNode(sid, pk, cid, mods & _G.VALID_MODIFIER_MASK, literal_value=lit_val))
             if float(ql_all[sid].item()) > 0.0:
                 q_slots.append(sid)
         edges: list[_G.GraphEdge] = []
@@ -735,10 +895,20 @@ class BinBrain(BrainInterface):
                         if 0 <= int(gn.slot_id) < len(slot_concepts) and gn.concept_id:
                             slot_concepts[int(gn.slot_id)] = gn.concept_id
                     slot_cands: dict[int, tuple[str, ...]] = {k: ((vv,) if vv is not None else ()) for k, vv in slot_concepts.items()}
+                    slot_peak_tokens: dict[int, _O.LatticeToken] = {}
                     seeds = [c for c in dict.fromkeys(v for v in slot_concepts.values() if v is not None) if not c.startswith("FUNC:")]
                 else:
                     p_out = self.model.prelude(inp["surf_bytes"], inp["surf_mask"], inp["cand_closed_ids"], inp["cand_concept_vecs"], cand_mask=inp["cand_mask"], node_mask=inp["obs_node_mask"])
                     slot_concepts, slot_cands, seeds = self._map_slots_with_cands(p_out.slot_attn, p_out.node_mask, analysis)
+                    slot_peak_tokens = self._map_slot_peak_tokens(p_out.slot_attn, p_out.node_mask, analysis)
+                cur_concepts: set[str] = set()
+                if analysis is not None:
+                    n_an = min(len(analysis.tokens), len(analysis.cand_concept_ids))
+                    for ti in range(n_an):
+                        row_c = analysis.cand_concept_ids[ti]
+                        c0 = row_c[0] if row_c else None
+                        if isinstance(c0, str) and c0.startswith("CONCEPT:") and len(c0) > 8:
+                            cur_concepts.add(c0)
                 fact_records: list[dict[str, Any]] = []
                 fact_keys: set[tuple[str, str, str, int]] = set()
                 if self.store is not None and seeds:
@@ -747,7 +917,7 @@ class BinBrain(BrainInterface):
                         cand_q = np.mean(np.stack([self._proto(pcache, c) for c in seeds]), axis=0, dtype=np.float32)
                         if float(np.linalg.norm(cand_q)) > 1e-12:
                             q_emb = cand_q
-                    for h in self.store.hybrid_retrieve(seed_entities=seeds, query_embed=q_emb, top_k=k_init, active_only=True, include_ontology=True):
+                    for h in self.store.hybrid_retrieve(seed_entities=seeds, query_embed=q_emb, top_k=k_init, active_only=True, include_ontology=True, expand_type_instances=True):
                         if len(fact_records) >= k_max:
                             break
                         fk = (h.src_id, h.rel_type, h.dst_id, int(h.polarity))
@@ -755,15 +925,29 @@ class BinBrain(BrainInterface):
                             fact_keys.add(fk)
                             fact_records.append({"fact_id": int(h.fact_id), "src_id": h.src_id, "rel_type": h.rel_type, "dst_id": h.dst_id, "polarity": int(h.polarity), "confidence": float(h.confidence), "score": float(h.score), "tier": 1})
                 tier1_n = len(fact_records)
+                fact_dst_concepts: set[str] = set()
+                for rec in fact_records:
+                    did_s = str(rec["dst_id"])
+                    fact_dst_concepts.add(did_s)
+                    if did_s.startswith("ENTITY:"):
+                        fact_dst_concepts.add(self._resolve_entity_concept_and_name(did_s)[0])
+                ep_concepts = sorted(set(self.working_memory.seen_concepts()) - cur_concepts - fact_dst_concepts)[:64]
+                if ep_concepts:
+                    ep_vecs: torch.Tensor | None = torch.from_numpy(np.stack([self._proto(pcache, c) for c in ep_concepts])).unsqueeze(0).to(self.device)
+                    ep_mask: torch.Tensor | None = torch.ones((1, len(ep_concepts)), device=self.device, dtype=torch.bool)
+                else:
+                    ep_vecs = ep_mask = None
                 m_ext, ext_mask = self._encode_facts(fact_records, pcache, p_out.x_node.dtype)
                 cb = self._make_active_cb(slot_concepts, fact_records, fact_keys, pcache, p_out.x_node.dtype)
                 m_loc, loc_mask = self.working_memory.get_local_window(device=self.device, dtype=p_out.x_node.dtype)
                 v = self.model.coda.vocab
                 dec_ids = torch.tensor([[v.bos_id, v.copy_slot_marker_id]], device=self.device, dtype=torch.long)
-                out = self.model(inp["surf_bytes"], inp["surf_mask"], inp["cand_closed_ids"], inp["cand_concept_vecs"], cand_mask=inp["cand_mask"], e_type=inp["obs_e_type"], node_mask=inp["obs_node_mask"], m_local=m_loc, local_mask=loc_mask, m_ext=m_ext, ext_mask=ext_mask, delta_state=self.working_memory.delta_state, dec_input_ids=dec_ids, grammar_phases=[_C.default_graph_phases(1)[0], "PTR_SLOT"], enable_delta_update=True, active_retrieval_fn=cb, prelude_out=p_out)
+                ep_kw: dict[str, Any] = {"ep_concept_vecs": ep_vecs, "ep_concept_mask": ep_mask} if ep_vecs is not None else {}
+                out = self.model(inp["surf_bytes"], inp["surf_mask"], inp["cand_closed_ids"], inp["cand_concept_vecs"], cand_mask=inp["cand_mask"], e_type=inp["obs_e_type"], node_mask=inp["obs_node_mask"], m_local=m_loc, local_mask=loc_mask, m_ext=m_ext, ext_mask=ext_mask, delta_state=self.working_memory.delta_state, dec_input_ids=dec_ids, grammar_phases=[_C.default_graph_phases(1)[0], "PTR_SLOT"], enable_delta_update=True, active_retrieval_fn=cb, prelude_out=p_out, **ep_kw)
                 turn_vec = _L.masked_mean_pool(out.y_final, out.node_mask)
                 surp = float(out.surprise_delta[0].item()) if out.surprise_delta is not None else None
                 self.working_memory.push_turn(turn_vec, surprise=surp, delta_state=out.delta_state)
+                self.working_memory.add_seen_concepts(cur_concepts)
                 if out.p_ver is not None:
                     raw_ver = out.verifier_logits[0] if out.verifier_logits is not None else out.p_ver[0]
                     if not bool(torch.isfinite(raw_ver).all().item()):
@@ -794,8 +978,9 @@ class BinBrain(BrainInterface):
                     kr = kl0[sid].clone()
                     kr[int(_G.NodeKind.PAD)] = float("-inf")
                     pk0[sid] = _G.NodeKind(int(kr.argmax().item()))
-                slot_tokens = self._decode_slot_pointers(out, pi0, tgt_lang, act0, pk0)
-                pred_g = self._decode_graph(out, obs, lang, tgt_lang, slot_concepts, fact_records, cptr, slot_tokens=slot_tokens, slot_cands=slot_cands)
+                eff_k = 0 if out.reasoning_out.m_ext_final is None else int(out.reasoning_out.m_ext_final.shape[1])
+                slot_tokens = self._decode_slot_pointers(out, pi0, tgt_lang, act0, pk0, ep_concept_vecs=ep_vecs, ep_concept_mask=ep_mask)
+                pred_g = self._decode_graph(out, obs, lang, tgt_lang, slot_concepts, fact_records, cptr, slot_tokens=slot_tokens, slot_cands=slot_cands, slot_peak_tokens=slot_peak_tokens, ep_concepts=ep_concepts or None, k_facts=eff_k)
                 sel_cx: str | None = None
                 if self.store is not None and obs.domain == _G.Domain.NL:
                     rows = self.store.get_constructions(

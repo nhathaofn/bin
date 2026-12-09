@@ -2956,6 +2956,8 @@ class MemoryStore:
         include_packs: bool = True,
         include_ontology: bool = False,
         include_candidates: bool = False,
+        expand_type_instances: bool = False,
+        max_instances_per_seed: int = 8,
     ) -> list[RetrievedFact]:
         """Tier-1 HippoRAG-style hybrid retrieval: `w_vec * cos(q, e_f) + w_ppr * ppr_norm(f)`."""
         return hybrid_retrieve_impl(
@@ -2967,6 +2969,8 @@ class MemoryStore:
             include_packs=include_packs,
             include_ontology=include_ontology,
             include_candidates=include_candidates,
+            expand_type_instances=expand_type_instances,
+            max_instances_per_seed=max_instances_per_seed,
         )
 
     def should_use_ann(

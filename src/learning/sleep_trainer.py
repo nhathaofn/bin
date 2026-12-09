@@ -340,6 +340,7 @@ class SleepTrainer:
         use_mup: bool | None = None, d_base: int | None = None, enable_ema: bool | None = None,
         enable_cbp: bool = True, total_steps: int = 1000, lr_scale: float = 1.0,
         configure_runtime: bool = False, repo_root: pathlib.Path | None = None,
+        initial_ema_num_updates: int | None = None,
     ) -> None:
         raw_cfg = cfg if cfg is not None else getattr(model, "cfg", None)
         self._model_cfg: ModelConfig = raw_cfg if isinstance(raw_cfg, ModelConfig) else (model_config or get_default_model_config())
@@ -374,6 +375,10 @@ class SleepTrainer:
         self.scheduler = scheduler if scheduler is not None else WSDScheduler.from_config(self.optimizer, self.cfg, total_steps=total_steps)
         want_ema = self.cfg.training.ema.enabled if enable_ema is None else bool(enable_ema)
         self.ema: EMAModel | None = ema if ema is not None else (EMAModel(self.model, cfg=self.cfg) if want_ema else None)
+        if initial_ema_num_updates is not None and self.ema is not None:
+            init_ema_u = require_strict_int(initial_ema_num_updates, "initial_ema_num_updates", minimum=0)
+            if init_ema_u > 0:
+                self.ema.num_updates = init_ema_u
         self._owns_cbp: bool = cbp is None and bool(enable_cbp)
         self.cbp: ContinualBackprop | None = cbp if cbp is not None else (ContinualBackprop(self.model, cfg=self.cfg, use_mup=self.use_mup) if enable_cbp else None)
         self._cbp_finalizer: weakref.finalize | None = weakref.finalize(self, _close_cbp_ref, self.cbp) if (self._owns_cbp and self.cbp is not None) else None
@@ -495,9 +500,11 @@ class SleepTrainer:
         ema_mu = self.ema.update(self.model, step=self.ema.num_updates) if (update_ema and self.ema is not None) else None
         cbp_rep = 0
         if self.cbp is not None and self.cbp.enabled:
-            self.cbp.commit_step()
             if step_cbp:
+                self.cbp.commit_step()
                 cbp_rep = sum(self.cbp.step_replace(optimizer=self.optimizer, ema=self.ema).values())
+            else:
+                self.cbp.discard_step()
         peak_vram = (float(torch.cuda.max_memory_allocated(self.device)) / (1024.0**2)) if (self.device_type == "cuda" and torch.cuda.is_available() and (self.global_step == 1 or self.global_step % diag.profile_vram_every_steps == 0)) else None
         return SleepStepMetrics(self.global_step, stage, loss_val, comps, float(lr_val), grad_norm, update_ratio, delta_norm, steps_run, ema_mu, cbp_rep, peak_vram, False)
 
@@ -747,7 +754,14 @@ class SleepTrainer:
                 apply_shrink_perturb(self.model, cfg=self.cfg, use_mup=self.use_mup)
 
             self._apply_lr_scale_to_optimizer(sched.lr_scale)
-            eff_warmup = 0 if (resume_from_stable or (warmup_override is None and sched.lr_schedule == "constant")) else (self.cfg.training.warmup_steps if warmup_override is None else require_strict_int(warmup_override, "warmup_override", minimum=0))
+            if warmup_override is not None:
+                eff_warmup = 0 if resume_from_stable else require_strict_int(warmup_override, "warmup_override", minimum=0)
+            elif resume_from_stable:
+                eff_warmup = 0
+            elif n_steps >= 8:
+                eff_warmup = min(10, max(2, n_steps // 5))
+            else:
+                eff_warmup = 0 if sched.lr_schedule == "constant" else self.cfg.training.warmup_steps
             self.scheduler = WSDScheduler.from_config(self.optimizer, self.cfg, total_steps=n_steps, mode_override=sched.lr_schedule, warmup_override=eff_warmup)
 
             start_step = self.global_step

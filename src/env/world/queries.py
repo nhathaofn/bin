@@ -258,6 +258,8 @@ class _WorldQueriesMixin:
         default_tick: int = 0,
     ) -> HopStep:
         key = (src_id, rel_type, dst_id, fact_kind)
+        src_ent = self._entities.get(src_id)
+        dst_ent = self._entities.get(dst_id)
         return HopStep(
             hop_index=hop_index,
             src_id=src_id,
@@ -266,6 +268,10 @@ class _WorldQueriesMixin:
             fact_kind=fact_kind,
             valid_from_tick=self._fact_ticks.get(key, default_tick),
             fact_id=self._fact_id_map.get(key),
+            src_concept_id=src_ent.concept_id if src_ent is not None else None,
+            dst_concept_id=dst_ent.concept_id if dst_ent is not None else None,
+            src_props=tuple(sorted(src_ent.intrinsic_properties)) if src_ent is not None else (),
+            dst_props=tuple(sorted(dst_ent.intrinsic_properties)) if dst_ent is not None else (),
         )
 
     def reattach_fact_ids(self, chain: HopChain) -> HopChain:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from collections import deque
+from collections.abc import Iterable
 from dataclasses import dataclass
 
 import numpy as np
@@ -587,6 +588,7 @@ class WorkingMemoryBuffer:
         self.state_dtype = _chk_dtype(state_dtype, "state_dtype")
         self.snapshot_dtype = _chk_dtype(snapshot_dtype, "snapshot_dtype")
         self._turns: deque[torch.Tensor] = deque(maxlen=local_window_turns)
+        self._seen_concepts: set[str] = set()
         self.delta_state: torch.Tensor | None = None
         self.reset()
 
@@ -606,7 +608,18 @@ class WorkingMemoryBuffer:
     def reset(self) -> None:
         self.delta_state, self.surprise_ema, self.turn_count = None, 0.0, 0
         self._turns.clear()
+        self._seen_concepts.clear()
         self.local_mask = self._make_local_mask(0)
+
+    def add_seen_concepts(self, cids: Iterable[str]) -> None:
+        """Record unordered unique ``CONCEPT:*`` identifiers observed during the episode."""
+        for cid in cids:
+            if isinstance(cid, str) and cid.startswith("CONCEPT:") and len(cid) > 8:
+                self._seen_concepts.add(cid)
+
+    def seen_concepts(self) -> tuple[str, ...]:
+        """Return lexicographically sorted unique ``CONCEPT:*`` IDs (destroying order/recency)."""
+        return tuple(sorted(self._seen_concepts))
 
     def _validate_delta_state(self, state: torch.Tensor) -> torch.Tensor:
         if not isinstance(state, torch.Tensor):

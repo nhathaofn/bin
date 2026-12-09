@@ -63,6 +63,8 @@ class ActiveRetrievalOutput:
     slot_logits: torch.Tensor  # [B, M] float32 (-inf on padded slots)
     pi_rel: torch.Tensor  # [B, N_E] float32
     rel_logits: torch.Tensor  # [B, N_E] float32
+    pi_cand: torch.Tensor | None = None  # [B, M+K] float32 (None when m_ext is omitted)
+    cand_logits: torch.Tensor | None = None  # [B, M+K] float32 (-inf on padded candidates)
 
 
 @dataclass(frozen=True)
@@ -386,31 +388,69 @@ class ActiveRetrievalHead(MupScaleBufferMixin, nn.Module):
         with torch.no_grad():
             self.slot_scale.fill_(val)
 
-    def forward(self, z_r: torch.Tensor, node_mask: torch.Tensor | None = None) -> ActiveRetrievalOutput:
+    def forward(
+        self,
+        z_r: torch.Tensor,
+        node_mask: torch.Tensor | None = None,
+        *,
+        m_ext: torch.Tensor | None = None,
+        ext_mask: torch.Tensor | None = None,
+    ) -> ActiveRetrievalOutput:
         if z_r.ndim != 3 or z_r.shape[-1] != self.d_model:
             raise ValueError(f"z_r expected [B, M, {self.d_model}], got {tuple(z_r.shape)}")
         bsz, m_nodes, _ = z_r.shape
         mask_b = as_bool_mask(node_mask, (bsz, m_nodes), z_r.device, "node_mask")
+        ext_b: torch.Tensor | None = None
+        k_ext = 0
+        if m_ext is not None:
+            if m_ext.ndim != 3 or m_ext.shape[0] != bsz or m_ext.shape[-1] != self.d_model:
+                raise ValueError(f"m_ext expected [{bsz}, K, {self.d_model}], got {tuple(m_ext.shape)}")
+            k_ext = int(m_ext.shape[1])
+            ext_b = as_bool_mask(ext_mask, (bsz, k_ext), z_r.device, "ext_mask")
         with torch.amp.autocast(device_type=z_r.device.type, enabled=False):
             z_f = zero_masked(z_r.float(), mask_b)
             pooled = masked_mean_pool(z_f, mask_b)
             scale = self.mup_logit_scale
             gate_logits = linear_f32(self.gate_proj, pooled, scale=scale)
+            need_q = m_nodes > 0 or k_ext > 0
+            q_b = linear_f32(self.bridge_proj, pooled) if need_q else None
+            ss = self.slot_scale.to(device=z_r.device, dtype=torch.float32)
             if m_nodes == 0:
                 slot_logits = torch.empty((bsz, 0), device=z_r.device, dtype=torch.float32)
                 pi_slot = slot_logits.clone()
             else:
-                q_b = linear_f32(self.bridge_proj, pooled)
-                raw = torch.bmm(z_f, q_b.unsqueeze(-1)).squeeze(-1) * self.slot_scale.to(device=z_r.device, dtype=torch.float32)
+                assert q_b is not None
+                raw = torch.bmm(z_f, q_b.unsqueeze(-1)).squeeze(-1) * ss
                 if mask_b is not None:
                     slot_logits = raw.masked_fill(~mask_b, float("-inf"))
                     safe = torch.where(mask_b.any(dim=-1, keepdim=True), slot_logits, torch.zeros_like(raw))
                     pi_slot = F.softmax(safe, dim=-1) * mask_b.float()
                 else:
                     slot_logits, pi_slot = raw, F.softmax(raw, dim=-1)
+            pi_cand: torch.Tensor | None = None
+            cand_logits: torch.Tensor | None = None
+            if m_ext is not None:
+                if k_ext == 0:
+                    cand_logits, pi_cand = slot_logits, pi_slot
+                else:
+                    assert q_b is not None
+                    m_f = zero_masked(m_ext.to(device=z_r.device, dtype=torch.float32), ext_b)
+                    ext_raw = torch.bmm(m_f, q_b.unsqueeze(-1)).squeeze(-1) * ss
+                    ext_logits = ext_raw.masked_fill(~ext_b, float("-inf")) if ext_b is not None else ext_raw
+                    cand_logits = torch.cat([slot_logits, ext_logits], dim=-1)
+                    if mask_b is not None or ext_b is not None:
+                        nm_f = torch.ones((bsz, m_nodes), device=z_r.device, dtype=torch.bool) if mask_b is None else mask_b
+                        em_f = torch.ones((bsz, k_ext), device=z_r.device, dtype=torch.bool) if ext_b is None else ext_b
+                        cmask = torch.cat([nm_f, em_f], dim=-1)
+                        cand_logits = cand_logits.masked_fill(~cmask, float("-inf"))
+                        safe_c = torch.where(cmask.any(dim=-1, keepdim=True), cand_logits, torch.zeros_like(cand_logits))
+                        pi_cand = F.softmax(safe_c, dim=-1) * cmask.float()
+                    else:
+                        pi_cand = F.softmax(cand_logits, dim=-1)
             rel_logits = linear_f32(self.rel_proj, pooled, scale=scale)
         return ActiveRetrievalOutput(
-            torch.sigmoid(gate_logits), gate_logits, pi_slot, slot_logits, F.softmax(rel_logits, dim=-1), rel_logits
+            torch.sigmoid(gate_logits), gate_logits, pi_slot, slot_logits, F.softmax(rel_logits, dim=-1), rel_logits,
+            pi_cand=pi_cand, cand_logits=cand_logits,
         )
 
 
@@ -636,6 +676,7 @@ class RecurrentReasoningCore(nn.Module):
         local_mask: torch.Tensor | None = None, delta_memory: GatedDeltaMemory | None = None,
         delta_state: torch.Tensor | None = None, mean_depth: float | None = None,
         depth_generator: torch.Generator | None = None,
+        force_active_retrieval_cb: bool = False,
     ) -> ReasoningOutput:
         if x_node.ndim != 3 or x_node.shape[-1] != self.cfg.preset.d_model:
             raise ValueError(f"x_node expected [B, M, {self.cfg.preset.d_model}], got {tuple(x_node.shape)}")
@@ -706,7 +747,19 @@ class RecurrentReasoningCore(nn.Module):
                 )
                 delta_r = self.halting_gate.compute_state_delta(z, z_prev, mask_b)
                 q_logit, q_prob, ponder_lam = self.halting_gate(z, y, mask_b)
-                ret_out = self.active_retrieval_head(z, mask_b) if (want_ret and self.active_retrieval_head is not None) else None
+                if want_ret and self.active_retrieval_head is not None:
+                    if in_no_grad and self.training and outer_grad:
+                        with torch.enable_grad():
+                            ret_out = self.active_retrieval_head(
+                                z.detach(),
+                                mask_b,
+                                m_ext=None if cur_m_ext is None else cur_m_ext.detach(),
+                                ext_mask=cur_ext_mask,
+                            )
+                    else:
+                        ret_out = self.active_retrieval_head(z, mask_b, m_ext=cur_m_ext, ext_mask=cur_ext_mask)
+                else:
+                    ret_out = None
 
             grad_exec += int(step_grad)
             no_grad_exec += int(not step_grad)
@@ -736,11 +789,15 @@ class RecurrentReasoningCore(nn.Module):
 
             if (
                 ret_out is not None and active_retrieval_fn is not None and r < r_step
-                and retrieval_hops < self.active_max_hops and self._can_add_facts(cur_m_ext, cur_ext_mask)
+                and (force_active_retrieval_cb or (retrieval_hops < self.active_max_hops and self._can_add_facts(cur_m_ext, cur_ext_mask)))
             ):
                 gates_1d = ret_out.g_ret.squeeze(-1)
-                gate_hit = (gates_1d > self.active_gate_threshold) & (~halted) if do_halt else (gates_1d > self.active_gate_threshold)
-                if bool(gate_hit.any().item()):
+                if force_active_retrieval_cb:
+                    should_call = (not bool(halted.all().item())) if do_halt else True
+                else:
+                    gate_hit = (gates_1d > self.active_gate_threshold) & (~halted) if do_halt else (gates_1d > self.active_gate_threshold)
+                    should_call = bool(gate_hit.any().item())
+                if should_call:
                     new_m, new_mask, num_added, hop_info = active_retrieval_fn(r, ret_out, z.detach(), cur_m_ext, cur_ext_mask)
                     cur_m_ext, cur_ext_mask = self._cap_ext(new_m, new_mask, bsz, dev)
                     retrieval_hops += 1

@@ -304,7 +304,7 @@ training:
 sleep_schedules:
   quick:
     steps: 50
-    lr_scale: 0.35
+    lr_scale: 0.10
     lr_schedule: "constant"
     apply_shrink_perturb: false
     run_formula_induction: true

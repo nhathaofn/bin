@@ -709,7 +709,56 @@ def align_graph_slots_to_tokens(graph: BinGraph, analysis: SurfaceAnalysis, *, m
     return tgt, matched
 
 
-def encode_target_graph_sequence(graph: BinGraph, vocab: ClosedOutputVocab, *, max_entity_slots: int, input_graph: BinGraph | None = None, fact_records: Sequence[Mapping[str, Any]] | None = None) -> tuple[list[int], list[int], list[str]]:
+_INACTIVE_CONCEPT_STATUSES = frozenset({"REJECTED", "ARCHIVED", "DEPRECATED"})
+
+
+def extract_surface_concepts(analysis: SurfaceAnalysis) -> set[str]:
+    """Return unique rank-0 ``CONCEPT:*`` candidates across unpadded tokens of *analysis*."""
+    cands = getattr(analysis, "cand_concept_ids", ())
+    tokens = getattr(analysis, "tokens", None)
+    if tokens is not None:
+        real_len = len(tokens)
+    else:
+        sm = getattr(analysis, "surf_mask", None)
+        real_len = int(sm.sum()) if sm is not None else len(cands)
+    out: set[str] = set()
+    for t in range(min(real_len, len(cands))):
+        row = cands[t]
+        if row and isinstance((c0 := row[0]), str) and c0.startswith("CONCEPT:") and len(c0) > 8:
+            out.add(c0)
+    return out
+
+
+def _parse_context_turn(turn: Any, default_lang: Lang) -> tuple[str, Lang]:
+    """Normalize a ``ContextTurn``, ``RecallTurn``, ``(text, lang)`` tuple, or ``str``."""
+    if isinstance(turn, str):
+        txt = turn.strip()
+        if txt.startswith("[VI]"):
+            return txt[4:].strip(), Lang.VI
+        if txt.startswith("[EN]"):
+            return txt[4:].strip(), Lang.EN
+        return txt, default_lang
+    if isinstance(turn, tuple) and len(turn) == 2:
+        a, b = turn
+        if isinstance(a, Lang):
+            return str(b), a
+        if isinstance(b, Lang):
+            return str(a), b
+        return str(a), default_lang
+    lg = getattr(turn, "lang", default_lang)
+    return str(getattr(turn, "text", "")), (lg if isinstance(lg, Lang) else default_lang)
+
+
+def encode_target_graph_sequence(
+    graph: BinGraph,
+    vocab: ClosedOutputVocab,
+    *,
+    max_entity_slots: int,
+    input_graph: BinGraph | None = None,
+    fact_records: Sequence[Mapping[str, Any]] | None = None,
+    ep_concepts: Sequence[str] | None = None,
+    fact_cap: int | None = None,
+) -> tuple[list[int], list[int], list[str]]:
     """Build teacher-forced ``(dec_input_ids, pointer_targets, grammar_phases)`` aligned with ``BinBrain``."""
     it, lt, vs = vocab.encode_enum(graph.intent), vocab.encode_enum(graph.target_lang or Lang.UNKNOWN), vocab.vocab_size
     in_by_sid = {int(n.slot_id): n.concept_id for n in input_graph.nodes if n.kind != NodeKind.PAD and 0 <= int(n.slot_id) < max_entity_slots} if input_graph is not None else {}
@@ -717,26 +766,47 @@ def encode_target_graph_sequence(graph: BinGraph, vocab: ClosedOutputVocab, *, m
     for s_k in sorted(in_by_sid):
         if (cv := in_by_sid[s_k]) is not None and cv not in in_by_cid:
             in_by_cid[cv] = s_k
-    fact_dst: dict[str, int] = {}
-    for fk, r in enumerate(fact_records or ()):
-        if (dv := str(r.get("dst_id", ""))) and dv not in fact_dst:
-            fact_dst[dv] = fk
+    fact_dst_exact: dict[str, int] = {}
+    fact_dst_concept: dict[str, int] = {}
+    recs = fact_records or ()
+    for fk, r in enumerate(recs):
+        if (dv := str(r.get("dst_id") or "")) and dv not in fact_dst_exact:
+            fact_dst_exact[dv] = fk
+    for fk, r in enumerate(recs):
+        if dc := str(r.get("dst_concept_id") or ""):
+            fact_dst_concept[dc] = fk
+    ep_map: dict[str, int] = {}
+    for ek, ec in enumerate(ep_concepts or ()):
+        if ec and ec not in ep_map:
+            ep_map[ec] = ek
+    k_width = len(recs) if fact_cap is None else int(fact_cap)
     di, tg, ph = [vocab.bos_id, it, lt], [it, lt], ["INTENT", "TARGET_LANG"]
     for n in sorted((nd for nd in graph.nodes if nd.kind != NodeKind.PAD), key=lambda nd: int(nd.slot_id)):
         nk, sid, cid = vocab.encode_enum(n.kind), int(n.slot_id), n.concept_id
-        if cid is None:
+        meta_eid = next((mv for mk, mv in getattr(n, "metadata", ()) if mk == "entity_id" and mv), None)
+        if cid is None and meta_eid is None:
             pt = vocab.copy_slot_marker_id
         elif input_graph is not None:
-            if in_by_sid.get(sid) == cid:
+            if cid is not None and in_by_sid.get(sid) == cid:
                 pt = vs + sid
-            elif cid in in_by_cid:
+            elif cid is not None and cid in in_by_cid:
                 pt = vs + in_by_cid[cid]
-            elif cid in fact_dst:
-                pt = vs + max_entity_slots + fact_dst[cid]
+            elif meta_eid is not None and meta_eid in fact_dst_exact:
+                pt = vs + max_entity_slots + fact_dst_exact[meta_eid]
+            elif cid is not None and cid in fact_dst_exact:
+                pt = vs + max_entity_slots + fact_dst_exact[cid]
+            elif cid is not None and cid in fact_dst_concept:
+                pt = vs + max_entity_slots + fact_dst_concept[cid]
+            elif cid is not None and cid in ep_map:
+                pt = vs + max_entity_slots + k_width + ep_map[cid]
             else:
                 pt = vs + sid if 0 <= sid < max_entity_slots else vocab.copy_slot_marker_id
-        elif cid in fact_dst and not (0 <= sid < max_entity_slots):
-            pt = vs + max_entity_slots + fact_dst[cid]
+        elif not (0 <= sid < max_entity_slots) and meta_eid is not None and meta_eid in fact_dst_exact:
+            pt = vs + max_entity_slots + fact_dst_exact[meta_eid]
+        elif not (0 <= sid < max_entity_slots) and cid is not None and cid in fact_dst_exact:
+            pt = vs + max_entity_slots + fact_dst_exact[cid]
+        elif not (0 <= sid < max_entity_slots) and cid is not None and cid in fact_dst_concept:
+            pt = vs + max_entity_slots + fact_dst_concept[cid]
         else:
             pt = vs + sid if 0 <= sid < max_entity_slots else vocab.copy_slot_marker_id
         di.extend([nk, vocab.copy_slot_marker_id])
@@ -769,7 +839,7 @@ class SurfaceBatchCollator:
         self.max_oov_bytes, self.max_entity_slots = int(cfg.structure.max_oov_bytes), int(cfg.structure.max_entity_slots)
         self.max_facts_default, self.initial_topk = int(cfg.memory.retrieval.max_total_facts), int(cfg.memory.retrieval.initial_topk)
 
-    def _proto(self, cache: dict[str, np.ndarray], cid: str) -> np.ndarray:
+    def _proto(self, cache: dict[Any, np.ndarray], cid: str) -> np.ndarray:
         if (hit := cache.get(cid)) is not None:
             return hit
         if self.model is not None:
@@ -789,11 +859,68 @@ class SurfaceBatchCollator:
         cache[cid] = arr if (arr.shape == (self.d_c,) and bool(np.any(arr))) else compute_entity_embed(cid, concept_id=cid, dim=self.d_c)
         return cache[cid]
 
+    def _proto_with_meta(
+        self,
+        cache: dict[Any, np.ndarray],
+        cid: str,
+        *,
+        concept_id: str | None = None,
+        props: Sequence[str] = (),
+    ) -> np.ndarray:
+        """Resolve *cid* from store first; compose from ``concept_id`` + ``props`` only when absent/zero."""
+        prop_t = tuple(str(p) for p in props if p)
+        ckey = (cid, concept_id or "", prop_t)
+        if (hit := cache.get(ckey)) is not None:
+            return hit
+        row = self.store.get_concept(cid, include_rejected=True)
+        if row is not None and str(row.get("status", "")).strip().upper() in _INACTIVE_CONCEPT_STATUSES:
+            z = np.zeros((self.d_c,), dtype=np.float32)
+            cache[ckey] = z
+            return z
+        store_vec: np.ndarray | None = None
+        if self.model is not None:
+            try:
+                raw = self.model.concept_encoder.concept_prototype_d_c(self.store, cid)
+            except ValueError:
+                raw = None
+            if raw is not None and bool(np.any(raw)):
+                store_vec = np.asarray(raw, dtype=np.float32)
+        else:
+            blob = row.get("embed") if row is not None else None
+            raw_v = self.store.unpack_embed(blob, dim=self.d_c) if (blob is not None and int(getattr(self.store, "concept_vec_dim", -1)) == self.d_c) else None
+            if raw_v is not None and bool(np.any(raw_v)):
+                store_vec = np.asarray(raw_v, dtype=np.float32)
+        if store_vec is not None and store_vec.shape == (self.d_c,):
+            cache[ckey] = store_vec
+            return store_vec
+        if concept_id:
+            onto_v = self._proto(cache, concept_id)
+            prop_vs = [self._proto(cache, p) for p in prop_t]
+            if prop_vs:
+                prop_mean = np.mean(np.stack(prop_vs), axis=0, dtype=np.float32)
+                comp_v = (0.5 * (onto_v + prop_mean)).astype(np.float32)
+            else:
+                comp_v = onto_v
+            cache[ckey] = comp_v
+            return comp_v
+        fallback = self._proto(cache, cid)
+        cache[ckey] = fallback
+        return fallback
+
+    def _entity_parent_concept(self, cid: str) -> str | None:
+        if not cid.startswith("ENTITY:"):
+            return None
+        row = self.store.get_concept(cid)
+        if row is not None and str(row.get("status", "")).strip().upper() not in _INACTIVE_CONCEPT_STATUSES:
+            if pid := row.get("parent_id"):
+                return str(pid)
+        return None
+
     def analyze_text(self, text: str, lang: Lang) -> SurfaceAnalysis:
         """Analyze *text* via EN or VI soft lexicon lattice frontend."""
         return (self.vi_frontend if lang == Lang.VI else self.en_frontend).analyze(text, max_candidates=self.max_candidates, max_surface_len=self.max_surface_len, max_oov_bytes=self.max_oov_bytes)
 
-    def _pad_surfaces(self, analyses: Sequence[SurfaceAnalysis], pcache: dict[str, np.ndarray]) -> dict[str, torch.Tensor]:
+    def _pad_surfaces(self, analyses: Sequence[SurfaceAnalysis], pcache: dict[Any, np.ndarray]) -> dict[str, Any]:
         bsz, max_l = len(analyses), max(1, max((int(a.surf_bytes.shape[0]) for a in analyses), default=1))
         sb, sm = np.full((bsz, max_l, self.max_oov_bytes), PAD_ID, dtype=np.int16), np.zeros((bsz, max_l), dtype=np.bool_)
         cc = np.zeros((bsz, max_l, 4), dtype=np.int32)
@@ -804,20 +931,58 @@ class SurfaceBatchCollator:
             cb = min(self.max_oov_bytes, int(an.surf_bytes.shape[1]))
             sb[b, :sl, :cb], sm[b, :sl], cc[b, :sl] = an.surf_bytes[:, :cb], an.surf_mask, an.cand_closed_ids
             cv[b, :sl], cm[b, :sl] = an.build_cand_concept_vecs(lambda cid: self._proto(pcache, cid), concept_vec_dim=self.d_c, max_candidates=self.max_candidates, return_mask=True)
-        return {"surf_bytes": torch.from_numpy(sb), "surf_mask": torch.from_numpy(sm), "cand_closed_ids": torch.from_numpy(cc), "cand_concept_vecs": torch.from_numpy(cv), "cand_mask": torch.from_numpy(cm)}
+        return {
+            "surf_bytes": torch.from_numpy(sb),
+            "surf_mask": torch.from_numpy(sm),
+            "cand_closed_ids": torch.from_numpy(cc),
+            "cand_concept_vecs": torch.from_numpy(cv),
+            "cand_mask": torch.from_numpy(cm),
+            "turn_concepts": [frozenset(extract_surface_concepts(an)) for an in analyses],
+        }
 
-    def pack_facts(self, fact_lists: Sequence[Sequence[Mapping[str, Any]]], pcache: dict[str, np.ndarray] | None = None, *, max_facts: int | None = None) -> dict[str, torch.Tensor]:
+    def pack_facts(self, fact_lists: Sequence[Sequence[Mapping[str, Any]]], pcache: dict[Any, np.ndarray] | None = None, *, max_facts: int | None = None) -> dict[str, torch.Tensor]:
         """Pack per-example fact triple mappings into padded tensors with live entity prototypes."""
         fcap = self.max_facts_default if max_facts is None else require_strict_int(max_facts, "max_facts", minimum=0)
-        cache = {} if pcache is None else pcache
+        cache: dict[Any, np.ndarray] = {} if pcache is None else pcache
         bsz, cap = len(fact_lists), max(0, min(fcap, max((len(fl) for fl in fact_lists), default=0)))
         src, dst = np.zeros((bsz, cap, self.d_c), dtype=np.float32), np.zeros((bsz, cap, self.d_c), dtype=np.float32)
         rel, pol, fm = np.zeros((bsz, cap), dtype=np.int64), np.ones((bsz, cap), dtype=np.int64), np.zeros((bsz, cap), dtype=np.bool_)
         for b, fl in enumerate(fact_lists):
+            isa_map: dict[str, str] = {}
+            prop_map: dict[str, list[str]] = {}
+            for r in fl:
+                if int(r.get("polarity", 1)) <= 0:
+                    continue
+                rt, s_id, d_id = str(r.get("rel_type", "")).upper(), str(r["src_id"]), str(r["dst_id"])
+                if rt == "IS_A" and d_id.startswith("CONCEPT:") and s_id not in isa_map:
+                    isa_map[s_id] = d_id
+                elif rt == "HAS_PROP" and d_id.startswith("CONCEPT:"):
+                    plist = prop_map.setdefault(s_id, [])
+                    if d_id not in plist:
+                        plist.append(d_id)
             for k, r in enumerate(fl[:cap]):
-                src[b, k], dst[b, k] = self._proto(cache, str(r["src_id"])), self._proto(cache, str(r["dst_id"]))
+                s_id, d_id = str(r["src_id"]), str(r["dst_id"])
+                s_cid = r.get("src_concept_id") or isa_map.get(s_id)
+                d_cid = r.get("dst_concept_id") or isa_map.get(d_id)
+                s_props = tuple(r.get("src_props") or ()) or tuple(prop_map.get(s_id, ()))
+                d_props = tuple(r.get("dst_props") or ()) or tuple(prop_map.get(d_id, ()))
+                src[b, k] = self._proto_with_meta(cache, s_id, concept_id=(str(s_cid) if s_cid else None), props=s_props)
+                dst[b, k] = self._proto_with_meta(cache, d_id, concept_id=(str(d_cid) if d_cid else None), props=d_props)
                 rel[b, k], pol[b, k], fm[b, k] = edge_type_id(str(r["rel_type"])), int(r.get("polarity", 1)), True
         return {"fact_src_vecs": torch.from_numpy(src), "fact_dst_vecs": torch.from_numpy(dst), "fact_rel_ids": torch.from_numpy(rel), "fact_polarity": torch.from_numpy(pol), "fact_mask": torch.from_numpy(fm)}
+
+    def pack_ep_concepts(self, ep_lists: Sequence[Sequence[str]], pcache: dict[Any, np.ndarray] | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+        """Pack per-example episodic context ``CONCEPT:*`` lists -> ``(vecs [B, U, d_c], mask [B, U])``."""
+        cache: dict[Any, np.ndarray] = {} if pcache is None else pcache
+        bsz = len(ep_lists)
+        max_u = max((len(el) for el in ep_lists), default=0)
+        vecs = np.zeros((bsz, max_u, self.d_c), dtype=np.float32)
+        mask = np.zeros((bsz, max_u), dtype=np.bool_)
+        for b, el in enumerate(ep_lists):
+            for u, cid in enumerate(el):
+                vecs[b, u] = self._proto(cache, cid)
+                mask[b, u] = True
+        return torch.from_numpy(vecs), torch.from_numpy(mask)
 
     def _pack_constructions(
         self,
@@ -899,8 +1064,27 @@ class SurfaceBatchCollator:
             f"{prefix}query_slot_targets": torch.from_numpy(np.stack([td["query_mask"] for td in tds])).to(torch.float32),
         }
 
-    def _pack_dec(self, graphs: Sequence[BinGraph], *, input_graphs: Sequence[BinGraph] | None = None, fact_lists: Sequence[Sequence[Mapping[str, Any]]] | None = None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, list[list[str]]]:
-        enc = [encode_target_graph_sequence(g, self.vocab, max_entity_slots=self.max_entity_slots, input_graph=(None if input_graphs is None else input_graphs[i]), fact_records=(None if fact_lists is None else fact_lists[i])) for i, g in enumerate(graphs)]
+    def _pack_dec(
+        self,
+        graphs: Sequence[BinGraph],
+        *,
+        input_graphs: Sequence[BinGraph] | None = None,
+        fact_lists: Sequence[Sequence[Mapping[str, Any]]] | None = None,
+        ep_concept_lists: Sequence[Sequence[str]] | None = None,
+        fact_cap: int | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, list[list[str]]]:
+        enc = [
+            encode_target_graph_sequence(
+                g,
+                self.vocab,
+                max_entity_slots=self.max_entity_slots,
+                input_graph=(None if input_graphs is None else input_graphs[i]),
+                fact_records=(None if fact_lists is None else fact_lists[i]),
+                ep_concepts=(None if ep_concept_lists is None else ep_concept_lists[i]),
+                fact_cap=fact_cap,
+            )
+            for i, g in enumerate(graphs)
+        ]
         bsz, mt = len(graphs), max((len(x[0]) for x in enc), default=1)
         di, pt, pm = torch.full((bsz, mt), self.vocab.pad_id, dtype=torch.long), torch.full((bsz, mt), -100, dtype=torch.long), torch.zeros((bsz, mt), dtype=torch.bool)
         ph_b: list[list[str]] = []
@@ -934,7 +1118,7 @@ class SurfaceBatchCollator:
             bgs.append(~hm)
         return torch.from_numpy(np.stack(tgts)), (surf_mask & torch.from_numpy(np.stack(bgs)))
 
-    def _retrieve_facts(self, an: SurfaceAnalysis, pcache: dict[str, np.ndarray], top_k: int, *, include_ontology: bool = True) -> list[dict[str, Any]]:
+    def _retrieve_facts(self, an: SurfaceAnalysis, pcache: dict[Any, np.ndarray], top_k: int, *, include_ontology: bool = True) -> list[dict[str, Any]]:
         seeds = list(dict.fromkeys(c for row in an.cand_concept_ids for c in row if c and not c.startswith("FUNC:")))
         if not seeds or top_k <= 0:
             return []
@@ -942,24 +1126,54 @@ class SurfaceBatchCollator:
         if int(getattr(self.store, "concept_vec_dim", -1)) == self.d_c:
             mv = np.mean(np.stack([self._proto(pcache, c) for c in seeds]), axis=0, dtype=np.float32)
             q_emb = mv if float(np.linalg.norm(mv)) > 1e-12 else None
-        return [{"src_id": h.src_id, "rel_type": h.rel_type, "dst_id": h.dst_id, "polarity": int(h.polarity), "confidence": float(h.confidence)} for h in self.store.hybrid_retrieve(seed_entities=seeds, query_embed=q_emb, top_k=top_k, active_only=True, include_ontology=include_ontology)]
+        out_recs: list[dict[str, Any]] = []
+        for h in self.store.hybrid_retrieve(seed_entities=seeds, query_embed=q_emb, top_k=top_k, active_only=True, include_ontology=include_ontology):
+            rec: dict[str, Any] = {"src_id": h.src_id, "rel_type": h.rel_type, "dst_id": h.dst_id, "polarity": int(h.polarity), "confidence": float(h.confidence)}
+            if s_cid := self._entity_parent_concept(str(h.src_id)):
+                rec["src_concept_id"] = s_cid
+            if d_cid := self._entity_parent_concept(str(h.dst_id)):
+                rec["dst_concept_id"] = d_cid
+            out_recs.append(rec)
+        return out_recs
 
-    def collate_curriculum(self, examples: Sequence[CurriculumExample], *, retrieve_facts: bool = True, include_ontology: bool = True, include_constructions: bool = True, max_facts: int | None = None, device: torch.device | str | None = None) -> dict[str, Any]:
+    def collate_curriculum(
+        self,
+        examples: Sequence[CurriculumExample],
+        *,
+        retrieve_facts: bool = True,
+        include_ontology: bool = True,
+        include_constructions: bool = True,
+        max_facts: int | None = None,
+        stage_multihop: bool = False,
+        max_ep_concepts: int = 64,
+        device: torch.device | str | None = None,
+    ) -> dict[str, Any]:
         """Collate :class:`CurriculumExample` items into model inputs and multi-stage targets."""
         if not examples:
             raise ValueError("collate_curriculum requires at least one CurriculumExample")
         fcap = self.max_facts_default if max_facts is None else require_strict_int(max_facts, "max_facts", minimum=0)
-        pcache: dict[str, np.ndarray] = {}
+        pcache: dict[Any, np.ndarray] = {}
         with scoped_store_cache(self.store):
             analyses = [self.analyze_text(ex.input_text, ex.input_lang) for ex in examples]
             surf = self._pad_surfaces(analyses, pcache)
             flists: list[list[dict[str, Any]]] = []
+            n_gold_hops: list[int] = []
             for ex, an in zip(examples, analyses, strict=True):
                 recs, seen = [], set()
                 for hop in (ex.hop_chain.hops[:fcap] if ex.hop_chain is not None else ()):
                     if (fk := (hop.src_id, hop.rel_type, hop.dst_id, 1)) not in seen:
                         seen.add(fk)
-                        recs.append({"src_id": hop.src_id, "rel_type": hop.rel_type, "dst_id": hop.dst_id, "polarity": 1})
+                        rec: dict[str, Any] = {"src_id": hop.src_id, "rel_type": hop.rel_type, "dst_id": hop.dst_id, "polarity": 1}
+                        if s_cid := (getattr(hop, "src_concept_id", None) or self._entity_parent_concept(str(hop.src_id))):
+                            rec["src_concept_id"] = str(s_cid)
+                        if d_cid := (getattr(hop, "dst_concept_id", None) or self._entity_parent_concept(str(hop.dst_id))):
+                            rec["dst_concept_id"] = str(d_cid)
+                        if s_props := tuple(getattr(hop, "src_props", ()) or ()):
+                            rec["src_props"] = s_props
+                        if d_props := tuple(getattr(hop, "dst_props", ()) or ()):
+                            rec["dst_props"] = d_props
+                        recs.append(rec)
+                n_gold_hops.append(len(recs))
                 if retrieve_facts and len(recs) < fcap:
                     for r in self._retrieve_facts(an, pcache, min(self.initial_topk, fcap - len(recs)), include_ontology=include_ontology):
                         if (fk := (str(r["src_id"]), str(r["rel_type"]), str(r["dst_id"]), int(r["polarity"]))) not in seen:
@@ -967,9 +1181,45 @@ class SurfaceBatchCollator:
                             recs.append(r)
                 flists.append(recs)
             facts = self.pack_facts(flists, pcache, max_facts=fcap)
+            cap = int(facts["fact_src_vecs"].shape[1])
+            staged_counts = torch.zeros((len(examples),), dtype=torch.long)
+            if stage_multihop:
+                for b, ex in enumerate(examples):
+                    if ex.hop_chain is not None and ex.hop_chain.depth >= 2:
+                        sc = min(n_gold_hops[b], cap)
+                        if sc >= 2:
+                            staged_counts[b] = sc
+                            facts["fact_mask"][b, 1:sc] = False
+            ep_lists: list[list[str]] = [[] for _ in examples]
+            if max_ep_concepts > 0 and any(getattr(ex, "context_turns", None) for ex in examples):
+                ep_lim = int(max_ep_concepts)
+                for b, (ex, an) in enumerate(zip(examples, analyses, strict=True)):
+                    if not ex.context_turns:
+                        continue
+                    ctx_cids: set[str] = set()
+                    for ct in ex.context_turns:
+                        ct_text, ct_lang = _parse_context_turn(ct, ex.input_lang)
+                        if ct_text:
+                            ctx_cids.update(extract_surface_concepts(self.analyze_text(ct_text, ct_lang)))
+                    cur_cids = extract_surface_concepts(an)
+                    fact_dst_cids: set[str] = set()
+                    for r in flists[b][:cap]:
+                        if isinstance((dv := r.get("dst_id")), str) and dv.startswith("CONCEPT:"):
+                            fact_dst_cids.add(dv)
+                        if isinstance((dc := r.get("dst_concept_id")), str) and dc.startswith("CONCEPT:"):
+                            fact_dst_cids.add(dc)
+                    ep_lists[b] = sorted(ctx_cids - cur_cids - fact_dst_cids)[:ep_lim]
+            max_u = max((len(el) for el in ep_lists), default=0)
+            ep_pack = self.pack_ep_concepts(ep_lists, pcache) if max_u > 0 else None
             in_gs, out_gs = [e.input_graph for e in examples], [e.target_graph for e in examples]
             in_t, out_t = self._pack_graphs(in_gs, "parse_"), self._pack_graphs(out_gs)
-            di, pt, pm, ph = self._pack_dec(out_gs, input_graphs=in_gs, fact_lists=[fl[:fcap] for fl in flists])
+            di, pt, pm, ph = self._pack_dec(
+                out_gs,
+                input_graphs=in_gs,
+                fact_lists=[fl[:cap] for fl in flists],
+                ep_concept_lists=(ep_lists if max_u > 0 else None),
+                fact_cap=cap,
+            )
             p_stt, p_bg = self._pack_slot_align(in_gs, analyses, surf["surf_mask"], fallback_graphs=out_gs)
             t_stt, t_bg = self._pack_slot_align(out_gs, analyses, surf["surf_mask"])
             cx = self._pack_constructions(
@@ -978,26 +1228,46 @@ class SurfaceBatchCollator:
                 [e.target_construction_id or e.construction_id for e in examples],
                 target_frames=[e.target_frame for e in examples],
             ) if include_constructions else {}
-        bsz = len(examples)
-        ag, asl, arl = torch.zeros((bsz,)), torch.full((bsz,), -100, dtype=torch.long), torch.full((bsz,), -100, dtype=torch.long)
-        arl_rows: list[list[int]] = [[] for _ in range(bsz)]
-        pairs: list[tuple[int, int, str]] = []
-        for b, ex in enumerate(examples):
-            first_sid = None
-            for n in ex.input_graph.nodes:
-                if 0 <= (sid := int(n.slot_id)) < self.max_entity_slots and n.concept_id:
-                    pairs.append((b, sid, str(n.concept_id)))
-                    first_sid = sid if first_sid is None else first_sid
-            if (ch := ex.hop_chain) is not None and ch.depth >= 2 and ch.hops:
-                ag[b], asl[b] = 1.0, (0 if first_sid is None else first_sid)
-                rel_names = list(ch.bridge_relations) if ch.bridge_relations else [h.rel_type for h in ch.hops]
-                arl_rows[b] = [edge_type_id(rn) for rn in rel_names]
-                arl[b] = arl_rows[b][0]
+            bsz = len(examples)
+            ag, asl, arl = torch.zeros((bsz,)), torch.full((bsz,), -100, dtype=torch.long), torch.full((bsz,), -100, dtype=torch.long)
+            arl_rows: list[list[int]] = [[] for _ in range(bsz)]
+            acand_rows: list[list[int]] = [[] for _ in range(bsz)]
+            pairs: list[tuple[int, int, str]] = []
+            for b, ex in enumerate(examples):
+                first_sid: int | None = None
+                first_ent_sid: int | None = None
+                in_cid_to_sid: dict[str, int] = {}
+                for n in ex.input_graph.nodes:
+                    if 0 <= (sid := int(n.slot_id)) < self.max_entity_slots and n.concept_id:
+                        cid_s = str(n.concept_id)
+                        pairs.append((b, sid, cid_s))
+                        first_sid = sid if first_sid is None else first_sid
+                        if n.kind == NodeKind.ENTITY and first_ent_sid is None:
+                            first_ent_sid = sid
+                        if cid_s not in in_cid_to_sid:
+                            in_cid_to_sid[cid_s] = sid
+                if (ch := ex.hop_chain) is not None and ch.depth >= 2 and ch.hops:
+                    h0 = ch.hops[0]
+                    h0_cid = getattr(h0, "src_concept_id", None) or self._entity_parent_concept(str(h0.src_id)) or str(h0.src_id)
+                    q_sid = in_cid_to_sid.get(str(h0_cid))
+                    if q_sid is None:
+                        q_sid = first_ent_sid if first_ent_sid is not None else (0 if first_sid is None else first_sid)
+                    ag[b], asl[b] = 1.0, q_sid
+                    rel_names = list(ch.bridge_relations) if ch.bridge_relations else [h.rel_type for h in ch.hops]
+                    arl_rows[b] = [edge_type_id(rn) for rn in rel_names]
+                    arl[b] = arl_rows[b][0]
+                    avail_h = min(n_gold_hops[b], cap)
+                    acand_rows[b] = [
+                        q_sid if s_i == 0 else (self.max_entity_slots + (s_i - 1) if (s_i - 1) < avail_h else -100)
+                        for s_i in range(len(arl_rows[b]))
+                    ]
         max_ar_len = max((len(r) for r in arl_rows), default=0)
         arl_seq = torch.full((bsz, max_ar_len), -100, dtype=torch.long)
+        acand_seq = torch.full((bsz, max_ar_len), -100, dtype=torch.long)
         for b, r_ids in enumerate(arl_rows):
             if r_ids:
                 arl_seq[b, : len(r_ids)] = torch.tensor(r_ids, dtype=torch.long)
+                acand_seq[b, : len(acand_rows[b])] = torch.tensor(acand_rows[b], dtype=torch.long)
         kf = torch.tensor([0.0 if e.is_unknown else 1.0 for e in examples], dtype=torch.float32)
         batch: dict[str, Any] = {
             **surf, **facts, **in_t, **out_t, **cx,
@@ -1005,12 +1275,17 @@ class SurfaceBatchCollator:
             "parse_slot_token_targets": p_stt, "parse_bg_token_mask": p_bg,
             "slot_token_targets": t_stt, "bg_token_mask": t_bg,
             "hop_depths": torch.tensor([max(1, int(e.hop_chain.depth if e.hop_chain is not None else e.hop_depth)) for e in examples], dtype=torch.long),
-            "active_gate_targets": ag, "active_slot_targets": asl, "active_rel_targets": arl, "active_rel_seq_targets": arl_seq,
+            "active_gate_targets": ag, "active_slot_targets": asl, "active_rel_targets": arl,
+            "active_rel_seq_targets": arl_seq, "active_cand_seq_targets": acand_seq,
             "y_known": kf, "y_consistent": torch.ones((bsz,)), "y_grounded": kf.clone(),
             "is_unknown": torch.tensor([bool(e.is_unknown) for e in examples], dtype=torch.bool),
             "levels": torch.tensor([int(e.level) for e in examples], dtype=torch.long),
             "slot_concept_pairs": pairs, "example_ids": [e.example_id for e in examples], "num_examples": bsz,
         }
+        if stage_multihop and bool((staged_counts >= 2).any().item()):
+            batch["staged_hop_counts"] = staged_counts
+        if ep_pack is not None:
+            batch["ep_concept_vecs"], batch["ep_concept_mask"] = ep_pack
         return move_batch_to_device(batch, device) if device is not None else batch
 
     def collate_verifier(self, examples: Sequence[VerifierExample], *, include_constructions: bool = False, max_facts: int | None = None, device: torch.device | str | None = None) -> dict[str, Any]:
@@ -1079,9 +1354,9 @@ def move_batch_to_device(batch: Mapping[str, Any], device: torch.device | str, *
     return {k: (v.to(device=dev, non_blocking=nb) if isinstance(v, torch.Tensor) else v) for k, v in batch.items()}
 
 
-def collate_curriculum_examples(examples: Sequence[CurriculumExample], *, store: MemoryStore, cfg: EffectiveConfig, model: BinCoreModel | None = None, vocab: ClosedOutputVocab | None = None, collator: SurfaceBatchCollator | None = None, retrieve_facts: bool = True, include_ontology: bool = True, include_constructions: bool = True, max_facts: int | None = None, device: torch.device | str | None = None) -> dict[str, Any]:
+def collate_curriculum_examples(examples: Sequence[CurriculumExample], *, store: MemoryStore, cfg: EffectiveConfig, model: BinCoreModel | None = None, vocab: ClosedOutputVocab | None = None, collator: SurfaceBatchCollator | None = None, retrieve_facts: bool = True, include_ontology: bool = True, include_constructions: bool = True, max_facts: int | None = None, stage_multihop: bool = False, max_ep_concepts: int = 64, device: torch.device | str | None = None) -> dict[str, Any]:
     """Convenience wrapper around :meth:`SurfaceBatchCollator.collate_curriculum`."""
-    return (collator or SurfaceBatchCollator(store, cfg, model=model, vocab=vocab)).collate_curriculum(examples, retrieve_facts=retrieve_facts, include_ontology=include_ontology, include_constructions=include_constructions, max_facts=max_facts, device=device)
+    return (collator or SurfaceBatchCollator(store, cfg, model=model, vocab=vocab)).collate_curriculum(examples, retrieve_facts=retrieve_facts, include_ontology=include_ontology, include_constructions=include_constructions, max_facts=max_facts, stage_multihop=stage_multihop, max_ep_concepts=max_ep_concepts, device=device)
 
 
 def collate_verifier_examples(examples: Sequence[VerifierExample], *, store: MemoryStore, cfg: EffectiveConfig, model: BinCoreModel | None = None, vocab: ClosedOutputVocab | None = None, collator: SurfaceBatchCollator | None = None, include_constructions: bool = False, max_facts: int | None = None, device: torch.device | str | None = None) -> dict[str, Any]:
@@ -1146,7 +1421,7 @@ __all__ = [
     "assert_all_finite_json", "capture_rng_state", "check_checkpoint_config_compat",
     "collate_curriculum_examples", "collate_recall_episode", "collate_verifier_examples",
     "edge_type_id", "encode_batch_concepts", "encode_batch_facts", "encode_target_graph_sequence",
-    "ensure_repo_root", "extract_mup_settings", "extract_state_dict", "extract_verifier_sizes", "extract_verifier_temperature",
+    "ensure_repo_root", "extract_mup_settings", "extract_state_dict", "extract_surface_concepts", "extract_verifier_sizes", "extract_verifier_temperature",
     "is_der_pp_enabled", "is_finite_float", "load_unified_checkpoint",
     "make_curriculum_generator", "move_batch_to_device", "normalize_verifier_temperature", "open_memory_store",
     "parse_ablation_flags", "parse_pack_args", "parse_variant_list", "probe_cuda_capabilities",

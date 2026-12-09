@@ -15,6 +15,7 @@ import torch.nn.functional as F
 
 from scripts._common import (
     SurfaceBatchCollator,
+    _parse_context_turn,
     encode_batch_concepts,
     encode_batch_facts,
     is_der_pp_enabled,
@@ -125,23 +126,37 @@ def ensure_fallback_facts(batch: dict[str, Any], store: MemoryStore, collator: S
         and bool((src.abs().sum() + dst.abs().sum()).item() > 0.0)
         and (not isinstance(fm, torch.Tensor) or bool(fm.any().item()))
     )
+    def _with_shifted_ep(updated: dict[str, Any], old_k: int, new_k: int) -> dict[str, Any]:
+        delta_k = new_k - old_k
+        if delta_k != 0 and "ep_concept_vecs" in updated and isinstance((pt := updated.get("pointer_targets")), torch.Tensor):
+            ep_base = int(collator.vocab.vocab_size) + int(collator.max_entity_slots) + old_k
+            updated["pointer_targets"] = torch.where(pt >= ep_base, pt + delta_k, pt)
+        return updated
+
     if already_one:
         # Append 1 ontology fact at index 1 so any pointer_targets referencing fact[0] stay valid!
         extra_one = [fl[:1] for fl in per_b]
         if any(extra_one):
             pf = collator.pack_facts(extra_one, max_facts=1)
-            if pf["fact_src_vecs"].shape[1] > 0:
-                return {
-                    **batch,
-                    "fact_src_vecs": torch.cat([src, pf["fact_src_vecs"].to(src.dtype)], dim=1),
-                    "fact_dst_vecs": torch.cat([dst, pf["fact_dst_vecs"].to(dst.dtype)], dim=1),
-                    "fact_rel_ids": torch.cat([batch["fact_rel_ids"], pf["fact_rel_ids"]], dim=1),
-                    "fact_polarity": torch.cat([batch["fact_polarity"], pf["fact_polarity"]], dim=1),
-                    "fact_mask": torch.cat([fm if isinstance(fm, torch.Tensor) else torch.ones((bsz, 1), dtype=torch.bool), pf["fact_mask"]], dim=1),
-                }
+            add_k = int(pf["fact_src_vecs"].shape[1])
+            if add_k > 0:
+                return _with_shifted_ep(
+                    {
+                        **batch,
+                        "fact_src_vecs": torch.cat([src, pf["fact_src_vecs"].to(src.dtype)], dim=1),
+                        "fact_dst_vecs": torch.cat([dst, pf["fact_dst_vecs"].to(dst.dtype)], dim=1),
+                        "fact_rel_ids": torch.cat([batch["fact_rel_ids"], pf["fact_rel_ids"]], dim=1),
+                        "fact_polarity": torch.cat([batch["fact_polarity"], pf["fact_polarity"]], dim=1),
+                        "fact_mask": torch.cat([fm if isinstance(fm, torch.Tensor) else torch.ones((bsz, 1), dtype=torch.bool), pf["fact_mask"]], dim=1),
+                    },
+                    old_k=1,
+                    new_k=1 + add_k,
+                )
         return batch
     if any(per_b):
-        return {**batch, **collator.pack_facts(per_b, max_facts=2)}
+        old_k = int(src.shape[1]) if (isinstance(src, torch.Tensor) and src.ndim == 3) else 0
+        pf = collator.pack_facts(per_b, max_facts=2)
+        return _with_shifted_ep({**batch, **pf}, old_k=old_k, new_k=int(pf["fact_src_vecs"].shape[1]))
     return batch
 
 
@@ -181,103 +196,131 @@ def _roll_context_for_example(
     return ml, lm, ds
 
 
-@torch.no_grad()
 def build_multiturn_context(
     model: BinCoreModel, collator: SurfaceBatchCollator, recall_ep: AssociativeRecallEpisode | None,
     *, step_idx: int, batch_size: int, window_turns: int, device: torch.device,
     examples: Sequence[CurriculumExample] | None = None,
+    grad_last_turns: int = 0, max_window_override: int | None = None, cbp: Any = None,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
     """Encode real ``ex.context_turns`` (or rotated recall turns) as pooled ``y_final`` -> ``(m_local, local_mask, prev_delta)``."""
     if batch_size <= 0:
         return None, None, None
-    max_win = max(1, min(int(window_turns), 4))
-    r_ctx = min(2, int(model.cfg.hardware.r_max_train))
+    win_cap = int(max_window_override) if max_window_override is not None else min(int(window_turns), 4)
+    max_win = max(1, win_cap)
+    k_grad_turns = max(0, int(grad_last_turns))
+    r_ctx = 1 if k_grad_turns > 0 else min(2, int(model.cfg.hardware.r_max_train))
     bos_id = int(model.coda.vocab.bos_id)
 
     if examples is not None and len(examples) == batch_size and any(getattr(ex, "context_turns", None) for ex in examples):
         ctxs = [list(ex.context_turns)[-max_win:] for ex in examples]
         max_t = max(len(c) for c in ctxs)
         d_model = int(model.cfg.preset.d_model)
-        m_local = torch.zeros((batch_size, max_t, d_model), device=device, dtype=torch.float32)
+        grad_starts = [max(0, len(c) - k_grad_turns) for c in ctxs]
         local_mask = torch.zeros((batch_size, max_t), device=device, dtype=torch.bool)
+        m_slots: list[torch.Tensor] = []
         delta_state: torch.Tensor | None = None
+        was_train = model.training
+        cbp_ctx = cbp.no_track() if (cbp is not None and hasattr(cbp, "no_track")) else contextlib.nullcontext()
+        try:
+            with cbp_ctx, scoped_store_cache(collator.store):
+                for t in range(max_t):
+                    active = [b for b, c in enumerate(ctxs) if t < len(c)]
+                    row_grad = [k_grad_turns > 0 and t >= grad_starts[b] for b in active]
+                    step_wants_grad = any(row_grad) and torch.is_grad_enabled()
+                    model.train(was_train if step_wants_grad else False)
+                    parsed = [_parse_context_turn(ctxs[b][t], examples[b].input_lang) for b in active]
+                    tb = collator._pad_surfaces([collator.analyze_text(txt, lg) for txt, lg in parsed], {})
+                    idx_t = torch.tensor(active, device=device, dtype=torch.long)
+                    dec_ids = torch.full((len(active), 1), bos_id, device=device, dtype=torch.long)
+                    ml_in = torch.stack(m_slots, dim=1).index_select(0, idx_t) if t > 0 else None
+                    lm_in = local_mask.index_select(0, idx_t)[:, :t] if t > 0 else None
+                    ds_in = delta_state.index_select(0, idx_t) if delta_state is not None else None
+                    grad_ctx = contextlib.nullcontext() if step_wants_grad else torch.no_grad()
+                    with grad_ctx:
+                        t_out = model(
+                            tb["surf_bytes"].to(device), tb["surf_mask"].to(device),
+                            tb["cand_closed_ids"].to(device), tb["cand_concept_vecs"].to(device),
+                            cand_mask=tb["cand_mask"].to(device),
+                            m_local=ml_in, local_mask=lm_in, delta_state=ds_in,
+                            dec_input_ids=dec_ids, fixed_steps=r_ctx,
+                            enable_halting=False, enable_delta_update=True,
+                        )
+                        y_raw = masked_mean_pool(t_out.y_final, t_out.node_mask).to(dtype=torch.float32)
+                    if not step_wants_grad:
+                        y_vec = y_raw.detach()
+                    elif all(row_grad):
+                        y_vec = y_raw
+                    else:
+                        rg_m = torch.tensor(row_grad, device=device, dtype=torch.bool).unsqueeze(-1)
+                        y_vec = torch.where(rg_m, y_raw, y_raw.detach())
+                    slot_t = torch.zeros((batch_size, d_model), device=device, dtype=torch.float32).index_copy(0, idx_t, y_vec)
+                    m_slots.append(slot_t)
+                    local_mask[idx_t, t] = True
+                    if t_out.delta_state is not None:
+                        ds_raw = t_out.delta_state.to(dtype=torch.float32)
+                        if not step_wants_grad:
+                            ds_step = ds_raw.detach()
+                        elif all(row_grad):
+                            ds_step = ds_raw
+                        else:
+                            rg_d = torch.tensor(row_grad, device=device, dtype=torch.bool).view(len(active), *([1] * (ds_raw.ndim - 1)))
+                            ds_step = torch.where(rg_d, ds_raw, ds_raw.detach())
+                        if delta_state is None:
+                            delta_state = torch.zeros((batch_size, *ds_step.shape[1:]), device=device, dtype=torch.float32)
+                        act_m = torch.zeros((batch_size,), device=device, dtype=torch.bool)
+                        act_m[idx_t] = True
+                        ds_upd = torch.zeros_like(delta_state).index_copy(0, idx_t, ds_step)
+                        delta_state = torch.where(act_m.view(batch_size, *([1] * (delta_state.ndim - 1))), ds_upd, delta_state)
+        finally:
+            model.train(was_train)
+        return torch.stack(m_slots, dim=1), local_mask, delta_state
+
+    with torch.no_grad():
+        if recall_ep is None or len(recall_ep.turns) < 2:
+            return None, None, None
+        turns = recall_ep.turns
+        nt = len(turns)
+        win = min(nt, max(2, max_win))
+        base = (max(1, step_idx) - 1) % nt
+        uniq_idx: list[int] = []
+        pos_map: dict[int, int] = {}
+        rows_idx: list[list[int]] = []
+        for b in range(batch_size):
+            row: list[int] = []
+            for j in range(win):
+                ti = (base + b + j) % nt
+                if ti not in pos_map:
+                    pos_map[ti] = len(uniq_idx)
+                    uniq_idx.append(ti)
+                row.append(pos_map[ti])
+            rows_idx.append(row)
+        tb = collator.collate_recall_turns([turns[i] for i in uniq_idx])
         was_train = model.training
         model.eval()
         try:
-            with scoped_store_cache(collator.store):
-                for t in range(max_t):
-                    active = [b for b, c in enumerate(ctxs) if t < len(c)]
-                    tb = collator._pad_surfaces([collator.analyze_text(ctxs[b][t].text, ctxs[b][t].lang) for b in active], {})
-                    idx_t = torch.tensor(active, device=device, dtype=torch.long)
-                    dec_ids = torch.full((len(active), 1), bos_id, device=device, dtype=torch.long)
-                    ml_in = m_local.index_select(0, idx_t)[:, :t, :] if t > 0 else None
-                    lm_in = local_mask.index_select(0, idx_t)[:, :t] if t > 0 else None
-                    ds_in = delta_state.index_select(0, idx_t) if delta_state is not None else None
-                    t_out = model(
-                        tb["surf_bytes"].to(device), tb["surf_mask"].to(device),
-                        tb["cand_closed_ids"].to(device), tb["cand_concept_vecs"].to(device),
-                        cand_mask=tb["cand_mask"].to(device),
-                        m_local=ml_in, local_mask=lm_in, delta_state=ds_in,
-                        dec_input_ids=dec_ids, fixed_steps=r_ctx,
-                        enable_halting=False, enable_delta_update=True,
-                    )
-                    y_vec = masked_mean_pool(t_out.y_final, t_out.node_mask).detach().to(dtype=m_local.dtype)
-                    m_local[idx_t, t, :] = y_vec
-                    local_mask[idx_t, t] = True
-                    if t_out.delta_state is not None:
-                        ds_step = t_out.delta_state.detach()
-                        if delta_state is None:
-                            delta_state = torch.zeros((batch_size, *ds_step.shape[1:]), device=device, dtype=ds_step.dtype)
-                        delta_state[idx_t] = ds_step
+            dec_ids = torch.full((len(uniq_idx), 1), bos_id, device=device, dtype=torch.long)
+            t_out = model(
+                tb["surf_bytes"].to(device), tb["surf_mask"].to(device),
+                tb["cand_closed_ids"].to(device), tb["cand_concept_vecs"].to(device),
+                cand_mask=tb["cand_mask"].to(device),
+                dec_input_ids=dec_ids, fixed_steps=r_ctx,
+                enable_halting=False, enable_delta_update=True,
+            )
+            y_pooled = masked_mean_pool(t_out.y_final, t_out.node_mask).detach()
+            idx_t = torch.tensor(rows_idx, device=device, dtype=torch.long)
+            m_local = y_pooled.index_select(0, idx_t.reshape(-1)).view(batch_size, win, -1).contiguous()
+            local_mask = torch.ones((batch_size, win), device=device, dtype=torch.bool)
+            prev_delta: torch.Tensor | None = None
+            if model.delta_memory is not None:
+                x_pooled = masked_mean_pool(t_out.x_node, t_out.node_mask).detach()
+                x_win = x_pooled.index_select(0, idx_t.reshape(-1)).view(batch_size, win, -1)
+                ds: torch.Tensor | None = None
+                for t in range(min(win, 2)):
+                    ds = model.delta_memory.step(x_win[:, t, :], state=ds, update=True).state
+                prev_delta = ds.detach() if ds is not None else None
         finally:
             model.train(was_train)
-        return m_local, local_mask, delta_state
-
-    if recall_ep is None or len(recall_ep.turns) < 2:
-        return None, None, None
-    turns = recall_ep.turns
-    nt = len(turns)
-    win = min(nt, max(2, max_win))
-    base = (max(1, step_idx) - 1) % nt
-    uniq_idx: list[int] = []
-    pos_map: dict[int, int] = {}
-    rows_idx: list[list[int]] = []
-    for b in range(batch_size):
-        row: list[int] = []
-        for j in range(win):
-            ti = (base + b + j) % nt
-            if ti not in pos_map:
-                pos_map[ti] = len(uniq_idx)
-                uniq_idx.append(ti)
-            row.append(pos_map[ti])
-        rows_idx.append(row)
-    tb = collator.collate_recall_turns([turns[i] for i in uniq_idx])
-    was_train = model.training
-    model.eval()
-    try:
-        dec_ids = torch.full((len(uniq_idx), 1), bos_id, device=device, dtype=torch.long)
-        t_out = model(
-            tb["surf_bytes"].to(device), tb["surf_mask"].to(device),
-            tb["cand_closed_ids"].to(device), tb["cand_concept_vecs"].to(device),
-            cand_mask=tb["cand_mask"].to(device),
-            dec_input_ids=dec_ids, fixed_steps=r_ctx,
-            enable_halting=False, enable_delta_update=True,
-        )
-        y_pooled = masked_mean_pool(t_out.y_final, t_out.node_mask).detach()
-        idx_t = torch.tensor(rows_idx, device=device, dtype=torch.long)
-        m_local = y_pooled.index_select(0, idx_t.reshape(-1)).view(batch_size, win, -1).contiguous()
-        local_mask = torch.ones((batch_size, win), device=device, dtype=torch.bool)
-        prev_delta: torch.Tensor | None = None
-        if model.delta_memory is not None:
-            x_pooled = masked_mean_pool(t_out.x_node, t_out.node_mask).detach()
-            x_win = x_pooled.index_select(0, idx_t.reshape(-1)).view(batch_size, win, -1)
-            ds: torch.Tensor | None = None
-            for t in range(min(win, 2)):
-                ds = model.delta_memory.step(x_win[:, t, :], state=ds, update=True).state
-            prev_delta = ds.detach() if ds is not None else None
-    finally:
-        model.train(was_train)
-    return m_local, local_mask, prev_delta
+        return m_local, local_mask, prev_delta
 
 
 def collate_jepa_pair(
@@ -418,18 +461,51 @@ def compute_batch_loss(
 
     m_ext, ext_mask = encode_batch_facts(model, batch, device=dev)
     m_local, local_mask, prev_delta = multiturn_ctx if multiturn_ctx is not None else (None, None, None)
+    call_kwargs = dict(forward_kwargs)
+    if (ep_vecs := batch.get("ep_concept_vecs")) is not None:
+        call_kwargs["ep_concept_vecs"] = ep_vecs.to(dev)
+        if (ep_mask := batch.get("ep_concept_mask")) is not None:
+            call_kwargs["ep_concept_mask"] = ep_mask.to(dev)
+    if "staged_hop_counts" in batch and model.training and "active_retrieval_fn" not in call_kwargs:
+        staged_hc = [int(v) for v in batch["staged_hop_counts"].tolist()]
+
+        def _staged_reveal_cb(
+            r: int,
+            _ret_out: Any,
+            _z_det: torch.Tensor,
+            cur_m_ext: torch.Tensor | None,
+            cur_ext_mask: torch.Tensor | None,
+        ) -> tuple[torch.Tensor | None, torch.Tensor | None, int, None]:
+            if cur_ext_mask is None:
+                return cur_m_ext, cur_ext_mask, 0, None
+            new_mask = cur_ext_mask.clone()
+            k_lim = int(new_mask.shape[1])
+            added = 0
+            if 1 <= r < k_lim:
+                n_rows = min(len(staged_hc), int(new_mask.shape[0]))
+                for b_i in range(n_rows):
+                    if r < staged_hc[b_i] and not bool(new_mask[b_i, r].item()):
+                        new_mask[b_i, r] = True
+                        added += 1
+            return cur_m_ext, new_mask, added, None
+
+        call_kwargs["active_retrieval_fn"] = _staged_reveal_cb
+        call_kwargs["force_active_retrieval_cb"] = True
     out = model(
         batch["surf_bytes"].to(dev), batch["surf_mask"].to(dev),
         batch["cand_closed_ids"].to(dev), batch["cand_concept_vecs"].to(dev),
         cand_mask=batch["cand_mask"].to(dev),
         m_local=m_local, local_mask=local_mask, m_ext=m_ext, ext_mask=ext_mask, delta_state=prev_delta,
         dec_input_ids=batch["dec_input_ids"].to(dev), grammar_phases=batch["grammar_phases"],
-        **dict(forward_kwargs),
+        **call_kwargs,
     )
 
     p_nm = batch["parse_node_mask"].to(dev)
     t_nm = batch["node_mask"].to(dev)
-    p_struct = parse_loss(edge_logits=out.prelude_out.edge_logits, edge_targets=batch["parse_edge_targets"].to(dev), node_mask=p_nm, cfg=eff)
+    p_struct = parse_loss(
+        edge_logits=out.prelude_out.edge_logits, edge_targets=batch["parse_edge_targets"].to(dev),
+        node_mask=p_nm, cfg=eff, mask_edge_diagonal=True, edge_no_edge_weight=0.25,
+    )
     # Supervise slot presence against target_graph node_mask so L0 translation/QA emit exact active slots.
     pres_bce = F.binary_cross_entropy_with_logits(out.prelude_out.slot_presence_logits.float(), t_nm.float())
     sa_loss = (
@@ -453,7 +529,7 @@ def compute_batch_loss(
         node_mask=batch["node_mask"].to(dev), node_mod_targets=batch["node_mod_targets"].to(dev),
         query_slot_targets=batch["query_slot_targets"].to(dev),
         pointer_targets=batch["pointer_targets"].to(dev), pointer_mask=batch["pointer_mask"].to(dev),
-        cfg=eff,
+        cfg=eff, mask_edge_diagonal=True, edge_no_edge_weight=0.25, node_mod_pos_weight=4.0,
     )
     cx_ce, cx_simpo = construction_ce_and_simpo(model, out.y_final, batch, node_mask=out.node_mask, eff=eff, want_simpo=(weights.collocation > 0.0))
     l_reason = r_struct.loss + 0.2 * cx_ce
@@ -462,12 +538,23 @@ def compute_batch_loss(
     if der_replay_batch is not None and is_der_pp_enabled(eff):
         rb, teacher_logits = der_replay_batch
         rm_ext, rem = encode_batch_facts(model, rb, device=dev)
+        r_kw: dict[str, Any] = {
+            "enable_halting": False,
+            "enable_delta_update": bool(forward_kwargs.get("enable_delta_update", True)),
+        }
+        teacher_fs = rb.get("teacher_fixed_steps", batch.get("teacher_fixed_steps"))
+        if teacher_fs is not None:
+            r_kw["fixed_steps"] = int(teacher_fs)
+        if (rep_v := rb.get("ep_concept_vecs")) is not None:
+            r_kw["ep_concept_vecs"] = rep_v.to(dev)
+            if (rep_m := rb.get("ep_concept_mask")) is not None:
+                r_kw["ep_concept_mask"] = rep_m.to(dev)
         r_out = model(
             rb["surf_bytes"].to(dev), rb["surf_mask"].to(dev),
             rb["cand_closed_ids"].to(dev), rb["cand_concept_vecs"].to(dev),
             cand_mask=rb["cand_mask"].to(dev), m_ext=rm_ext, ext_mask=rem,
             dec_input_ids=rb["dec_input_ids"].to(dev), grammar_phases=rb["grammar_phases"],
-            enable_halting=False, enable_delta_update=bool(forward_kwargs.get("enable_delta_update", True)),
+            **r_kw,
         )
         d_out = der_pp_loss(r_out.intent_logits, teacher_logits.to(dev), targets=rb["intent_targets"].to(dev), cfg=eff)
         l_reason = l_reason + d_out.loss
@@ -493,26 +580,50 @@ def compute_batch_loss(
     if weights.depth_sup > 0.0 and q_len > 0:
         comps["depth_sup"] = depth_supervision_loss(out.q_logits_seq[:, -k_grad:], hops, step_correct=step_correct, step_offset=offset)
     if weights.active_ret > 0.0 and out.active_ret_outputs and "active_gate_targets" in batch:
-        ar_slice = out.active_ret_outputs[-k_grad:]
-        n_ar = len(ar_slice)
-        gl = torch.stack([a.gate_logits for a in ar_slice], dim=1)
-        sl = torch.stack([a.slot_logits for a in ar_slice], dim=1)
-        rl = torch.stack([a.rel_logits for a in ar_slice], dim=1)
+        ar_all = out.active_ret_outputs
+        n_ar = len(ar_all)
+        gl = torch.stack([a.gate_logits for a in ar_all], dim=1)
+        rl = torch.stack([a.rel_logits for a in ar_all], dim=1)
+        bsz_ar = int(gl.shape[0])
+        grad_flags = [bool(a.gate_logits.requires_grad) for a in ar_all]
+        ar_sm = (
+            torch.tensor(grad_flags, device=dev, dtype=torch.bool).unsqueeze(0).expand(bsz_ar, n_ar)
+            if any(grad_flags) and not all(grad_flags)
+            else None
+        )
         base_g = batch["active_gate_targets"].to(dev).unsqueeze(1).expand(-1, n_ar)
-        step_idx = torch.arange(offset + 1, offset + n_ar + 1, device=dev).unsqueeze(0)
+        step_idx = torch.arange(1, n_ar + 1, device=dev).unsqueeze(0)
         gt = torch.where(step_idx < hops.unsqueeze(1), base_g, torch.zeros_like(base_g))
-        st = batch["active_slot_targets"].to(dev).unsqueeze(1).expand(-1, n_ar)
+        cands_raw = [getattr(a, "cand_logits", None) for a in ar_all]
+        raw_cseq = batch.get("active_cand_seq_targets")
+        if isinstance(raw_cseq, torch.Tensor) and raw_cseq.ndim == 2 and all(isinstance(c, torch.Tensor) for c in cands_raw):
+            cands_t = [c for c in cands_raw if isinstance(c, torch.Tensor)]
+            max_mk = max(int(c.shape[-1]) for c in cands_t)
+            padded_c = [
+                c if int(c.shape[-1]) == max_mk else F.pad(c, (0, max_mk - int(c.shape[-1])), value=float("-inf"))
+                for c in cands_t
+            ]
+            sl = torch.stack(padded_c, dim=1)
+            cand_seq = raw_cseq.to(device=dev, dtype=torch.long)
+            st = torch.full((bsz_ar, n_ar), -100, device=dev, dtype=torch.long)
+            for j in range(min(n_ar, int(cand_seq.shape[1]))):
+                col = cand_seq[:, j]
+                st[:, j] = torch.where((col >= 0) & (col < max_mk), col, torch.full_like(col, -100))
+        else:
+            sl = torch.stack([a.slot_logits for a in ar_all], dim=1)
+            st = batch["active_slot_targets"].to(dev).unsqueeze(1).expand(-1, n_ar)
         raw_rseq = batch.get("active_rel_seq_targets")
         if isinstance(raw_rseq, torch.Tensor) and raw_rseq.ndim == 2:
             rel_seq = raw_rseq.to(device=dev, dtype=torch.long)
-            rt = torch.full((int(gl.shape[0]), n_ar), -100, device=dev, dtype=torch.long)
-            for j in range(n_ar):
-                r_idx = offset + j  # 1-based step r = offset + j + 1 -> bridge_relations[r - 1]
-                if 0 <= r_idx < int(rel_seq.shape[1]):
-                    rt[:, j] = rel_seq[:, r_idx]
+            rt = torch.full((bsz_ar, n_ar), -100, device=dev, dtype=torch.long)
+            for j in range(min(n_ar, int(rel_seq.shape[1]))):
+                rt[:, j] = rel_seq[:, j]
         else:
             rt = batch["active_rel_targets"].to(dev).unsqueeze(1).expand(-1, n_ar)
-        comps["active_ret"] = active_retrieval_loss(gl, gt, slot_logits=sl, slot_targets=st, rel_logits=rl, rel_targets=rt).loss
+        comps["active_ret"] = active_retrieval_loss(
+            gl, gt, slot_logits=sl, slot_targets=st, rel_logits=rl, rel_targets=rt,
+            step_mask=ar_sm, pos_weight=6.0,
+        ).loss
     if weights.halting > 0.0 and q_len > 0 and (eff.reasoning.halting.mode != "convergence" or weights.depth_sup <= 0.0):
         comps["halting"] = halting_loss(
             q_logits_seq=out.q_logits_seq[:, -k_grad:], ponder_lambdas_seq=out.ponder_lambdas_seq[:, -k_grad:],
@@ -647,13 +758,14 @@ def eval_composite_metrics(
         ml, lm, d_state = _roll_context_for_example(model, collator, ex, device)
         b = collator.collate_curriculum([ex])
         m_ext, ext_mask = encode_batch_facts(model, b, device=device)
+        ep_kw = {k: b[k].to(device) for k in ("ep_concept_vecs", "ep_concept_mask") if b.get(k) is not None}
         out = model(
             b["surf_bytes"].to(device), b["surf_mask"].to(device),
             b["cand_closed_ids"].to(device), b["cand_concept_vecs"].to(device),
             cand_mask=b["cand_mask"].to(device), m_local=ml, local_mask=lm,
             m_ext=m_ext, ext_mask=ext_mask, delta_state=d_state,
             dec_input_ids=b["dec_input_ids"].to(device), grammar_phases=b["grammar_phases"],
-            enable_delta_update=enable_delta_update,
+            enable_delta_update=enable_delta_update, **ep_kw,
         )
         _accum_batch(b, out)
         _eval_iso_one(ex)
@@ -696,7 +808,8 @@ def eval_composite_metrics(
     sa = float(sh / st_n) if st_n > 0 else ia
     ga = float(gh / gt_n) if gt_n > 0 else 0.0
     parts = [ia, na, ma, pra, ea, pa] + ([sa] if st_n > 0 else [])
-    comp = float(sum(parts) / len(parts))
+    tf_comp = float(sum(parts) / len(parts))
+    comp = float(0.5 * tf_comp + 0.5 * ga) if (compute_graph_iso and gt_n > 0) else tf_comp
     return {
         "composite": comp, "intent_acc": ia, "node_kind_acc": na, "node_mod_acc": ma,
         "slot_presence_acc": pra, "edge_acc": ea, "pointer_acc": pa,
@@ -756,7 +869,7 @@ def calibrate_conformal(
     def _record_curr(b: Mapping[str, Any], out: Any) -> None:
         probs_list.append(F.softmax(out.intent_logits.float(), dim=-1).cpu())
         tgts_list.append(b["intent_targets"].long().cpu())
-        if out.verifier_logits is not None and "y_known" in b:
+        if not ver_conf_ex and out.verifier_logits is not None and "y_known" in b:
             conf_logits_l.append(out.verifier_logits.float().cpu())
             conf_targets_l.append(torch.stack([b["y_known"], b["y_consistent"], b["y_grounded"]], dim=-1).float().cpu())
 
@@ -764,13 +877,14 @@ def calibrate_conformal(
         ml, lm, d_state = _roll_context_for_example(model, collator, ex, device)
         b = collator.collate_curriculum([ex], include_constructions=False)
         m_ext, ext_mask = encode_batch_facts(model, b, device=device)
+        ep_kw = {k: b[k].to(device) for k in ("ep_concept_vecs", "ep_concept_mask") if b.get(k) is not None}
         out = model(
             b["surf_bytes"].to(device), b["surf_mask"].to(device),
             b["cand_closed_ids"].to(device), b["cand_concept_vecs"].to(device),
             cand_mask=b["cand_mask"].to(device), m_local=ml, local_mask=lm,
             m_ext=m_ext, ext_mask=ext_mask, delta_state=d_state,
             dec_input_ids=b["dec_input_ids"].to(device), grammar_phases=b["grammar_phases"],
-            enable_halting=True, enable_delta_update=True,
+            enable_halting=True, enable_delta_update=True, **ep_kw,
         )
         _record_curr(b, out)
 

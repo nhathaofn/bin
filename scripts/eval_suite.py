@@ -180,6 +180,8 @@ def _apply_preloaded_checkpoint(
     """Load an already-parsed :class:`LoadedCheckpoint` without re-reading disk."""
     ckpt_mup, ckpt_db = extract_mup_settings(ckpt)
     model.load_state_dict(ckpt.selected_state_dict, strict=strict)
+    if isinstance(ckpt.ema_meta, dict) and isinstance((ema_u := ckpt.ema_meta.get("num_updates")), int) and not isinstance(ema_u, bool):
+        model._ckpt_ema_num_updates = int(ema_u)  # type: ignore[attr-defined]
     if ckpt_mup is not None:
         apply_mup_logit_scale(model, use_mup=ckpt_mup, d_base=(128 if ckpt_db is None else ckpt_db))
     if device is not None:

@@ -223,7 +223,7 @@ def default_graph_phases(seq_len: int) -> list[str]:
     return [head[i] if i < len(head) else tail[(i - len(head)) % len(tail)] for i in range(seq_len)]
 
 
-def _allow_phase(vocab: ClosedOutputVocab, phase: str, v_row: torch.Tensor, p_row: torch.Tensor, num_slots: int, num_ext: int) -> None:
+def _allow_phase(vocab: ClosedOutputVocab, phase: str, v_row: torch.Tensor, p_row: torch.Tensor, num_slots: int, num_ext: int, num_ep: int = 0) -> None:
     key, total_ptr = phase.strip().upper(), num_slots + num_ext
     simple = {"BOS": vocab.bos_id, "EOS": vocab.eos_id, "SEP": vocab.sep_id}
     slices = {"DOMAIN": vocab.domain_slice, "INTENT": vocab.intent_slice, "TARGET_LANG": vocab.lang_slice, "LANG": vocab.lang_slice, "POS": vocab.pos_slice}
@@ -249,6 +249,8 @@ def _allow_phase(vocab: ClosedOutputVocab, phase: str, v_row: torch.Tensor, p_ro
         v_row[vocab.copy_slot_marker_id] = 0.0
         if key in {"PTR_SLOT", "PTR_ANY"} and total_ptr > 0:
             p_row[:total_ptr] = 0.0
+        if key == "PTR_SLOT" and num_ep > 0:
+            p_row[total_ptr : total_ptr + num_ep] = 0.0
         elif key in {"PTR_NODE", "PTR_SRC", "PTR_DST"} and num_slots > 0:
             p_row[:num_slots] = 0.0
         elif key == "PTR_EXT" and num_ext > 0:
@@ -267,10 +269,11 @@ def build_grammar_mask(
     num_ext: int = 0, node_mask: torch.Tensor | None = None, ext_mask: torch.Tensor | None = None,
     batch_size: int | None = None, device: torch.device | str | None = None, dtype: torch.dtype = torch.float32,
     extra_vocab_mask: torch.Tensor | None = None, extra_ptr_mask: torch.Tensor | None = None,
+    num_ep: int = 0, ep_mask: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Build XGrammar-style ``(vocab_mask [B, T, V], ptr_mask [B, T, M+K])`` in ``{0.0, -inf}``."""
-    if num_slots < 0 or num_ext < 0:
-        raise ValueError(f"num_slots and num_ext must be >= 0, got {(num_slots, num_ext)}")
+    """Build XGrammar-style ``(vocab_mask [B, T, V], ptr_mask [B, T, M+K+U])`` in ``{0.0, -inf}``."""
+    if num_slots < 0 or num_ext < 0 or num_ep < 0:
+        raise ValueError(f"num_slots, num_ext, and num_ep must be >= 0, got {(num_slots, num_ext, num_ep)}")
     if len(phases) > 0 and not isinstance(phases[0], str):
         batched: list[list[str]] = [list(s) for s in phases]  # type: ignore[arg-type]
         bsz, t_out = len(batched), len(batched[0])
@@ -285,18 +288,22 @@ def build_grammar_mask(
         raise ValueError(f"batch_size={batch_size} mismatches inferred batch {bsz}")
 
     dev = torch.device(device) if device is not None else (node_mask.device if node_mask is not None else (ext_mask.device if ext_mask is not None else torch.device("cpu")))
-    total_ptr = int(num_slots) + int(num_ext)
+    base_ptr = int(num_slots) + int(num_ext)
+    total_ptr = base_ptr + int(num_ep)
     v_mask = torch.full((bsz, t_out, vocab.vocab_size), float("-inf"), device=dev, dtype=dtype)
     p_mask = torch.full((bsz, t_out, total_ptr), float("-inf"), device=dev, dtype=dtype)
     for b in range(bsz):
         for t, phase in enumerate(batched[b]):
-            _allow_phase(vocab, phase, v_mask[b, t], p_mask[b, t], num_slots, num_ext)
+            _allow_phase(vocab, phase, v_mask[b, t], p_mask[b, t], num_slots, num_ext, num_ep=int(num_ep))
     if node_mask is not None and num_slots > 0:
         nm_b = as_bool_mask(node_mask, (bsz, num_slots), dev, "node_mask")
         p_mask[:, :, :num_slots] = p_mask[:, :, :num_slots].masked_fill(~nm_b.unsqueeze(1), float("-inf"))
     if ext_mask is not None and num_ext > 0:
         em_b = as_bool_mask(ext_mask, (bsz, num_ext), dev, "ext_mask")
-        p_mask[:, :, num_slots:total_ptr] = p_mask[:, :, num_slots:total_ptr].masked_fill(~em_b.unsqueeze(1), float("-inf"))
+        p_mask[:, :, num_slots:base_ptr] = p_mask[:, :, num_slots:base_ptr].masked_fill(~em_b.unsqueeze(1), float("-inf"))
+    if ep_mask is not None and num_ep > 0:
+        ep_b = as_bool_mask(ep_mask, (bsz, int(num_ep)), dev, "ep_mask")
+        p_mask[:, :, base_ptr:total_ptr] = p_mask[:, :, base_ptr:total_ptr].masked_fill(~ep_b.unsqueeze(1), float("-inf"))
     if extra_vocab_mask is not None:
         v_mask = _apply_grammar_mask(v_mask, extra_vocab_mask, "extra_vocab_mask")
     if extra_ptr_mask is not None:
@@ -575,6 +582,7 @@ class PointerGeneratorCoda(MupScaleBufferMixin, nn.Module):
         m_ext: torch.Tensor | None = None, ext_mask: torch.Tensor | None = None,
         dec_input_ids: torch.Tensor | None = None, tgt_mask: torch.Tensor | None = None,
         grammar_vocab_mask: torch.Tensor | None = None, grammar_ptr_mask: torch.Tensor | None = None,
+        ep_context: torch.Tensor | None = None, ep_mask: torch.Tensor | None = None,
     ) -> CodaOutput:
         if y_r.ndim != 3 or y_r.shape[-1] != self.d_model:
             raise ValueError(f"y_r expected [B, M, {self.d_model}], got {tuple(y_r.shape)}")
@@ -608,20 +616,56 @@ class PointerGeneratorCoda(MupScaleBufferMixin, nn.Module):
             if grammar_vocab_mask is not None:
                 logits_vocab = _apply_grammar_mask(logits_vocab, grammar_vocab_mask, "grammar_vocab_mask")
 
-            if context.shape[1] > 0:
-                logits_ptr = torch.bmm(linear_f32(self.w_ptr, d_f), c_f.transpose(1, 2)) * self.ptr_scale.to(device=dev, dtype=torch.float32)
-                if ctx_mask is not None:
-                    logits_ptr = logits_ptr.masked_fill(~ctx_mask.unsqueeze(1), float("-inf"))
-                if grammar_ptr_mask is not None:
-                    logits_ptr = _apply_grammar_mask(logits_ptr, grammar_ptr_mask, "grammar_ptr_mask")
-                attn_ptr, has_ptr = _safe_softmax_f32(logits_ptr)
-                c_t = torch.bmm(attn_ptr, c_f)
+            u_ep = 0
+            ep_b: torch.Tensor | None = None
+            if ep_context is not None:
+                if ep_context.ndim != 3 or ep_context.shape[0] != bsz or ep_context.shape[-1] != self.d_model:
+                    raise ValueError(f"ep_context expected [{bsz}, U, {self.d_model}], got {tuple(ep_context.shape)}")
+                u_ep = int(ep_context.shape[1])
+                ep_b = as_bool_mask(ep_mask, (bsz, u_ep), dev, "ep_mask")
+
+            base_k = int(context.shape[1])
+            if ep_context is None or u_ep == 0:
+                if base_k > 0:
+                    logits_ptr = torch.bmm(linear_f32(self.w_ptr, d_f), c_f.transpose(1, 2)) * self.ptr_scale.to(device=dev, dtype=torch.float32)
+                    if ctx_mask is not None:
+                        logits_ptr = logits_ptr.masked_fill(~ctx_mask.unsqueeze(1), float("-inf"))
+                    if grammar_ptr_mask is not None:
+                        logits_ptr = _apply_grammar_mask(logits_ptr, grammar_ptr_mask, "grammar_ptr_mask")
+                    attn_ptr, has_ptr = _safe_softmax_f32(logits_ptr)
+                    c_t = torch.bmm(attn_ptr, c_f)
+                else:
+                    if grammar_ptr_mask is not None and grammar_ptr_mask.dtype != torch.bool and not grammar_ptr_mask.dtype.is_floating_point:
+                        raise ValueError(f"grammar_ptr_mask must be torch.bool or floating-point additive mask, got dtype {grammar_ptr_mask.dtype}")
+                    logits_ptr = torch.empty((bsz, t_out, 0), device=dev, dtype=torch.float32)
+                    attn_ptr, has_ptr = logits_ptr.clone(), torch.zeros((bsz, t_out, 1), device=dev, dtype=torch.bool)
+                    c_t = torch.zeros_like(d_f)
             else:
-                if grammar_ptr_mask is not None and grammar_ptr_mask.dtype != torch.bool and not grammar_ptr_mask.dtype.is_floating_point:
-                    raise ValueError(f"grammar_ptr_mask must be torch.bool or floating-point additive mask, got dtype {grammar_ptr_mask.dtype}")
-                logits_ptr = torch.empty((bsz, t_out, 0), device=dev, dtype=torch.float32)
-                attn_ptr, has_ptr = logits_ptr.clone(), torch.zeros((bsz, t_out, 1), device=dev, dtype=torch.bool)
-                c_t = torch.zeros_like(d_f)
+                q_ptr = linear_f32(self.w_ptr, d_f)
+                ptr_sc = self.ptr_scale.to(device=dev, dtype=torch.float32)
+                ep_f = zero_masked(ep_context.to(device=dev, dtype=torch.float32), ep_b)
+                if base_k > 0:
+                    base_logits = torch.bmm(q_ptr, c_f.transpose(1, 2)) * ptr_sc
+                    if ctx_mask is not None:
+                        base_logits = base_logits.masked_fill(~ctx_mask.unsqueeze(1), float("-inf"))
+                else:
+                    base_logits = torch.empty((bsz, t_out, 0), device=dev, dtype=torch.float32)
+                ep_logits = torch.bmm(q_ptr, ep_f.transpose(1, 2)) * ptr_sc
+                if ep_b is not None:
+                    ep_logits = ep_logits.masked_fill(~ep_b.unsqueeze(1), float("-inf"))
+                if grammar_ptr_mask is not None and grammar_ptr_mask.shape[-1] == base_k:
+                    base_logits = _apply_grammar_mask(base_logits, grammar_ptr_mask, "grammar_ptr_mask") if base_k > 0 else base_logits
+                    if base_k == 0 and grammar_ptr_mask.dtype != torch.bool and not grammar_ptr_mask.dtype.is_floating_point:
+                        raise ValueError(f"grammar_ptr_mask must be torch.bool or floating-point additive mask, got dtype {grammar_ptr_mask.dtype}")
+                    ep_logits = torch.full_like(ep_logits, float("-inf"))
+                    logits_ptr = torch.cat([base_logits, ep_logits], dim=-1)
+                else:
+                    logits_ptr = torch.cat([base_logits, ep_logits], dim=-1)
+                    if grammar_ptr_mask is not None:
+                        logits_ptr = _apply_grammar_mask(logits_ptr, grammar_ptr_mask, "grammar_ptr_mask")
+                ptr_keys = torch.cat([c_f, ep_f], dim=1)
+                attn_ptr, has_ptr = _safe_softmax_f32(logits_ptr)
+                c_t = torch.bmm(attn_ptr, ptr_keys)
 
             copy_logits = linear_f32(self.w_copy, torch.cat([d_f, c_t], dim=-1), scale=scale)
             g_copy = torch.sigmoid(copy_logits)

@@ -26,6 +26,7 @@ from scripts._common import (  # noqa: E402
     DEFAULT_INCLUDE_WORLD_SNAPSHOTS,
     align_graph_slots_to_tokens,
     encode_batch_facts,
+    extract_surface_concepts,
     make_curriculum_generator,
     open_memory_store,
     temporary_memory_store,
@@ -174,6 +175,7 @@ def _snapshot_wm(wm: WorkingMemoryBuffer) -> dict[str, Any]:
         "local_mask": wm.local_mask.detach().clone(),
         "delta_state": (wm.delta_state.detach().clone() if wm.delta_state is not None else None),
         "surprise_ema": float(wm.surprise_ema),
+        "seen_concepts": (tuple(wm.seen_concepts()) if hasattr(wm, "seen_concepts") else ()),
     }
 
 
@@ -187,6 +189,8 @@ def _restore_wm(wm: WorkingMemoryBuffer, snap: Mapping[str, Any]) -> None:
     ds = snap["delta_state"]
     wm.set_delta_state(ds.detach().clone() if ds is not None else None)
     wm.surprise_ema = float(snap["surprise_ema"])
+    if hasattr(wm, "add_seen_concepts") and (seen_c := snap.get("seen_concepts")):
+        wm.add_seen_concepts(seen_c)
 
 
 def _roll_surface_turns(
@@ -199,6 +203,8 @@ def _roll_surface_turns(
     target_wm, all_fin, dev = (brain.working_memory if wm is None else wm), True, brain.device
     ac = torch.amp.autocast(dev.type, dtype=getattr(torch, brain.cfg.compute_dtype)) if brain.use_autocast else contextlib.nullcontext()
     sb, sm, cc, cv, cm = (turns_batch[k].to(dev) for k in ("surf_bytes", "surf_mask", "cand_closed_ids", "cand_concept_vecs", "cand_mask"))
+    turn_concepts = turns_batch.get("turn_concepts")
+    raw_analyses = turns_batch.get("analyses")
     dec_ids = torch.tensor([[brain.model.coda.vocab.bos_id]], device=dev, dtype=torch.long)
     was_train = brain.model.training
     brain.model.eval()
@@ -209,6 +215,11 @@ def _roll_surface_turns(
                 out = brain.model(sb[t : t + 1], sm[t : t + 1], cc[t : t + 1], cv[t : t + 1], cand_mask=cm[t : t + 1], m_local=ml, local_mask=lm, delta_state=target_wm.delta_state, dec_input_ids=dec_ids, enable_delta_update=True)
                 surp = float(out.surprise_delta[0].item()) if out.surprise_delta is not None else None
                 target_wm.push_turn(masked_mean_pool(out.y_final, out.node_mask), surprise=surp, delta_state=out.delta_state)
+                if hasattr(target_wm, "add_seen_concepts"):
+                    if turn_concepts is not None and t < len(turn_concepts):
+                        target_wm.add_seen_concepts(turn_concepts[t])
+                    elif raw_analyses is not None and t < len(raw_analyses):
+                        target_wm.add_seen_concepts(extract_surface_concepts(raw_analyses[t]))
                 if not math.isfinite(target_wm.delta_state_norm()):
                     all_fin = False
     finally:

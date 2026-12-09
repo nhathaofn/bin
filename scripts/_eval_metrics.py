@@ -836,6 +836,10 @@ def eval_wake_sleep_continual(
     d_base = int(raw_db) if (isinstance(raw_db, int) and not isinstance(raw_db, bool) and raw_db >= 1) else 128
     clone = build_variant_model(eff, match_param_budget=True, strict_budget=False, beta_scale_override=eff.memory.delta_beta_scale, use_mup=use_mup, d_base=d_base)
     clone.load_state_dict({k: v.detach().cpu().clone() for k, v in model.state_dict().items()}, strict=True)
+    init_ema_num_updates = getattr(model, "_ckpt_ema_num_updates", None)
+    if init_ema_num_updates is not None:
+        clone._ckpt_ema_num_updates = int(init_ema_num_updates)  # type: ignore[attr-defined]
+    ws_der_steps = min(4, int(eff.hardware.r_max_train))
     apply_mup_logit_scale(clone, use_mup=use_mup, d_base=d_base, d_model=eff.preset.d_model)
     clone.to(device=device, dtype=torch.float32)
 
@@ -851,7 +855,7 @@ def eval_wake_sleep_continual(
         clone.eval()
         with torch.no_grad():
             osub, nsub0 = move_batch_to_device(old_b, device), move_batch_to_device(new_b, device)
-            t_all = clone(osub["surf_bytes"], osub["surf_mask"], osub["cand_closed_ids"], osub["cand_concept_vecs"], cand_mask=osub.get("cand_mask"), enable_delta_update=True).intent_logits.detach().float().cpu()
+            t_all = clone(osub["surf_bytes"], osub["surf_mask"], osub["cand_closed_ids"], osub["cand_concept_vecs"], cand_mask=osub.get("cand_mask"), fixed_steps=ws_der_steps, enable_halting=False, enable_delta_update=True).intent_logits.detach().float().cpu()
             ref_lp_all = F.log_softmax(clone(nsub0["surf_bytes"], nsub0["surf_mask"], nsub0["cand_closed_ids"], nsub0["cand_concept_vecs"], cand_mask=nsub0.get("cand_mask"), enable_delta_update=True).intent_logits.detach().float(), dim=-1).cpu()
             ref_new_map = {ex.example_id: ref_lp_all[i] for i, ex in enumerate(ds.ws_new_examples)}
         for i, ex in enumerate(ds.ws_old_examples):
@@ -859,7 +863,7 @@ def eval_wake_sleep_continual(
         for ex in ds.ws_new_examples:
             replay.record_wake_item({"example_id": ex.example_id, "kind": "new"}, bucket="new", level=int(ex.level), corrected=True)
 
-        trainer = SleepTrainer(clone, eff, model_config=model_config, device=device, use_mup=use_mup, d_base=d_base, enable_ema=ema_on, enable_cbp=True, total_steps=n_steps, repo_root=repo_root)
+        trainer = SleepTrainer(clone, eff, model_config=model_config, device=device, use_mup=use_mup, d_base=d_base, enable_ema=ema_on, enable_cbp=True, total_steps=n_steps, repo_root=repo_root, initial_ema_num_updates=getattr(clone, "_ckpt_ema_num_updates", None))
         try:
             def _epair(b: Mapping[str, Any]) -> tuple[float, float, bool]:
                 lv = [0.0]
@@ -917,7 +921,7 @@ def eval_wake_sleep_continual(
                     rlvr_clips.append(float(rlo.clip_fraction))
                     comps["rlvr"] = rlvr_ls[-1]
                 if der_on:
-                    or_ = m(rb["surf_bytes"], rb["surf_mask"], rb["cand_closed_ids"], rb["cand_concept_vecs"], cand_mask=rb.get("cand_mask"), enable_delta_update=True)
+                    or_ = m(rb["surf_bytes"], rb["surf_mask"], rb["cand_closed_ids"], rb["cand_concept_vecs"], cand_mask=rb.get("cand_mask"), fixed_steps=ws_der_steps, enable_halting=False, enable_delta_update=True)
                     dp = der_pp_loss(or_.intent_logits, pl["rt"].to(device=device, dtype=torch.float32), targets=rb["intent_targets"], cfg=eff)
                     tot = tot + dp.loss
                     der_mses.append(float(dp.mse_loss.detach().item()))

@@ -47,7 +47,7 @@ class _WorldFramesExportMixin:
         include_props: bool = True,
         exclude_props: Collection[str] = (),
         include_quantity: bool = False,
-        include_entity_meta: bool = True,
+        include_entity_meta: bool = False,
     ) -> FrameEntity:
         """Convert a :class:`WorldEntity`, entity ID, or seed concept ID into a :class:`FrameEntity`."""
         if isinstance(entity_or_id, WorldEntity):
@@ -145,7 +145,7 @@ class _WorldFramesExportMixin:
         *,
         source_lang: Lang | None = None,
         target_lang: Lang | None = None,
-        include_entity_meta: bool = True,
+        include_entity_meta: bool = False,
     ) -> SemanticFrame:
         """Convert a :class:`WorldFact` to a language-neutral, validated :class:`SemanticFrame`."""
         rel = fact.rel_type.upper()
@@ -309,7 +309,7 @@ class _WorldFramesExportMixin:
         *,
         source_lang: Lang | None = None,
         target_lang: Lang | None = None,
-        include_entity_meta: bool = True,
+        include_entity_meta: bool = False,
     ) -> BinGraph:
         """Convert a :class:`WorldFact` to a validated, language-neutral :class:`BinGraph`."""
         return self._frame_to_validated_graph(
@@ -330,7 +330,7 @@ class _WorldFramesExportMixin:
         location_id: str | None = None,
         source_lang: Lang | None = None,
         target_lang: Lang | None = None,
-        include_entity_meta: bool = True,
+        include_entity_meta: bool = False,
     ) -> SemanticFrame:
         """Build a language-neutral ``ASK_WH`` (or ``ASK_YN`` when *target_entity* set for check) frame."""
         rel_up = str(rel_type).strip().upper()
@@ -531,7 +531,7 @@ class _WorldFramesExportMixin:
         location_id: str | None = None,
         source_lang: Lang | None = None,
         target_lang: Lang | None = None,
-        include_entity_meta: bool = True,
+        include_entity_meta: bool = False,
     ) -> BinGraph:
         """Convert a world query to a validated, language-neutral :class:`BinGraph`."""
         return self._frame_to_validated_graph(
@@ -552,7 +552,7 @@ class _WorldFramesExportMixin:
         *,
         source_lang: Lang | None = None,
         target_lang: Lang | None = None,
-        include_entity_meta: bool = True,
+        include_entity_meta: bool = False,
     ) -> SemanticFrame:
         """Convert a :class:`HopChain` into a validated answer frame (``Intent.ABSTAIN`` if unknown)."""
         if not chain.known or chain.answer_id is None:
@@ -612,7 +612,7 @@ class _WorldFramesExportMixin:
         *,
         source_lang: Lang | None = None,
         target_lang: Lang | None = None,
-        include_entity_meta: bool = True,
+        include_entity_meta: bool = False,
     ) -> BinGraph:
         """Convert a :class:`HopChain` answer to a validated :class:`BinGraph`."""
         return self._frame_to_validated_graph(
@@ -631,7 +631,7 @@ class _WorldFramesExportMixin:
         include_ontology: bool = False,
         source_lang: Lang | None = None,
         target_lang: Lang | None = None,
-        include_entity_meta: bool = True,
+        include_entity_meta: bool = False,
     ) -> tuple[SemanticFrame, ...]:
         """Export every active fact in the world as a validated :class:`SemanticFrame`."""
         return tuple(
@@ -653,7 +653,7 @@ class _WorldFramesExportMixin:
         include_ontology: bool = False,
         source_lang: Lang | None = None,
         target_lang: Lang | None = None,
-        include_entity_meta: bool = True,
+        include_entity_meta: bool = False,
     ) -> tuple[BinGraph, ...]:
         """Export every active fact in the world as a validated :class:`BinGraph`."""
         return tuple(

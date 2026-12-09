@@ -599,7 +599,17 @@ def _claim(world: _W.MiniWorld, wf: _W.WorldFact, lang: _Lang, realizer: Surface
     return _render_frame(fr, lang, realizer), gr
 
 def _ev_bundle(world: _W.MiniWorld, wfs: Sequence[_W.WorldFact], lang: _Lang, realizer: SurfaceRealizer | None, ms: int, md: int) -> tuple[tuple[dict[str, Any], ...], tuple[str, ...]]:
-    return tuple({"src_id": f.src_id, "rel_type": f.rel_type, "dst_id": f.dst_id, "fact_kind": f.fact_kind, "polarity": f.polarity, "confidence": 1.0, "valid_from_tick": f.valid_from_tick, "valid_to_tick": None} for f in wfs), tuple(_claim(world, f, lang, realizer, ms, md)[0] for f in wfs)
+    def _fact_rec(f: _W.WorldFact) -> dict[str, Any]:
+        rec: dict[str, Any] = {"src_id": f.src_id, "rel_type": f.rel_type, "dst_id": f.dst_id, "fact_kind": f.fact_kind, "polarity": f.polarity, "confidence": 1.0, "valid_from_tick": f.valid_from_tick, "valid_to_tick": None}
+        if (src_e := world.get_entity(f.src_id)) is not None:
+            rec["src_concept_id"] = src_e.concept_id
+            rec["src_props"] = tuple(sorted(src_e.intrinsic_properties))
+        if (dst_e := world.get_entity(f.dst_id)) is not None:
+            rec["dst_concept_id"] = dst_e.concept_id
+            rec["dst_props"] = tuple(sorted(dst_e.intrinsic_properties))
+        return rec
+
+    return tuple(_fact_rec(f) for f in wfs), tuple(_claim(world, f, lang, realizer, ms, md)[0] for f in wfs)
 def _matches_or_sub(cid: str | None, target: str, onto: Mapping[str, Mapping[str, Any]]) -> bool:
     for _ in range(16):
         if not cid or cid == target:

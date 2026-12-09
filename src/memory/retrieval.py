@@ -127,6 +127,7 @@ def query_hop_impl(
 
     ranked: list[tuple[tuple[float, int, int, int], dict[str, Any]]] = []
     seen_facts_prev: set[tuple[Any, ...]] = set()
+    seen_fact_triples: set[tuple[str, str, str]] = set()
     for db_order, db in enumerate(store._iter_knowledge_dbs("semantic_facts", include_packs)):
         if direction == "out":
             sql = f'SELECT * FROM "{db}".semantic_facts WHERE src_id = ? AND {extra_sql}'
@@ -149,6 +150,8 @@ def query_hop_impl(
             if key in seen_facts_prev:
                 continue
             db_keys.add(key)
+            if include_ontology and int(d.get("polarity", 1)) == 1 and d.get("valid_to_tick") is None:
+                seen_fact_triples.add((str(d["src_id"]), str(d["rel_type"]), str(d["dst_id"])))
             ranked.append(
                 (
                     (-float(d["confidence"]), -int(d["valid_from_tick"]), db_order, int(d["fact_id"])),
@@ -193,7 +196,7 @@ def query_hop_impl(
             db_ont_keys: set[tuple[str, str, str]] = set()
             for r in rows:
                 okey = (str(r["src_id"]), str(r["rel_type"]), str(r["dst_id"]))
-                if okey in seen_ont_prev:
+                if okey in seen_ont_prev or okey in seen_fact_triples:
                     continue
                 db_ont_keys.add(okey)
                 conf_val = float(r["weight"])
@@ -317,6 +320,7 @@ def get_graph_cache_impl(
     cur.row_factory = None
     try:
         seen_facts_prev: set[tuple[Any, ...]] = set()
+        seen_fact_triples: set[tuple[str, str, str]] = set()
         fact_dbs = store._iter_knowledge_dbs("semantic_facts", include_packs)
         dedup_facts = len(fact_dbs) > 1
         for db_order, db in enumerate(fact_dbs):
@@ -347,6 +351,8 @@ def get_graph_cache_impl(
                     if fkey in seen_facts_prev:
                         continue
                     db_keys.add(fkey)
+                if include_ontology and pol_i == 1 and vto_i is None:
+                    seen_fact_triples.add((sid, rtype, did))
                 row_pos = len(fact_ids)
                 fact_ids.append(int(fid))
                 src_ids.append(sid)
@@ -386,8 +392,10 @@ def get_graph_cache_impl(
             for db_order, db in enumerate(ont_dbs):
                 db_ont_keys: set[tuple[str, str, str]] = set()
                 for rid, sid, rtype, did, weight, st in cur.execute(ont_sql.format(db=db)):
+                    okey = (sid, rtype, did)
+                    if okey in seen_fact_triples:
+                        continue
                     if dedup_ont:
-                        okey = (sid, rtype, did)
                         if okey in seen_ont_prev:
                             continue
                         db_ont_keys.add(okey)
@@ -679,6 +687,8 @@ def hybrid_retrieve_impl(
     include_packs: bool = True,
     include_ontology: bool = False,
     include_candidates: bool = False,
+    expand_type_instances: bool = False,
+    max_instances_per_seed: int = 8,
 ) -> list[RetrievedFact]:
     """Tier-1 HippoRAG-style hybrid retrieval: `w_vec * cos(q, e_f) + w_ppr * ppr_norm(f)`."""
     store._ensure_open()
@@ -724,6 +734,34 @@ def hybrid_retrieve_impl(
             if idx is not None and idx not in seen:
                 seen.add(idx)
                 valid_seed_indices.append(idx)
+
+        max_inst = max(0, int(max_instances_per_seed)) if expand_type_instances else 0
+        if max_inst > 0:
+            seed_set = {ent for ent in seed_entities if ent in node_map}
+            if seed_set:
+                inst_by_type: dict[str, set[str]] = {}
+                for sid, rtype, did, pol, vto in zip(
+                    cache.src_ids,
+                    cache.rel_types,
+                    cache.dst_ids,
+                    cache.polarities,
+                    cache.valid_to_ticks,
+                    strict=True,
+                ):
+                    if (
+                        rtype == "IS_A"
+                        and pol == 1
+                        and vto is None
+                        and did in seed_set
+                        and sid.startswith("ENTITY:")
+                    ):
+                        inst_by_type.setdefault(did, set()).add(sid)
+                for ent in seed_entities:
+                    for inst in sorted(inst_by_type.get(ent, ()))[:max_inst]:
+                        idx = node_map.get(inst)
+                        if idx is not None and idx not in seen:
+                            seen.add(idx)
+                            valid_seed_indices.append(idx)
 
         if valid_seed_indices:
             p = _run_sparse_ppr(
