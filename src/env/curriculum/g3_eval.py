@@ -7,7 +7,7 @@ import json
 import pathlib
 import random
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, field, fields
 from enum import Enum
@@ -36,11 +36,113 @@ _FACT_KINDS = frozenset({"TRANSIENT", "DEFINITIONAL"})
 _EN_PREP = {"AT_IN": "in", "AT_ON": "on", "AT_UNDER": "under", "AT_NEAR": "near", "AT_BESIDE": "beside"}
 _VI_PREP = {"AT_IN": "ở trong", "AT_ON": "ở trên", "AT_UNDER": "ở dưới", "AT_NEAR": "ở gần", "AT_BESIDE": "ở bên cạnh"}
 _CONCEPT_REL = {f"CONCEPT:{k.lower()}": k for k in _EN_PREP}
-_UNKNOWN_TOPICS: tuple[tuple[str, str, str], ...] = (("lantern", "the silver lantern", "chiếc đèn lồng bạc"), ("compass", "the brass compass", "chiếc la bàn đồng"), ("violin", "the wooden violin", "cây đàn vĩ cầm gỗ"), ("helmet", "the white helmet", "chiếc mũ bảo hiểm trắng"), ("teapot", "the ceramic teapot", "ấm trà gốm"), ("whistle", "the copper whistle", "chiếc còi đồng"), ("umbrella", "the folded umbrella", "chiếc ô gấp"), ("bracelet", "the amber bracelet", "chiếc vòng hổ phách"), ("telescope", "the old telescope", "chiếc kính thiên văn cũ"), ("pillow", "the silk pillow", "chiếc gối lụa"), ("camera", "the vintage camera", "chiếc máy ảnh cũ"), ("envelope", "the sealed envelope", "phong bì niêm phong"))
+_UNKNOWN_TOPICS: tuple[tuple[str, str, str], ...] = (
+    ("lantern", "the silver lantern", "chiếc đèn lồng bạc"),
+    ("compass", "the brass compass", "chiếc la bàn đồng"),
+    ("violin", "the wooden violin", "cây đàn vĩ cầm gỗ"),
+    ("helmet", "the white helmet", "chiếc mũ bảo hiểm trắng"),
+    ("teapot", "the ceramic teapot", "ấm trà gốm"),
+    ("whistle", "the copper whistle", "chiếc còi đồng"),
+    ("umbrella", "the folded umbrella", "chiếc ô gấp"),
+    ("bracelet", "the amber bracelet", "chiếc vòng hổ phách"),
+    ("telescope", "the old telescope", "chiếc kính thiên văn cũ"),
+    ("pillow", "the silk pillow", "chiếc gối lụa"),
+    ("camera", "the vintage camera", "chiếc máy ảnh cũ"),
+    ("envelope", "the sealed envelope", "phong bì niêm phong"),
+    ("candle", "the wax candle", "cây nến sáp"),
+    ("suitcase", "the leather suitcase", "chiếc vali da"),
+    ("paintbrush", "the thin paintbrush", "cây cọ vẽ mảnh"),
+    ("binoculars", "the black binoculars", "chiếc ống nhòm đen"),
+    ("necklace", "the jade necklace", "chiếc vòng cổ ngọc"),
+    ("thermometer", "the glass thermometer", "chiếc nhiệt kế thủy tinh"),
+    ("hourglass", "the sand hourglass", "đồng hồ cát"),
+    ("harmonica", "the metal harmonica", "chiếc kèn harmonica kim loại"),
+    ("clipboard", "the brown clipboard", "tấm bảng kẹp nâu"),
+    ("kettle", "the iron kettle", "chiếc ấm đun sắt"),
+    ("magnifying_glass", "the round magnifying glass", "chiếc kính lúp tròn"),
+    ("bookmark", "the paper bookmark", "thẻ đánh dấu sách bằng giấy"),
+    ("padlock", "the rusty padlock", "ổ khóa gỉ sét"),
+    ("chalkboard", "the dusty chalkboard", "tấm bảng phấn bụi"),
+    ("scarf", "the wool scarf", "chiếc khăn len"),
+    ("gloves", "the winter gloves", "đôi găng tay mùa đông"),
+    ("backpack_tag", "the plastic luggage tag", "thẻ hành lý nhựa"),
+    ("trophy", "the golden trophy", "chiếc cúp vàng"),
+    ("accordion", "the red accordion", "chiếc đàn phong cầm đỏ"),
+    ("anchor", "the rusty anchor", "mỏ neo gỉ sét"),
+    ("apron", "the linen apron", "chiếc tạp dề vải lanh"),
+    ("badge", "the enamel badge", "chiếc huy hiệu tráng men"),
+    ("banjo", "the old banjo", "cây đàn banjo cũ"),
+    ("broom", "the straw broom", "cây chổi rơm"),
+    ("buckle", "the brass buckle", "chiếc khóa thắt lưng đồng"),
+    ("caliper", "the steel caliper", "thước cặp thép"),
+    ("canteen", "the metal canteen", "bi đông kim loại"),
+    ("chisel", "the sharp chisel", "cái đục sắc"),
+    ("coaster", "the cork coaster", "miếng lót ly bằng bần"),
+    ("crutch", "the wooden crutch", "chiếc nạng gỗ"),
+    ("cymbal", "the bronze cymbal", "chiếc chũm chọe đồng"),
+    ("easel", "the folding easel", "giá vẽ xếp gọn"),
+    ("flute", "the bamboo flute", "ống sáo trúc"),
+    ("funnel", "the tin funnel", "cái phễu thiếc"),
+    ("gavel", "the oak gavel", "chiếc búa gỗ sồi"),
+    ("goblet", "the pewter goblet", "chiếc cốc chân cao bằng thiếc"),
+    ("goggles", "the rubber goggles", "chiếc kính bảo hộ cao su"),
+    ("hammock", "the woven hammock", "chiếc võng dệt"),
+    ("kazoo", "the plastic kazoo", "chiếc kèn kazoo nhựa"),
+    ("ladle", "the soup ladle", "cái muôi múc canh"),
+    ("locket", "the oval locket", "mặt dây chuyền hình bầu dục"),
+    ("mallet", "the rubber mallet", "cái vồ cao su"),
+    ("metronome", "the ticking metronome", "máy đếm nhịp"),
+    ("oar", "the wooden oar", "mái chèo gỗ"),
+    ("origami", "the folded origami", "hình gấp origami"),
+    ("pendant", "the crystal pendant", "mặt dây pha lê"),
+    ("quiver", "the leather quiver", "ống đựng tên bằng da"),
+    ("rattle", "the wooden rattle", "cái lục lạc gỗ"),
+    ("saddle", "the brown saddle", "chiếc yên ngựa nâu"),
+    ("satchel", "the canvas satchel", "chiếc cặp vải bạt"),
+    ("sieve", "the wire sieve", "cái rây lưới thép"),
+    ("spindle", "the carved spindle", "con suốt chạm khắc"),
+    ("thimble", "the silver thimble", "cái đê khâu bạc"),
+    ("trowel", "the garden trowel", "cái bay làm vườn"),
+)
+_UNK_EN_TMPL: tuple[tuple[str, str], ...] = (
+    ("where is {np}", "wh"), ("where can i find {np}", "wh"), ("do you know where {np} is", "wh"),
+    ("which room holds {np}", "wh"), ("who owns {np}", "wh"), ("what color is {np}", "wh"),
+    ("is {np} in the kitchen", "yn"), ("is {np} in the bedroom", "yn"),
+    ("is {np} in the living room", "yn"), ("is {np} in the box", "yn"),
+    ("is {np} on the table", "yn"), ("is {np} heavy", "yn"),
+)
+_UNK_VI_TMPL: tuple[tuple[str, str], ...] = (
+    ("{np} ở đâu", "wh"), ("{np} đang nằm ở đâu", "wh"), ("có biết {np} ở đâu không", "wh"),
+    ("{np} ở phòng nào", "wh"), ("ai sở hữu {np}", "wh"), ("{np} có màu gì", "wh"),
+    ("{np} có ở trong bếp không", "yn"), ("{np} có ở trong phòng ngủ không", "yn"),
+    ("{np} có ở trong phòng khách không", "yn"), ("{np} có ở trong hộp không", "yn"),
+    ("{np} có ở trên bàn không", "yn"), ("{np} có nặng không", "yn"),
+)
+
+
+def _norm_claim(text: str) -> str:
+    return " ".join(normalize_nfc(text).strip().lower().split())
+
+
 _OPP_PROP_TRIPLES: tuple[tuple[str, str, str], ...] = (("CONCEPT:ice", "CONCEPT:cold", "CONCEPT:hot"), ("CONCEPT:fire", "CONCEPT:hot", "CONCEPT:cold"), ("CONCEPT:sun", "CONCEPT:bright", "CONCEPT:dark"), ("CONCEPT:stone", "CONCEPT:hard", "CONCEPT:soft"), ("CONCEPT:night", "CONCEPT:dark", "CONCEPT:bright"), ("CONCEPT:mouse", "CONCEPT:small", "CONCEPT:big"))
+_PROP_OPPOSITE_PAIRS: tuple[tuple[str, str], ...] = (
+    ("CONCEPT:cold", "CONCEPT:hot"), ("CONCEPT:warm", "CONCEPT:cold"), ("CONCEPT:bright", "CONCEPT:dark"),
+    ("CONCEPT:hard", "CONCEPT:soft"), ("CONCEPT:big", "CONCEPT:small"), ("CONCEPT:heavy", "CONCEPT:light_weight"),
+    ("CONCEPT:clean_adj", "CONCEPT:dirty"), ("CONCEPT:open_adj", "CONCEPT:closed_adj"),
+    ("CONCEPT:new", "CONCEPT:old"), ("CONCEPT:good", "CONCEPT:bad"), ("CONCEPT:empty", "CONCEPT:full"),
+    ("CONCEPT:far", "CONCEPT:near_adj"),
+)
 _POS_PROP_SET: frozenset[tuple[str, str]] = frozenset((s, p) for s, p, ok in _L0_PROP_PAIRS if ok)
 _NEG_PROP_SET: frozenset[tuple[str, str]] = frozenset((s, p) for s, p, ok in _L0_PROP_PAIRS if not ok)
-_PLAUSIBLE_ITEMS: tuple[str, ...] = ("CONCEPT:box", "CONCEPT:bag", "CONCEPT:cup", "CONCEPT:bowl", "CONCEPT:book", "CONCEPT:notebook", "CONCEPT:pen", "CONCEPT:ball", "CONCEPT:chair", "CONCEPT:table")
+_SKIP_ENTITY_CONCEPTS: frozenset[str] = frozenset({"CONCEPT:entity", "CONCEPT:thing", "CONCEPT:speaker", "CONCEPT:speaker_pl", "CONCEPT:listener"})
+_ISA_CLASS_TARGETS: tuple[str, ...] = (
+    "CONCEPT:animal", "CONCEPT:mammal", "CONCEPT:bird", "CONCEPT:fish",
+    "CONCEPT:object", "CONCEPT:container", "CONCEPT:location", "CONCEPT:room",
+    "CONCEPT:person", "CONCEPT:substance", "CONCEPT:food", "CONCEPT:beverage",
+    "CONCEPT:fruit", "CONCEPT:tree",
+)
+_PLAUSIBLE_ITEMS: tuple[str, ...] = tuple(dict.fromkeys((*_W.SEED_PORTABLE_ITEMS, *_W.SEED_CONTAINERS, *_W.SEED_SURFACES)))
+_UNGRND_EXTRA_PROPS: tuple[str, ...] = ("CONCEPT:new", "CONCEPT:old", "CONCEPT:clean_adj", "CONCEPT:dirty")
 _Lang = _G.Lang
 
 def _fmap(raw: Mapping[str, Any] | None) -> Mapping[str, Any]:
@@ -124,6 +226,11 @@ def _render_frame(frame: SemanticFrame, lang: _Lang, realizer: SurfaceRealizer |
     if has_unrendered_placeholder(txt := _fallback_text(frame, lang)):
         raise ValueError(f"Unrendered placeholder in G3 text: {txt!r}")
     return txt
+
+
+def render_frame(frame: SemanticFrame, lang: _Lang, realizer: SurfaceRealizer | None = None) -> str:
+    """Public helper rendering *frame* via *realizer* with deterministic template fallback."""
+    return _render_frame(frame, lang, realizer)
 
 
 @dataclass(frozen=True)
@@ -418,88 +525,334 @@ def _matches_or_sub(cid: str | None, target: str, onto: Mapping[str, Mapping[str
     return False
 
 
-def generate_contradiction_examples(*, count: int = 20, seed: int = 42, langs: tuple[_Lang, ...] = (_Lang.EN, _Lang.VI), store: MemoryStore | None = None, model_config: ModelConfig | None = None) -> list[VerifierExample]:
+@functools.lru_cache(maxsize=1)
+def _ontology_def_pools() -> tuple[tuple[tuple[str, str, str], ...], tuple[tuple[str, str, str, str, str], ...]]:
+    """Build deterministic definitional ``(positive, contradiction)`` pools from seed ontology."""
+    onto = _load_seed_ontology()
+    opp_map: dict[str, list[str]] = {}
+    for a, b in _PROP_OPPOSITE_PAIRS:
+        if a in onto and b in onto:
+            opp_map.setdefault(a, []).append(b)
+            opp_map.setdefault(b, []).append(a)
+    colors = [c for c in _W.SEED_COLORS if c in onto]
+    concrete = [c for c in sorted(onto) if c not in _SKIP_ENTITY_CONCEPTS and _matches_or_sub(c, "CONCEPT:entity", onto)]
+    pos_seen: set[tuple[str, str, str]] = set()
+    pos_out: list[tuple[str, str, str]] = []
+
+    def _add_pos(src: str, rel: str, dst: str) -> None:
+        if (src, rel, dst) not in pos_seen and src in onto and dst in onto:
+            pos_seen.add((src, rel, dst))
+            pos_out.append((src, rel, dst))
+
+    for s, p, ok in _L0_PROP_PAIRS:
+        if ok:
+            _add_pos(s, "HAS_PROP", p)
+    for cid in concrete:
+        cur = (onto.get(cid) or {}).get("parent_id")
+        for _ in range(8):
+            if not cur or cur in _SKIP_ENTITY_CONCEPTS:
+                break
+            _add_pos(cid, "IS_A", cur)
+            cur = (onto.get(cur) or {}).get("parent_id")
+        walk: str | None = cid
+        for _ in range(4):
+            if not walk or walk in _SKIP_ENTITY_CONCEPTS:
+                break
+            for pr in (onto.get(walk) or {}).get("default_props", ()):
+                if (cid, pr) not in _NEG_PROP_SET:
+                    _add_pos(cid, "HAS_PROP", pr)
+            walk = (onto.get(walk) or {}).get("parent_id")
+
+    cd_seen: set[tuple[str, str, str]] = set()
+    cd_out: list[tuple[str, str, str, str, str]] = []
+
+    def _add_cd(src: str, t_dst: str, w_dst: str, rel: str, ktag: str) -> None:
+        if (src, rel, w_dst) not in cd_seen and src in onto and w_dst in onto and t_dst in onto and t_dst != w_dst:
+            cd_seen.add((src, rel, w_dst))
+            cd_out.append((src, t_dst, w_dst, rel, ktag))
+
+    for s, tp, wp in _OPP_PROP_TRIPLES:
+        _add_cd(s, tp, wp, "HAS_PROP", "opposite_prop")
+    for s, wd in _L0_NEG_ISA_PAIRS:
+        _add_cd(s, (onto.get(s) or {}).get("parent_id") or "CONCEPT:entity", wd, "IS_A", "incompatible_isa")
+    for cid in concrete:
+        dprops = list((onto.get(cid) or {}).get("default_props", ()))
+        p_id = (onto.get(cid) or {}).get("parent_id")
+        if p_id and p_id not in _SKIP_ENTITY_CONCEPTS:
+            dprops.extend(pr for pr in (onto.get(p_id) or {}).get("default_props", ()) if pr not in dprops)
+        for pr in dprops:
+            for op in opp_map.get(pr, ()):
+                if op not in dprops and (cid, op) not in _POS_PROP_SET:
+                    _add_cd(cid, pr, op, "HAS_PROP", "opposite_prop")
+            if pr in colors:
+                for oc in colors:
+                    if oc != pr and oc not in dprops and (cid, oc) not in _POS_PROP_SET:
+                        _add_cd(cid, pr, oc, "HAS_PROP", "opposite_color")
+        if p_id and p_id in onto and p_id != "CONCEPT:thing":
+            for wd in _ISA_CLASS_TARGETS:
+                if wd not in onto or _matches_or_sub(cid, wd, onto) or _matches_or_sub(wd, cid, onto):
+                    continue
+                _add_cd(cid, p_id, wd, "IS_A", "incompatible_isa")
+    return tuple(pos_out), tuple(cd_out)
+
+
+def _add_colored_transient_world(seed: int, cfg: ModelConfig, tag: str, idx: int) -> _W.MiniWorld:
+    """Create a deterministic extra :class:`MiniWorld` seeded with diverse colored/located items."""
+    ew = _W.MiniWorld(seed=(_derive_seed(seed, tag, idx) & 0x7FFFFFFF), model_config=cfg)
+    wrng = random.Random(_derive_seed(seed, f"{tag}_fill", idx))
+    locs = [*ew.rooms, *ew.containers, *ew.surfaces]
+    surf_set = set(ew.surfaces)
+    c_list = list(_W.SEED_PORTABLE_ITEMS)
+    col_list = list(_W.SEED_COLORS)
+    wrng.shuffle(c_list)
+    wrng.shuffle(col_list)
+    for j in range(min(12, len(c_list))):
+        cid = c_list[j]
+        col = col_list[(j + idx) % len(col_list)]
+        loc = locs[(j * 3 + idx * 5) % len(locs)]
+        rel = "AT_ON" if loc in surf_set else "AT_IN"
+        eid = ew._next_entity_id(f"g3x_{idx}_{cid.split(':')[1]}", color=col)
+        try:
+            ew.add_item(eid, concept_id=cid, location_id=loc, color=col, portable=True, rel=rel)
+        except (TypeError, ValueError):
+            ew.add_item(eid, concept_id=cid, location_id=loc, color=col, portable=True)
+    return ew
+
+
+def _entity_loc_ancestors(world: _W.MiniWorld, ent: Any) -> set[str]:
+    out: set[str] = set()
+    cur = ent.location_id
+    for _ in range(8):
+        if not cur or cur in out:
+            break
+        out.add(cur)
+        holder = world.get_entity(cur)
+        cur = holder.location_id if holder is not None else None
+    return out
+
+
+def generate_contradiction_examples(*, count: int = 20, seed: int = 42, langs: tuple[_Lang, ...] = (_Lang.EN, _Lang.VI), store: MemoryStore | None = None, model_config: ModelConfig | None = None, exclude_claims: Collection[str] | None = None) -> list[VerifierExample]:
     """Generate balanced EN/VI `y_consistent=0` transient + definitional contradiction examples."""
     count = require_strict_int(count, "count", minimum=0)
     seed = require_strict_int(seed, "seed")
-    vlangs, _, ms, md, rng, world, realizer = _ver_setup(seed, f"g3_contra_{count}", langs, store, model_config)
-    onto, rooms, placed = _load_seed_ontology(), list(world.rooms), [e for e in world.entities.values() if e.kind == _W.EntityKind.ITEM and e.location_id is not None]
-    n_trans, out = (count + 1) // 2, []
+    vlangs, cfg, ms, md, rng, world, realizer = _ver_setup(seed, f"g3_contra_{count}", langs, store, model_config)
+    seen_c: set[str] = {_norm_claim(c) for c in (exclude_claims or ())}
+    n_trans = (count + 1) // 2
+
+    def _world_trans_cands(w: _W.MiniWorld) -> list[tuple[_W.MiniWorld, Any, str, str]]:
+        surf_s = set(w.surfaces)
+        all_locs = [*w.rooms, *w.containers, *w.surfaces]
+        placed = [e for e in w.entities.values() if e.kind == _W.EntityKind.ITEM and e.location_id is not None]
+        rows: list[tuple[_W.MiniWorld, Any, str, str]] = []
+        for ent in placed:
+            bad_locs = _entity_loc_ancestors(w, ent)
+            if root_r := w.query_location(ent.entity_id, transitive=True).answer_id:
+                bad_locs.add(root_r)
+            for wl in all_locs:
+                if wl not in bad_locs and wl != ent.entity_id:
+                    rows.append((w, ent, ("AT_ON" if wl in surf_s else "AT_IN"), wl))
+        return rows
+
+    trans_cands = _world_trans_cands(world)
+    extra_idx = 1
+    rng.shuffle(trans_cands)
+    _, def_pool_all = _ontology_def_pools()
+    def_cands = list(def_pool_all)
+    rng.shuffle(def_cands)
+    out: list[VerifierExample] = []
     with (scoped_store_cache(store) if (store is not None and count > 0) else nullcontext()):
         for i in range(n_trans):
-            lg, ent = vlangs[i % len(vlangs)], placed[i % len(placed)]
-            root_rm = world.query_location(ent.entity_id, transitive=True).answer_id
-            w_loc = rng.choice([r for r in rooms if r != root_rm and r != ent.location_id])
-            evs = _location_chain_facts(world, ent, rooms[0])
-            ev_d, ev_t = _ev_bundle(world, evs, lg, realizer, ms, md)
-            cl_t, cl_g = _claim(world, _W.WorldFact(ent.entity_id, "AT_IN", w_loc, "TRANSIENT", valid_from_tick=ent.updated_tick), lg, realizer, ms, md)
-            out.append(VerifierExample(f"ver_ct_s{seed}_{i:03d}", "contradiction_transient", lg, cl_t, cl_g, ev_d, ev_t, 1, 0, 0, f"{ent.entity_id} is in {root_rm or ent.location_id}, not {w_loc}.", "TRANSIENT", {"entity_id": ent.entity_id, "true_loc": root_rm or ent.location_id, "wrong_loc": w_loc}))
+            lg = vlangs[i % len(vlangs)]
+            picked_t: tuple[_W.MiniWorld, Any, str, str, str, _G.BinGraph] | None = None
+            while picked_t is None:
+                for off in range(len(trans_cands)):
+                    cw, ent, rel, w_loc = trans_cands[(i + off) % len(trans_cands)]
+                    cl_t, cl_g = _claim(cw, _W.WorldFact(ent.entity_id, rel, w_loc, "TRANSIENT", valid_from_tick=ent.updated_tick), lg, realizer, ms, md)
+                    if _norm_claim(cl_t) not in seen_c:
+                        picked_t = (cw, ent, rel, w_loc, cl_t, cl_g)
+                        break
+                if picked_t is not None or extra_idx > 24:
+                    break
+                batch = _world_trans_cands(_add_colored_transient_world(seed, cfg, "g3_ct_w", extra_idx))
+                extra_idx += 1
+                rng.shuffle(batch)
+                trans_cands = batch + trans_cands
+            if picked_t is None:
+                cw, ent, rel, w_loc = trans_cands[i % len(trans_cands)]
+                cl_t, cl_g = _claim(cw, _W.WorldFact(ent.entity_id, rel, w_loc, "TRANSIENT", valid_from_tick=ent.updated_tick), lg, realizer, ms, md)
+            else:
+                cw, ent, rel, w_loc, cl_t, cl_g = picked_t
+            seen_c.add(_norm_claim(cl_t))
+            root_rm = cw.query_location(ent.entity_id, transitive=True).answer_id
+            evs = list(_location_chain_facts(cw, ent, cw.rooms[0]))
+            rng.shuffle(evs)
+            ev_d, ev_t = _ev_bundle(cw, evs, lg, realizer, ms, md)
+            out.append(VerifierExample(f"ver_ct_s{seed}_{i:03d}", "contradiction_transient", lg, cl_t, cl_g, ev_d, ev_t, 1, 0, 0, f"{ent.entity_id} is in {root_rm or ent.location_id}, not {w_loc}.", "TRANSIENT", {"entity_id": ent.entity_id, "true_loc": root_rm or ent.location_id, "wrong_loc": w_loc, "rel": rel}))
         for i in range(count - n_trans):
             lg = vlangs[i % len(vlangs)]
-            if i % 3 == 2:
-                src, t_dst, w_dst, rel, ktag = (*_OPP_PROP_TRIPLES[(i // 3) % len(_OPP_PROP_TRIPLES)], "HAS_PROP", "opposite_prop")
+            picked_d: tuple[str, str, str, str, str, str, _G.BinGraph] | None = None
+            for off in range(len(def_cands)):
+                src, t_dst, w_dst, rel, ktag = def_cands[(i + off) % len(def_cands)]
+                cl_t, cl_g = _claim(world, _W.WorldFact(src, rel, w_dst, "DEFINITIONAL"), lg, realizer, ms, md)
+                if _norm_claim(cl_t) not in seen_c:
+                    picked_d = (src, t_dst, w_dst, rel, ktag, cl_t, cl_g)
+                    break
+            if picked_d is None:
+                src, t_dst, w_dst, rel, ktag = def_cands[i % len(def_cands)]
+                cl_t, cl_g = _claim(world, _W.WorldFact(src, rel, w_dst, "DEFINITIONAL"), lg, realizer, ms, md)
             else:
-                src, w_dst = _L0_NEG_ISA_PAIRS[i % len(_L0_NEG_ISA_PAIRS)]
-                t_dst, rel, ktag = (onto.get(src) or {}).get("parent_id") or "CONCEPT:entity", "IS_A", "incompatible_isa"
+                src, t_dst, w_dst, rel, ktag, cl_t, cl_g = picked_d
+            seen_c.add(_norm_claim(cl_t))
             ev_d, ev_t = _ev_bundle(world, [_W.WorldFact(src, rel, t_dst, "DEFINITIONAL")], lg, realizer, ms, md)
-            cl_t, cl_g = _claim(world, _W.WorldFact(src, rel, w_dst, "DEFINITIONAL"), lg, realizer, ms, md)
             out.append(VerifierExample(f"ver_cd_s{seed}_{i:03d}", "contradiction_definitional", lg, cl_t, cl_g, ev_d, ev_t, 1, 0, 0, f"{src} {rel} {t_dst} contradicts {w_dst}.", "DEFINITIONAL", {"kind": ktag, "src_id": src, "true_dst": t_dst, "wrong_dst": w_dst}))
     return out
 
 
-def generate_ungrounded_examples(*, count: int = 20, seed: int = 42, langs: tuple[_Lang, ...] = (_Lang.EN, _Lang.VI), store: MemoryStore | None = None, model_config: ModelConfig | None = None) -> list[VerifierExample]:
+def generate_ungrounded_examples(*, count: int = 20, seed: int = 42, langs: tuple[_Lang, ...] = (_Lang.EN, _Lang.VI), store: MemoryStore | None = None, model_config: ModelConfig | None = None, exclude_claims: Collection[str] | None = None) -> list[VerifierExample]:
     """Generate balanced EN/VI `y_grounded=0` plausible, non-contradicted hallucination examples."""
     count = require_strict_int(count, "count", minimum=0)
     seed = require_strict_int(seed, "seed")
     vlangs, _, ms, md, rng, world, realizer = _ver_setup(seed, f"g3_ungrnd_{count}", langs, store, model_config)
     onto, spatial = _load_seed_ontology(), [f for f in world.get_active_facts(fact_kind="TRANSIENT") if f.rel_type in _EN_PREP]
-    locs, attrs, out = (*_W.SEED_ROOMS, *_W.SEED_CONTAINERS[:4], *_W.SEED_SURFACES[:2]), (*_W.SEED_COLORS, *_W.SEED_SIZES), []
+    locs = (*_W.SEED_ROOMS, *_W.SEED_CONTAINERS, *_W.SEED_SURFACES)
+    attrs = (*_W.SEED_COLORS, *_W.SEED_SIZES, *(p for p in _UNGRND_EXTRA_PROPS if p in onto))
+    seen_c: set[str] = {_norm_claim(c) for c in (exclude_claims or ())}
+    tr_pool = [
+        _W.WorldFact(src, rel, dst, "TRANSIENT")
+        for src in _W.SEED_PORTABLE_ITEMS for dst in locs
+        if src != dst
+        for rel in (("AT_ON", "AT_NEAR", "AT_UNDER") if dst in _W.SEED_SURFACES else ("AT_IN", "AT_NEAR", "AT_BESIDE", "AT_UNDER"))
+    ]
+    df_pool = [
+        _W.WorldFact(src, "HAS_PROP", a, "DEFINITIONAL")
+        for src in _PLAUSIBLE_ITEMS for a in attrs
+        if a not in set((onto.get(src) or {}).get("default_props", ())) and (src, a) not in _NEG_PROP_SET and (src, a) not in _POS_PROP_SET
+    ]
+    rng.shuffle(tr_pool)
+    rng.shuffle(df_pool)
+    out: list[VerifierExample] = []
     with (scoped_store_cache(store) if (store is not None and count > 0) else nullcontext()):
         for i in range(count):
             lg, slot = vlangs[i % len(vlangs)], i // len(vlangs)
-            if slot % 2 == 0:
-                src, dst = _W.SEED_PORTABLE_ITEMS[i % len(_W.SEED_PORTABLE_ITEMS)], locs[(i * 3 + rng.randrange(len(locs))) % len(locs)]
-                cl_wf = _W.WorldFact(src, "AT_ON" if dst in _W.SEED_SURFACES else ("AT_NEAR" if slot % 4 == 2 else "AT_IN"), dst, "TRANSIENT")
-            else:
-                src = _PLAUSIBLE_ITEMS[i % len(_PLAUSIBLE_ITEMS)]
-                defs = set((onto.get(src) or {}).get("default_props", ()))
-                cl_wf = _W.WorldFact(src, "HAS_PROP", rng.choice([a for a in attrs if a not in defs and (src, a) not in _NEG_PROP_SET and (src, a) not in _POS_PROP_SET]), "DEFINITIONAL")
+            pool = tr_pool if slot % 2 == 0 else df_pool
+            cl_wf, cl_t, cl_g = pool[i % len(pool)], "", None
+            for off in range(len(pool)):
+                cand = pool[(i + off) % len(pool)]
+                ct, cg = _claim(world, cand, lg, realizer, ms, md)
+                if _norm_claim(ct) not in seen_c:
+                    cl_wf, cl_t, cl_g = cand, ct, cg
+                    break
+            if cl_g is None:
+                cl_t, cl_g = _claim(world, cl_wf, lg, realizer, ms, md)
+            seen_c.add(_norm_claim(cl_t))
+            src = cl_wf.src_id
             unrel = [f for f in spatial if not any(_matches_or_sub(e.concept_id, src, onto) for eid in (f.src_id, f.dst_id) if (e := world.get_entity(eid)))]
-            ev_d, ev_t = _ev_bundle(world, rng.sample(unrel, k=min(2, len(unrel))), lg, realizer, ms, md)
-            cl_t, cl_g = _claim(world, cl_wf, lg, realizer, ms, md)
+            ev_pick = rng.sample(unrel, k=min(2, len(unrel)))
+            rng.shuffle(ev_pick)
+            ev_d, ev_t = _ev_bundle(world, ev_pick, lg, realizer, ms, md)
             out.append(VerifierExample(f"ver_ug_s{seed}_{i:03d}", "ungrounded", lg, cl_t, cl_g, ev_d, ev_t, 0, 1, 0, f"Plausible claim ({cl_wf.src_id}, {cl_wf.rel_type}, {cl_wf.dst_id}) has no evidence.", cl_wf.fact_kind, {"claim_triple": [cl_wf.src_id, cl_wf.rel_type, cl_wf.dst_id]}))
     return out
 
 
-def generate_verifier_dataset(*, num_positive: int = 16, num_unknown: int = 12, num_contradiction: int = 16, num_ungrounded: int = 16, seed: int = 42, langs: tuple[_Lang, ...] = (_Lang.EN, _Lang.VI), store: MemoryStore | None = None, model_config: ModelConfig | None = None, shuffle: bool = True) -> list[VerifierExample]:
-    """Build a balanced, validated EN/VI dataset spanning all 5 :data:`VERIFIER_CATEGORIES`."""
+def generate_verifier_dataset(*, num_positive: int = 16, num_unknown: int = 12, num_contradiction: int = 16, num_ungrounded: int = 16, seed: int = 42, langs: tuple[_Lang, ...] = (_Lang.EN, _Lang.VI), store: MemoryStore | None = None, model_config: ModelConfig | None = None, shuffle: bool = True, exclude_claims: Collection[str] | None = None) -> list[VerifierExample]:
+    """Build a balanced, seed-driven EN/VI dataset spanning all 5 :data:`VERIFIER_CATEGORIES`."""
     num_positive = require_strict_int(num_positive, "num_positive", minimum=0)
     num_unknown = require_strict_int(num_unknown, "num_unknown", minimum=0)
     num_contradiction = require_strict_int(num_contradiction, "num_contradiction", minimum=0)
     num_ungrounded = require_strict_int(num_ungrounded, "num_ungrounded", minimum=0)
     seed = require_strict_int(seed, "seed")
     vlangs, cfg, ms, md, rng, world, realizer = _ver_setup(seed, "g3_ver_ds", langs, store, model_config)
-    spatial, pos_props, items = [f for f in world.get_active_facts(fact_kind="TRANSIENT") if f.rel_type in _EN_PREP], [(s, p) for s, p, ok in _L0_PROP_PAIRS if ok], []
+    spatial = [f for f in world.get_active_facts(fact_kind="TRANSIENT") if f.rel_type in _EN_PREP]
+    sp_pairs: list[tuple[_W.MiniWorld, _W.WorldFact]] = [(world, f) for f in spatial]
+    extra_w = 1
+    rng.shuffle(sp_pairs)
+    pos_def_all, _ = _ontology_def_pools()
+    pos_defs = list(pos_def_all)
+    rng.shuffle(pos_defs)
+    unk_pairs = [(ti, mi) for ti in range(len(_UNKNOWN_TOPICS)) for mi in range(len(_UNK_EN_TMPL))]
+    rng.shuffle(unk_pairs)
+    seen_c: set[str] = {_norm_claim(c) for c in (exclude_claims or ())}
+    items: list[VerifierExample] = []
     with (scoped_store_cache(store) if store is not None else nullcontext()):
         for i in range(num_positive):
             lg, slot = vlangs[i % len(vlangs)], i // len(vlangs)
-            wf = spatial[(slot // 2) % len(spatial)] if (slot % 2 == 0 and spatial) else _W.WorldFact(pos_props[(slot // 2) % len(pos_props)][0], "HAS_PROP", pos_props[(slot // 2) % len(pos_props)][1], "DEFINITIONAL")
-            dist = [f for f in spatial if f.key != wf.key]
-            ev_d, ev_t = _ev_bundle(world, [wf, *rng.sample(dist, k=min(1, len(dist)))], lg, realizer, ms, md)
-            cl_t, cl_g = _claim(world, wf, lg, realizer, ms, md)
+            if slot % 2 == 0 and sp_pairs:
+                picked_p: tuple[_W.MiniWorld, _W.WorldFact, str, _G.BinGraph] | None = None
+                while picked_p is None:
+                    for off in range(len(sp_pairs)):
+                        cw, cf = sp_pairs[(slot // 2 + off) % len(sp_pairs)]
+                        ct, cg = _claim(cw, cf, lg, realizer, ms, md)
+                        if _norm_claim(ct) not in seen_c:
+                            picked_p = (cw, cf, ct, cg)
+                            break
+                    if picked_p is not None or extra_w > 48:
+                        break
+                    ew = _add_colored_transient_world(seed, cfg, "g3_ver_extra_w", extra_w)
+                    extra_w += 1
+                    ebatch = [(ew, f) for f in ew.get_active_facts(fact_kind="TRANSIENT") if f.rel_type in _EN_PREP]
+                    rng.shuffle(ebatch)
+                    sp_pairs = ebatch + sp_pairs
+                if picked_p is None:
+                    pw, wf = sp_pairs[(slot // 2) % len(sp_pairs)]
+                    cl_t, cl_g = _claim(pw, wf, lg, realizer, ms, md)
+                else:
+                    pw, wf, cl_t, cl_g = picked_p
+                pw_sp = [f for f in pw.get_active_facts(fact_kind="TRANSIENT") if f.rel_type in _EN_PREP and f.key != wf.key]
+                evs = [wf, *rng.sample(pw_sp, k=min(1, len(pw_sp)))]
+                rng.shuffle(evs)
+                ev_d, ev_t = _ev_bundle(pw, evs, lg, realizer, ms, md)
+            else:
+                s0, r0, d0 = pos_defs[(slot // 2) % len(pos_defs)]
+                wf, cl_t, cl_g = _W.WorldFact(s0, r0, d0, "DEFINITIONAL"), "", None
+                for off in range(len(pos_defs)):
+                    cs, cr, cd = pos_defs[(slot // 2 + off) % len(pos_defs)]
+                    cf = _W.WorldFact(cs, cr, cd, "DEFINITIONAL")
+                    ct, cg = _claim(world, cf, lg, realizer, ms, md)
+                    if _norm_claim(ct) not in seen_c:
+                        wf, cl_t, cl_g = cf, ct, cg
+                        break
+                if cl_g is None:
+                    cl_t, cl_g = _claim(world, wf, lg, realizer, ms, md)
+                dist = [f for f in spatial if f.key != wf.key]
+                evs = [wf, *rng.sample(dist, k=min(1, len(dist)))]
+                rng.shuffle(evs)
+                ev_d, ev_t = _ev_bundle(world, evs, lg, realizer, ms, md)
+            seen_c.add(_norm_claim(cl_t))
             items.append(VerifierExample(f"ver_pos_s{seed}_{i:03d}", "positive", lg, cl_t, cl_g, ev_d, ev_t, 1, 1, 1, f"Supported by active {wf.fact_kind} evidence.", wf.fact_kind))
         for i in range(num_unknown):
-            lg, (slug, en_np, vi_np) = vlangs[i % len(vlangs)], _UNKNOWN_TOPICS[i % len(_UNKNOWN_TOPICS)]
+            lg = vlangs[i % len(vlangs)]
+            tmpls = _UNK_EN_TMPL if lg == _Lang.EN else _UNK_VI_TMPL
+            slug, en_np, vi_np, q_txt, q_kind = *_UNKNOWN_TOPICS[unk_pairs[i % len(unk_pairs)][0]], "", "wh"
+            found_u = False
+            for off in range(len(unk_pairs)):
+                ti, mi = unk_pairs[(i + off) % len(unk_pairs)]
+                cs, ce, cv = _UNKNOWN_TOPICS[ti]
+                t_str, t_kind = tmpls[mi]
+                cand_txt = _cap(t_str.format(np=ce if lg == _Lang.EN else cv), "?")
+                if _norm_claim(cand_txt) not in seen_c:
+                    slug, en_np, vi_np, q_txt, q_kind, found_u = cs, ce, cv, cand_txt, t_kind, True
+                    break
+            if not found_u:
+                t_str, q_kind = tmpls[unk_pairs[i % len(unk_pairs)][1]]
+                q_txt = _cap(t_str.format(np=en_np if lg == _Lang.EN else vi_np), "?")
+            seen_c.add(_norm_claim(q_txt))
             fe = FrameEntity(concept_id=None, kind=_G.NodeKind.ENTITY, modifiers=_G.ModifierFlag.NONE, literal_value=en_np if lg == _Lang.EN else vi_np)
-            q_gr = SemanticFrame(intent=_G.Intent.ASK_WH, predicate="CONCEPT:at_in", arguments=(FrameArgument(_G.EdgeType.THEME, fe), FrameArgument(_G.EdgeType.LOCATION, FrameEntity(kind=_G.NodeKind.QUERY_VAR, is_query=True))), source_lang=lg, target_lang=lg).to_bin_graph(max_entity_slots=ms, max_frame_depth=md)
+            q_intent = _G.Intent.ASK_YN if q_kind == "yn" else _G.Intent.ASK_WH
+            q_args = (FrameArgument(_G.EdgeType.THEME, fe),) if q_kind == "yn" else (FrameArgument(_G.EdgeType.THEME, fe), FrameArgument(_G.EdgeType.LOCATION, FrameEntity(kind=_G.NodeKind.QUERY_VAR, is_query=True)))
+            q_gr = SemanticFrame(intent=q_intent, predicate="CONCEPT:at_in", arguments=q_args, source_lang=lg, target_lang=lg).to_bin_graph(max_entity_slots=ms, max_frame_depth=md)
             _G.validate_bin_graph(q_gr, max_entity_slots=ms)
-            ev_d, ev_t = _ev_bundle(world, rng.sample(spatial, k=min(2, len(spatial))), lg, realizer, ms, md)
-            items.append(VerifierExample(f"ver_unk_s{seed}_{i:03d}", "unknown", lg, _cap(f"where is {en_np}" if lg == _Lang.EN else f"{vi_np} ở đâu", "?"), q_gr, ev_d, ev_t, 0, 1, 0, f"Entity '{slug}' absent from evidence.", "TRANSIENT", {"unknown_slug": slug}))
-    items.extend(generate_contradiction_examples(count=num_contradiction, seed=seed, langs=vlangs, store=store, model_config=cfg))
-    items.extend(generate_ungrounded_examples(count=num_ungrounded, seed=seed, langs=vlangs, store=store, model_config=cfg))
+            ev_pick = rng.sample(spatial, k=min(2, len(spatial)))
+            rng.shuffle(ev_pick)
+            ev_d, ev_t = _ev_bundle(world, ev_pick, lg, realizer, ms, md)
+            items.append(VerifierExample(f"ver_unk_s{seed}_{i:03d}", "unknown", lg, q_txt, q_gr, ev_d, ev_t, 0, 1, 0, f"Entity '{slug}' absent from evidence.", "TRANSIENT", {"unknown_slug": slug, "q_kind": q_kind}))
+    contras = generate_contradiction_examples(count=num_contradiction, seed=seed, langs=vlangs, store=store, model_config=cfg, exclude_claims=seen_c)
+    seen_c.update(_norm_claim(e.claim_text) for e in contras)
+    ungrnds = generate_ungrounded_examples(count=num_ungrounded, seed=seed, langs=vlangs, store=store, model_config=cfg, exclude_claims=seen_c)
+    items.extend(contras)
+    items.extend(ungrnds)
     if shuffle:
         rng.shuffle(items)
     return items
 
 
-__all__ = ["AssociativeRecallEpisode", "MAX_RECALL_TURNS", "MIN_RECALL_TURNS", "RecallQuery", "RecallTurn", "VERIFIER_CATEGORIES", "VerifierExample", "generate_associative_recall_episode", "generate_associative_recall_suite", "generate_contradiction_examples", "generate_ungrounded_examples", "generate_verifier_dataset"]
+__all__ = ["AssociativeRecallEpisode", "MAX_RECALL_TURNS", "MIN_RECALL_TURNS", "RecallQuery", "RecallTurn", "VERIFIER_CATEGORIES", "VerifierExample", "generate_associative_recall_episode", "generate_associative_recall_suite", "generate_contradiction_examples", "generate_ungrounded_examples", "generate_verifier_dataset", "render_frame"]

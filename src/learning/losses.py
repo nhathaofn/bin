@@ -30,13 +30,16 @@ from src.core.layers import as_bool_mask
 from src.core.reasoning_core import HaltingGate, LatentWorldModel
 from src.learning.calibration import (
     ConformalSetOutput,
+    apply_temperature_scaling,
     calibrate_threshold,
     compute_aurc,
     compute_brier,
     compute_conformal_coverage,
     compute_ece,
     conformal_predict_set,
+    fit_temperature_scaler,
     nonconformity_scores,
+    probs_to_logits,
 )
 from src.utils import require_finite_float, require_strict_int
 
@@ -48,13 +51,16 @@ _LOSS_WEIGHT_FIELDS: frozenset[str] = frozenset(f.name for f in dataclasses.fiel
 __all__ = [
     "ActiveRetrievalLossOutput", "ConformalSetOutput", "DerPpLossOutput", "EfeScoreOutput",
     "PreferenceLossOutput", "RlvrLossOutput", "StructuredGraphLossOutput", "VerifierLossOutput",
-    "active_retrieval_loss", "apply_retrieval_penalty", "calibrate_threshold", "compute_aurc",
+    "active_retrieval_loss", "apply_retrieval_penalty", "apply_temperature_scaling",
+    "calibrate_threshold", "compute_aurc",
     "compute_brier", "compute_conformal_coverage", "compute_ece", "compute_efe",
     "compute_staged_loss", "conformal_predict_set", "decide_epistemic_action",
-    "depth_supervision_loss", "der_pp_loss", "dpo_loss", "dr_grpo_loss", "grpo_loss",
+    "depth_supervision_loss", "der_pp_loss", "dpo_loss", "dr_grpo_loss",
+    "fit_temperature_scaler", "grpo_loss",
     "halting_loss", "jepa_world_model_loss", "nonconformity_scores", "parse_loss",
-    "pointer_gen_nll_loss", "preference_loss", "reason_loss", "rlvr_loss", "score_action_efe",
-    "simpo_loss", "verifier_loss",
+    "pointer_gen_nll_loss", "preference_loss", "probs_to_logits", "reason_loss",
+    "rlvr_loss", "score_action_efe",
+    "simpo_loss", "slot_alignment_loss", "verifier_loss",
 ]
 
 
@@ -154,6 +160,43 @@ def pointer_gen_nll_loss(
         return torch.where(valid, nll, torch.zeros_like(nll)).sum() / valid.float().sum().clamp_min(1.0)
 
 
+def _coda_pointer_nll_loss(
+    coda_out: CodaOutput, targets: torch.Tensor, *, mask: torch.Tensor | None, ignore_index: int, eps_f: float,
+) -> torch.Tensor:
+    """Log-space Pointer-Generator NLL (``log_softmax`` + ``logsigmoid``; no ``clamp(eps)`` dead zone)."""
+    lv, lp, cl = coda_out.logits_vocab.float(), coda_out.logits_ptr.float(), coda_out.copy_logits
+    assert cl is not None
+    lead, v_sz, p_sz, dev = tuple(lv.shape[:-1]), int(lv.shape[-1]), int(lp.shape[-1]), lv.device
+    v_tot, t = v_sz + p_sz, targets.to(device=dev, dtype=torch.long)
+    if tuple(t.shape) != lead:
+        raise ValueError(f"targets expected shape {lead}, got {tuple(t.shape)}")
+    valid = t.ne(ignore_index) & (as_bool_mask(mask, lead, dev, "mask") if mask is not None else torch.ones(lead, device=dev, dtype=torch.bool))
+    if not bool(valid.any().item()):
+        return _zero_loss(coda_out.probs_combined)
+    if bool(((t[valid] < 0) | (t[valid] >= v_tot)).any().item()):
+        raise ValueError(f"pointer targets out of range [0, {v_tot - 1}]")
+    fin_v = torch.isfinite(lv)
+    has_v = fin_v.any(dim=-1, keepdim=True)
+    log_pv = F.log_softmax(torch.where(has_v, lv, torch.zeros_like(lv)), dim=-1)
+    has_p = torch.isfinite(lp).any(dim=-1, keepdim=True) if p_sz > 0 else torch.zeros_like(has_v)
+    both, cf, is_ptr = (has_v & has_p).squeeze(-1), cl.float().squeeze(-1), t >= v_sz
+    vi = torch.where(valid & ~is_ptr, t, torch.zeros_like(t))
+    v_ok = fin_v.gather(-1, vi.unsqueeze(-1)).squeeze(-1)
+    v_lp = torch.where(both, F.logsigmoid(-cf), torch.zeros_like(cf)) + log_pv.gather(-1, vi.unsqueeze(-1)).squeeze(-1)
+    if p_sz > 0:
+        fin_p = torch.isfinite(lp)
+        log_pp = F.log_softmax(torch.where(has_p, lp, torch.zeros_like(lp)), dim=-1)
+        pi = torch.where(valid & is_ptr, t - v_sz, torch.zeros_like(t))
+        p_ok = fin_p.gather(-1, pi.unsqueeze(-1)).squeeze(-1)
+        p_lp = torch.where(both, F.logsigmoid(cf), torch.zeros_like(cf)) + log_pp.gather(-1, pi.unsqueeze(-1)).squeeze(-1)
+        ok, chosen_lp = torch.where(is_ptr, p_ok, v_ok), torch.where(is_ptr, p_lp, v_lp)
+    else:
+        ok, chosen_lp = v_ok, v_lp
+    good = valid & ok
+    nll = torch.where(good, -torch.where(good, chosen_lp, torch.zeros_like(chosen_lp)), torch.full_like(chosen_lp, -math.log(eps_f)))
+    return torch.where(valid, nll, torch.zeros_like(nll)).sum() / valid.float().sum().clamp_min(1.0)
+
+
 def _structured_graph_loss(
     *, intent_logits: torch.Tensor | None = None, intent_targets: torch.Tensor | None = None,
     node_kind_logits: torch.Tensor | None = None, node_kind_targets: torch.Tensor | None = None,
@@ -196,7 +239,11 @@ def _structured_graph_loss(
         else:
             l_mod = z
         l_qs = _masked_bce(query_slot_logits, query_slot_targets, mask=node_mask) if (query_slot_logits is not None and query_slot_targets is not None) else z
-        l_ptr = pointer_gen_nll_loss(probs_combined, pointer_targets, mask=pointer_mask, ignore_index=ignore_index, eps=eps_f) if (probs_combined is not None and pointer_targets is not None) else z
+        if probs_combined is not None and pointer_targets is not None:
+            use_log_ptr = coda_out is not None and probs_combined is coda_out.probs_combined and coda_out.copy_logits is not None and int(coda_out.logits_vocab.shape[-1]) > 0
+            l_ptr = _coda_pointer_nll_loss(coda_out, pointer_targets, mask=pointer_mask, ignore_index=ignore_index, eps_f=eps_f) if use_log_ptr else pointer_gen_nll_loss(probs_combined, pointer_targets, mask=pointer_mask, ignore_index=ignore_index, eps=eps_f)
+        else:
+            l_ptr = z
         parts = [
             float(cw.get(k, 1.0)) * term for k, term, on in (
                 ("intent", l_int, intent_logits is not None and intent_targets is not None),
@@ -257,6 +304,93 @@ def reason_loss(
         coda_out=coda_out, label_smoothing=label_smoothing, ignore_index=ignore_index,
         cfg=cfg, component_weights=component_weights, eps=eps,
     )
+
+
+def slot_alignment_loss(
+    slot_attn: torch.Tensor, slot_token_targets: torch.Tensor, surf_mask: torch.Tensor | None = None, *,
+    bg_token_mask: torch.Tensor | None = None, active_slot_mask: torch.Tensor | None = None,
+    bg_weight: float = 0.2, ignore_index: int = -100, eps: float = 1e-8,
+    slot_attn_logits: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Supervised slot-to-token alignment loss (col NLL + row NLL + optional bg suppression).
+
+    Accepts native ``[B, L, M]`` or transposed ``[B, M, L]`` layouts. When raw pre-softmax
+    *slot_attn_logits* is given, computes exact ``log_softmax`` + ``logsumexp`` (no dead clamp zone).
+    """
+    if slot_attn.ndim != 3 or slot_token_targets.ndim != 2:
+        raise ValueError(f"Expected 3D slot_attn and 2D targets, got {tuple(slot_attn.shape)}, {tuple(slot_token_targets.shape)}")
+    if slot_attn_logits is not None and tuple(slot_attn_logits.shape) != tuple(slot_attn.shape):
+        raise ValueError(f"slot_attn_logits shape {tuple(slot_attn_logits.shape)} != slot_attn shape {tuple(slot_attn.shape)}")
+    eps_f = require_finite_float(eps, "eps", minimum=0.0, exclusive_min=True)
+    bg_w = require_finite_float(bg_weight, "bg_weight", minimum=0.0)
+    bsz, m_slots = int(slot_token_targets.shape[0]), int(slot_token_targets.shape[1])
+    if int(slot_attn.shape[0]) != bsz:
+        raise ValueError(f"slot_attn batch {slot_attn.shape[0]} != slot_token_targets batch {bsz}")
+    d1, d2 = int(slot_attn.shape[1]), int(slot_attn.shape[2])
+    if d1 == m_slots and d2 != m_slots:
+        need_t, seq_len = False, d2
+    elif d2 == m_slots and d1 != m_slots:
+        need_t, seq_len = True, d1
+    elif d1 == m_slots and d2 == m_slots:
+        seq_len = d1
+        with torch.no_grad():
+            af = slot_attn.detach().float()
+            sm_chk = as_bool_mask(surf_mask, (bsz, seq_len), af.device, "surf_mask")
+            if sm_chk is not None and bool(sm_chk.any().item()):
+                err_last, err_mid = (af.sum(-1)[sm_chk] - 1.0).abs().mean().item(), (af.sum(1)[sm_chk] - 1.0).abs().mean().item()
+            elif af.numel() > 0:
+                err_last, err_mid = (af.sum(-1) - 1.0).abs().mean().item(), (af.sum(1) - 1.0).abs().mean().item()
+            else:
+                err_last = err_mid = 0.0
+        need_t = not (err_mid + 1e-4 < err_last)
+    else:
+        raise ValueError(f"slot_attn shape {tuple(slot_attn.shape)} incompatible with M={m_slots}")
+    attn_bml = slot_attn.transpose(1, 2) if need_t else slot_attn
+    logits_bml = (slot_attn_logits.transpose(1, 2) if need_t else slot_attn_logits) if slot_attn_logits is not None else None
+    dev = attn_bml.device
+    if bsz == 0 or m_slots == 0 or seq_len == 0:
+        return _zero_loss(slot_attn_logits if slot_attn_logits is not None else slot_attn)
+    sm = torch.ones((bsz, seq_len), device=dev, dtype=torch.bool) if surf_mask is None else as_bool_mask(surf_mask, (bsz, seq_len), dev, "surf_mask")
+    tgt = slot_token_targets.to(device=dev, dtype=torch.long)
+    sup = tgt.ne(ignore_index) & (tgt >= 0) & (tgt < seq_len)
+    safe_idx = torch.where(sup, tgt, torch.zeros_like(tgt))
+    sup = sup & sm.gather(1, safe_idx)
+    bg = (as_bool_mask(bg_token_mask, (bsz, seq_len), dev, "bg_token_mask") & sm) if (bg_token_mask is not None and bg_w > 0.0) else None
+    act = (sup if active_slot_mask is None else as_bool_mask(active_slot_mask, (bsz, m_slots), dev, "active_slot_mask")) if bg is not None else None
+
+    with torch.amp.autocast(device_type=dev.type, enabled=False):
+        if logits_bml is not None:
+            lf = logits_bml.float()
+            fin_l = torch.isfinite(lf)
+            log_p = F.log_softmax(torch.where(fin_l.any(1, keepdim=True), lf, torch.zeros_like(lf)), dim=1)
+            total = _zero_loss(logits_bml)
+            sup_ok = sup & fin_l.gather(2, safe_idx.unsqueeze(-1)).squeeze(-1)
+            if bool(sup_ok.any().item()):
+                lp_c = torch.where(sup_ok, log_p.gather(2, safe_idx.unsqueeze(-1)).squeeze(-1), torch.zeros_like(sup_ok, dtype=log_p.dtype))
+                l_row = torch.where(sm.unsqueeze(1) & fin_l, log_p, torch.full_like(log_p, float("-inf")))
+                nll = torch.logsumexp(torch.where(sup_ok.unsqueeze(-1), l_row, torch.zeros_like(l_row)), dim=-1) - 2.0 * lp_c
+                total = total + torch.where(sup_ok, nll, torch.zeros_like(nll)).sum() / sup_ok.float().sum().clamp_min(1.0)
+            if bg is not None and act is not None:
+                inact = (~act).unsqueeze(-1) & fin_l
+                bg_v = bg & inact.any(dim=1)
+                if bool(bg_v.any().item()):
+                    ilp = torch.where(inact, log_p, torch.full_like(log_p, float("-inf")))
+                    bn = -torch.logsumexp(torch.where(bg_v.unsqueeze(1), ilp, torch.zeros_like(ilp)), dim=1)
+                    total = total + bg_w * (torch.where(bg_v, bn, torch.zeros_like(bn)).sum() / bg_v.float().sum().clamp_min(1.0))
+            return total
+        a, total = attn_bml.float().clamp_min(0.0), _zero_loss(slot_attn)
+        if bool(sup.any().item()):
+            p_col = a.gather(2, safe_idx.unsqueeze(-1)).squeeze(-1)
+            row_sum = torch.where(sm.unsqueeze(1), a, torch.zeros_like(a)).sum(dim=-1).clamp_min(eps_f)
+            nll = -torch.log(p_col.clamp_min(eps_f)) - torch.log((p_col / row_sum).clamp_min(eps_f))
+            total = total + torch.where(sup, nll, torch.zeros_like(nll)).sum() / sup.float().sum().clamp_min(1.0)
+        if bg is not None and act is not None:
+            bg_v = bg & (~act).any(dim=-1, keepdim=True)
+            if bool(bg_v.any().item()):
+                act_mass = (a * act.float().unsqueeze(-1)).sum(dim=1).clamp(0.0, 1.0)
+                bn = -torch.log((1.0 - act_mass).clamp_min(eps_f))
+                total = total + bg_w * (torch.where(bg_v, bn, torch.zeros_like(bn)).sum() / bg_v.float().sum().clamp_min(1.0))
+        return total
 
 
 # --- 2. Depth / Halting Supervision (§4.4(2)) ---

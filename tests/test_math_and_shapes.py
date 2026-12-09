@@ -803,7 +803,7 @@ def test_standalone_prelude_and_edge_logits_nan_pad_safe() -> None:
     for fn, chk_zero in ((layer.attn, True), (layer, True), (prelude.predict_edge_logits, False)):
         xp = torch.randn((2, 4, d_m)).masked_fill(~mask.unsqueeze(-1), float("nan")).detach().requires_grad_(True)
         out = fn(xp, mask)
-        assert bool(torch.isfinite(out).all()) and (not chk_zero or float(out[~mask].abs().max()) == 0.0)
+        assert bool(torch.isfinite(out).all()) and (not chk_zero or float(out[~mask].detach().abs().max().item()) == 0.0)
         (out[mask] if chk_zero else out).pow(2).sum().backward()
         assert xp.grad is not None and bool(torch.isfinite(xp.grad[mask]).all())
 

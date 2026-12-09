@@ -233,13 +233,22 @@ def _validate_existing_schema_meta(
 
     if not rows:
         raise ValueError(f"schema_meta table in database {schema!r} is empty")
-    roles = {str(r[1]) for r in rows}
+    if any(not isinstance(r[1], str) for r in rows):
+        raise ValueError(f"Database role in {schema!r}.schema_meta must be TEXT")
+    roles = {r[1] for r in rows}
     if roles != {expected_role}:
         raise ValueError(
             f"Database role mismatch in {schema!r}: expected {expected_role!r}, "
             f"found {sorted(roles)}"
         )
-    max_version = max(int(r[0]) for r in rows)
+    versions: list[int] = []
+    for r in rows:
+        if not is_strict_int(r[0]):
+            raise ValueError(
+                f"Invalid non-integer schema version in {schema!r}: {r[0]!r}"
+            )
+        versions.append(r[0])
+    max_version = max(versions)
     if max_version != SCHEMA_VERSION:
         raise ValueError(
             f"Schema version mismatch in {schema!r}: expected {SCHEMA_VERSION}, "
@@ -250,20 +259,26 @@ def _validate_existing_schema_meta(
         latest = rows[0]
         stored_dim = latest[2]
         stored_dtype = latest[3]
-        if stored_dim is not None and expected_dim is not None and int(stored_dim) != int(expected_dim):
-            raise ValueError(
-                f"Embedding concept_vec_dim mismatch in {schema!r}: "
-                f"expected {expected_dim}, found {stored_dim}"
-            )
-        if (
-            stored_dtype is not None
-            and expected_dtype is not None
-            and str(stored_dtype) != str(expected_dtype)
-        ):
-            raise ValueError(
-                f"Embedding embed_storage_dtype mismatch in {schema!r}: "
-                f"expected {expected_dtype!r}, found {stored_dtype!r}"
-            )
+        if stored_dim is not None:
+            if not is_strict_int(stored_dim) or stored_dim <= 0:
+                raise ValueError(
+                    f"Invalid concept_vec_dim in {schema!r}: {stored_dim!r}"
+                )
+            if expected_dim is not None and stored_dim != int(expected_dim):
+                raise ValueError(
+                    f"Embedding concept_vec_dim mismatch in {schema!r}: "
+                    f"expected {expected_dim}, found {stored_dim}"
+                )
+        if stored_dtype is not None:
+            if not isinstance(stored_dtype, str):
+                raise ValueError(
+                    f"Invalid embed_storage_dtype in {schema!r}: {stored_dtype!r}"
+                )
+            if expected_dtype is not None and stored_dtype != str(expected_dtype):
+                raise ValueError(
+                    f"Embedding embed_storage_dtype mismatch in {schema!r}: "
+                    f"expected {expected_dtype!r}, found {stored_dtype!r}"
+                )
         if require_embed_spec and (stored_dim is None or stored_dtype is None):
             raise ValueError(
                 f"schema_meta in {schema!r} is missing concept_vec_dim or embed_storage_dtype"
@@ -499,11 +514,11 @@ def _row_to_replay(row: sqlite3.Row) -> dict[str, Any]:
 
 
 def _apply_wal_pragmas(conn: sqlite3.Connection) -> None:
+    conn.execute("PRAGMA busy_timeout = 5000")
     conn.execute("PRAGMA journal_mode = WAL")
     conn.execute("PRAGMA synchronous = NORMAL")
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA temp_store = MEMORY")
-    conn.execute("PRAGMA busy_timeout = 5000")
 
 
 def _allocate_quotas(total: int, weights: tuple[float, float, float]) -> tuple[int, int, int]:
@@ -623,6 +638,7 @@ class MemoryStore:
             _path_to_sqlite_uri(self.user_db_path, mode="rwc"), uri=True
         )
         try:
+            user_init_conn.execute("PRAGMA busy_timeout = 5000")
             _validate_existing_schema_meta(
                 user_init_conn,
                 "main",
@@ -657,6 +673,7 @@ class MemoryStore:
         self._graph_cache: dict[tuple[bool, bool, bool], _GraphCache] = {}
 
         try:
+            self.conn.execute("PRAGMA busy_timeout = 5000")
             self.conn.row_factory = sqlite3.Row
             _validate_existing_schema_meta(
                 self.conn,
@@ -696,7 +713,7 @@ class MemoryStore:
                         self.attach_pack(pack_path, alias=alias)
                     else:
                         self.attach_pack(entry)  # type: ignore[arg-type]
-        except Exception:
+        except BaseException:
             self.close()
             raise
 
@@ -914,8 +931,9 @@ class MemoryStore:
                 require_table=True,
                 require_embed_spec=True,
             )
-        except Exception:
-            self.conn.execute(f'DETACH DATABASE "{chosen}"')
+        except BaseException:
+            with contextlib.suppress(sqlite3.Error):
+                self.conn.execute(f'DETACH DATABASE "{chosen}"')
             raise
         self._attached_packs[chosen] = resolved
         self._pack_tables[chosen] = tables
@@ -2907,21 +2925,29 @@ class MemoryStore:
 
         schema_name = "main" if which == "base" else "user_mem"
         dst_conn: sqlite3.Connection | None = None
+        bak_tag = f".bak.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+        moved_backups: list[tuple[pathlib.Path, pathlib.Path]] = []
+        installed_dest = False
         try:
             ckpt_row = self.conn.execute(
                 f'PRAGMA "{schema_name}".wal_checkpoint(TRUNCATE)'
             ).fetchone()
-            if ckpt_row is not None and strict_checkpoint and int(ckpt_row[0]) != 0:
+            if ckpt_row is not None and strict_checkpoint and (
+                int(ckpt_row[0]) != 0 or (int(ckpt_row[1]) >= 0 and int(ckpt_row[2]) != int(ckpt_row[1]))
+            ):
                 raise RuntimeError(
                     f"WAL checkpoint on {schema_name!r} was blocked "
                     f"(busy={ckpt_row[0]}, log={ckpt_row[1]}, checkpointed={ckpt_row[2]})"
                 )
 
             dst_conn = sqlite3.connect(str(tmp))
+            dst_conn.execute("PRAGMA busy_timeout = 5000")
             self.conn.backup(dst_conn, name=schema_name)
 
             dst_ckpt = dst_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
-            if strict_checkpoint and dst_ckpt is not None and int(dst_ckpt[0]) != 0:
+            if strict_checkpoint and dst_ckpt is not None and (
+                int(dst_ckpt[0]) != 0 or (int(dst_ckpt[1]) >= 0 and int(dst_ckpt[2]) != int(dst_ckpt[1]))
+            ):
                 raise RuntimeError(
                     f"Snapshot WAL checkpoint failed (busy={dst_ckpt[0]}, "
                     f"log={dst_ckpt[1]}, checkpointed={dst_ckpt[2]})"
@@ -2938,16 +2964,32 @@ class MemoryStore:
             dst_conn.close()
             dst_conn = None
 
-            for sidecar in (f"{tmp}-wal", f"{tmp}-shm"):
-                pathlib.Path(sidecar).unlink(missing_ok=True)
+            for sfx in ("-wal", "-shm", "-journal"):
+                pathlib.Path(f"{tmp}{sfx}").unlink(missing_ok=True)
+            for orig in (dest, *(pathlib.Path(f"{dest}{s}") for s in ("-wal", "-shm", "-journal"))):
+                if orig.exists() or orig.is_symlink():
+                    bak = orig.with_name(f"{orig.name}{bak_tag}")
+                    os.replace(orig, bak)
+                    moved_backups.append((bak, orig))
             os.replace(tmp, dest)
-            for sidecar in (f"{dest}-wal", f"{dest}-shm"):
-                pathlib.Path(sidecar).unlink(missing_ok=True)
-        except Exception:
+            installed_dest = True
+            for bak, _ in moved_backups:
+                with contextlib.suppress(OSError):
+                    bak.unlink(missing_ok=True)
+        except BaseException:
             if dst_conn is not None:
-                dst_conn.close()
-            for leftover in (tmp, pathlib.Path(f"{tmp}-wal"), pathlib.Path(f"{tmp}-shm")):
-                leftover.unlink(missing_ok=True)
+                with contextlib.suppress(sqlite3.Error):
+                    dst_conn.close()
+            if installed_dest:
+                with contextlib.suppress(OSError):
+                    dest.unlink(missing_ok=True)
+            for bak, orig in reversed(moved_backups):
+                with contextlib.suppress(OSError):
+                    if bak.exists() or bak.is_symlink():
+                        os.replace(bak, orig)
+            for leftover in (tmp, *(pathlib.Path(f"{tmp}{s}") for s in ("-wal", "-shm", "-journal"))):
+                with contextlib.suppress(OSError):
+                    leftover.unlink(missing_ok=True)
             raise
         return dest
 

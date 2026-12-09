@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -24,6 +25,7 @@ from src.core import prelude as _P
 from src.core import reasoning_core as _R
 from src.core import working_memory as _W
 from src.env.interface import Action, BrainInterface, Feedback, Observation
+from src.learning.calibration import apply_temperature_scaling
 from src.representation import graph as _G
 from src.representation import oov as _O
 from src.representation.en_surface import EnglishSurfaceFrontend
@@ -42,6 +44,29 @@ _VI_CHARS = frozenset(
 )
 _NL_EDGE_MASK_IDS: list[int] = [int(e) for e in _G.CODE_EDGE_TYPES]
 _NL_CODE_INTENT_IDS: list[int] = [int(i) for i in _G.CODE_INTENTS]
+_KIND_ONTO_ALLOW: dict[_G.NodeKind, frozenset[str]] = {
+    _G.NodeKind.PROPERTY: frozenset({"PROPERTY", "COLOR", "SIZE", "STATE"}),
+    _G.NodeKind.EVENT_PRED: frozenset({"EVENT", "RELATION", "STATE"}),
+    _G.NodeKind.QUANTITY: frozenset({"QUANTITY"}),
+}
+_NON_ENTITY_ONTO: frozenset[str] = frozenset({"FUNCTION", "PROPERTY", "COLOR", "SIZE", "EVENT", "RELATION", "QUANTITY"})
+
+
+def _validate_verifier_temperature(temp: Sequence[float] | None) -> tuple[float, float, float] | None:
+    """Validate optional 3-element ``(T_known, T_consistent, T_grounded)`` strictly in ``(0, 100]``."""
+    if temp is None:
+        return None
+    if isinstance(temp, (str, bytes)) or not isinstance(temp, (list, tuple)) or len(temp) != 3:
+        raise ValueError(f"verifier_temperature must be a 3-element list/tuple or None, got {temp!r}")
+    out: list[float] = []
+    for i, raw in enumerate(temp):
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            raise ValueError(f"verifier_temperature[{i}] must be a real float, got {raw!r}")
+        fv = float(raw)
+        if not math.isfinite(fv) or fv <= 0.0 or fv > 100.0:
+            raise ValueError(f"verifier_temperature[{i}] must be finite in (0.0, 100.0], got {raw!r}")
+        out.append(fv)
+    return (out[0], out[1], out[2])
 
 
 def _detect_surface_lang(obs: Observation) -> _G.Lang:
@@ -162,6 +187,11 @@ class BinForwardOutput:
     coda_out: _C.CodaOutput
     reasoning_out: _R.ReasoningOutput
     prelude_out: _P.PreludeOutput
+
+    @property
+    def logits_ver(self) -> torch.Tensor | None:
+        """Alias for ``verifier_logits`` (``[B, 3]`` float32 pre-sigmoid verifier logits)."""
+        return self.verifier_logits
 
 
 class BinCoreModel(nn.Module):
@@ -332,11 +362,13 @@ class BinBrain(BrainInterface):
 
     def __init__(
         self, model: BinCoreModel, *, store: MemoryStore | None = None, device: torch.device | str | None = None,
-        session_id: str | None = None, conformal_q_hat: float | None = None, force_no_abstain: bool = False,
+        session_id: str | None = None, conformal_q_hat: float | None = None,
+        verifier_temperature: Sequence[float] | None = None, force_no_abstain: bool = False,
         default_target_lang: _G.Lang | None = None, use_autocast: bool | None = None,
     ) -> None:
         self.model, self.cfg, self.store = model, model.cfg, store
         self.session_id, self.conformal_q_hat = session_id, conformal_q_hat
+        self._verifier_temperature = _validate_verifier_temperature(verifier_temperature)
         self.force_no_abstain, self.default_target_lang = bool(force_no_abstain), default_target_lang
         fp = next(model.parameters(), None)
         if device is not None:
@@ -365,6 +397,15 @@ class BinBrain(BrainInterface):
         self._last_action: Action | None = None
         self.feedback_log: list[dict[str, Any]] = []
 
+    @property
+    def verifier_temperature(self) -> tuple[float, float, float] | None:
+        """Optional post-hoc per-head temperatures ``(T_known, T_consistent, T_grounded)``."""
+        return self._verifier_temperature
+
+    @verifier_temperature.setter
+    def verifier_temperature(self, value: Sequence[float] | None) -> None:
+        self._verifier_temperature = _validate_verifier_temperature(value)
+
     def _proto(self, cache: dict[str, np.ndarray], cid: str) -> np.ndarray:
         vec = cache.get(cid)
         if vec is None:
@@ -375,6 +416,8 @@ class BinBrain(BrainInterface):
                 try:
                     vec = self.model.concept_encoder.concept_prototype_d_c(self.store, cid)
                 except ValueError:
+                    vec = None
+                if vec is None or not bool(np.any(vec)):
                     ce = self.model.concept_encoder
                     vec = ce.onto_embed.weight[_D.stable_onto_bucket(cid, ce.num_onto_buckets)].detach().to(device="cpu", dtype=torch.float32).numpy().copy()
             cache[cid] = vec
@@ -437,39 +480,70 @@ class BinBrain(BrainInterface):
         }
         self._last_output = self._last_trace = self._last_pred_graph = self._last_action = None
 
-    def _map_slots(self, slot_attn: torch.Tensor, nm: torch.Tensor, analysis: _O.SurfaceAnalysis | None) -> tuple[dict[int, str | None], list[str]]:
+    def _map_slots_with_cands(
+        self, slot_attn: torch.Tensor, nm: torch.Tensor, analysis: _O.SurfaceAnalysis | None
+    ) -> tuple[dict[int, str | None], dict[int, tuple[str, ...]], list[str]]:
         m_slots = int(nm.shape[1])
         out: dict[int, str | None] = dict.fromkeys(range(m_slots), None)
+        cands_out: dict[int, tuple[str, ...]] = dict.fromkeys(range(m_slots), ())
         if analysis is None or slot_attn.shape[1] == 0:
-            return out, []
+            return out, cands_out, []
         attn_np, mask_np, gmass = slot_attn[0].detach().cpu().float().numpy(), nm[0].detach().cpu().numpy(), {}
         n_tok = min(attn_np.shape[0], len(analysis.cand_concept_ids))
-        slot_best: dict[int, tuple[float, str]] = {}
-        n_valid = 0
+        if n_tok == 0:
+            return out, cands_out, []
+        valid_mask = mask_np.astype(bool)
+        n_valid = max(1, int(valid_mask.sum()))
+        # Length- and scale-invariant floor (0.5 / n_valid under softmax) drops noise slots without wiping L > M slots.
+        min_peak = 0.5 * float(attn_np[:n_tok, valid_mask].sum()) / float(n_tok * n_valid)
+        tok_uniq: list[list[str]] = [list(dict.fromkeys(c for c in analysis.cand_concept_ids[i] if c is not None)) for i in range(n_tok)]
         for m in range(m_slots):
-            if not bool(mask_np[m]):
+            if not bool(valid_mask[m]):
                 continue
-            n_valid += 1
+            col = attn_np[:n_tok, m]
+            top_i = int(np.argmax(col))
+            if float(col[top_i]) <= min_peak:
+                continue
             sc: dict[str, float] = {}
             for i in range(n_tok):
-                w = float(attn_np[i, m])
-                cids = [c for c in analysis.cand_concept_ids[i] if c is not None] if w > 0.0 else []
-                if cids:
-                    sh = w / float(len(cids))
-                    for c in cids:
-                        sc[c], gmass[c] = sc.get(c, 0.0) + sh, gmass.get(c, 0.0) + sh
-            if sc:
-                slot_best[m] = (sum(sc.values()), max(sc.items(), key=lambda kv: (kv[1], kv[0]))[0])
-        if slot_best:
-            thresh = sum(v[0] for v in slot_best.values()) / float(max(1, n_valid))
-            for m, (tot, cid) in slot_best.items():
-                if tot > thresh + 1e-12:
-                    out[m] = cid
-            if not any(v is not None for v in out.values()):
-                bm = max(slot_best.items(), key=lambda kv: (kv[1][0], -kv[0]))[0]
-                out[bm] = slot_best[bm][1]
+                w = float(col[i])
+                if w > 0.0 and tok_uniq[i]:
+                    sh = w / float(len(tok_uniq[i]))
+                    for c in tok_uniq[i]:
+                        sc[c] = sc.get(c, 0.0) + sh
+                        gmass[c] = gmass.get(c, 0.0) + sh
+            top_cands = tok_uniq[top_i]
+            if not top_cands:
+                continue
+            ranked = tuple(sorted(top_cands, key=lambda c: (-sc.get(c, 0.0), top_cands.index(c))))
+            cands_out[m] = ranked
+            out[m] = ranked[0]
         ordered = [c for c, _ in sorted(gmass.items(), key=lambda kv: (-kv[1], kv[0]))]
-        return out, ([c for c in ordered if not c.startswith("FUNC:")] or ordered)
+        return out, cands_out, ([c for c in ordered if not c.startswith("FUNC:")] or ordered)
+
+    def _map_slots(self, slot_attn: torch.Tensor, nm: torch.Tensor, analysis: _O.SurfaceAnalysis | None) -> tuple[dict[int, str | None], list[str]]:
+        out, _, seeds = self._map_slots_with_cands(slot_attn, nm, analysis)
+        return out, seeds
+
+    def _select_slot_concept(
+        self, src_sid: int, pred_kind: _G.NodeKind,
+        slot_concepts: Mapping[int, str | None], slot_cands: Mapping[int, tuple[str, ...]] | None,
+    ) -> str | None:
+        cands = slot_cands.get(src_sid, ()) if slot_cands is not None else ()
+        if len(cands) >= 2 and self.store is not None:
+            allow = _KIND_ONTO_ALLOW.get(pred_kind)
+            for c in cands:
+                if c.startswith("FUNC:"):
+                    continue
+                row = self.store.get_concept(c)
+                ot = str(row.get("onto_type", "")).upper() if row is not None else ""
+                if allow is not None:
+                    if ot in allow:
+                        return c
+                elif pred_kind == _G.NodeKind.ENTITY and ot and ot not in _NON_ENTITY_ONTO:
+                    return c
+            return cands[0]
+        return slot_concepts.get(src_sid)
 
     def _encode_facts(self, recs: Sequence[Mapping[str, Any]], pcache: dict[str, np.ndarray], dtype: torch.dtype) -> tuple[torch.Tensor | None, torch.Tensor | None]:
         if not recs:
@@ -529,30 +603,79 @@ class BinBrain(BrainInterface):
 
         return _cb
 
-    def _decode_graph(self, out: BinForwardOutput, obs: Observation, src_lang: _G.Lang, tgt_lang: _G.Lang, slot_concepts: Mapping[int, str | None], fact_records: Sequence[Mapping[str, Any]], cptr: int | None) -> _G.BinGraph:
+    def _decode_slot_pointers(
+        self, out: BinForwardOutput, pred_intent: _G.Intent, tgt_lang: _G.Lang,
+        active: Sequence[int], pred_kinds: Mapping[int, _G.NodeKind],
+    ) -> dict[int, int]:
+        """Run batched Coda pointer pass matching ``encode_target_graph_sequence`` step indexing."""
+        if not active:
+            return {}
+        v = self.model.coda.vocab
+        m_slots = int(out.y_final.shape[1])
+        m_ext_f, ext_mask_f = out.reasoning_out.m_ext_final, out.reasoning_out.ext_mask_final
+        k_fin = 0 if m_ext_f is None else int(m_ext_f.shape[1])
+        d_seq = [v.bos_id, v.encode_enum(pred_intent), v.encode_enum(tgt_lang)]
+        p_seq = ["INTENT", "TARGET_LANG"]
+        for j, sid in enumerate(active):
+            d_seq.append(v.encode_enum(pred_kinds[sid]))
+            if j + 1 < len(active):
+                d_seq.append(v.copy_slot_marker_id)
+            p_seq.extend(["NODE_KIND_OR_EOS", "PTR_SLOT"])
+        gv, gp = _C.build_grammar_mask(v, p_seq, m_slots, num_ext=k_fin, node_mask=out.node_mask, ext_mask=ext_mask_f, batch_size=1, device=self.device)
+        co = self.model.coda(
+            out.y_final, node_mask=out.node_mask, m_ext=m_ext_f, ext_mask=ext_mask_f,
+            dec_input_ids=torch.tensor([d_seq], device=self.device, dtype=torch.long),
+            grammar_vocab_mask=gv, grammar_ptr_mask=gp,
+        )
+        probs = co.probs_combined[0].detach().float()
+        return {sid: int(probs[3 + 2 * j].argmax().item()) for j, sid in enumerate(active) if float(probs[3 + 2 * j].max().item()) > 0.0}
+
+    def _decode_graph(
+        self, out: BinForwardOutput, obs: Observation, src_lang: _G.Lang, tgt_lang: _G.Lang,
+        slot_concepts: Mapping[int, str | None], fact_records: Sequence[Mapping[str, Any]],
+        cptr: int | None, *, slot_tokens: Mapping[int, int] | None = None,
+        slot_cands: Mapping[int, tuple[str, ...]] | None = None,
+    ) -> _G.BinGraph:
         il = out.intent_logits[0].detach().float().clone()
         if obs.domain == _G.Domain.NL:
             il[_NL_CODE_INTENT_IDS] = float("-inf")
         pred_intent = _G.Intent(int(il.argmax().item()))
         mask_row, pres_row = out.node_mask[0].detach().cpu().tolist(), out.prelude_out.slot_presence_logits[0].detach().cpu().float().tolist()
         valid = [m for m, ok in enumerate(mask_row) if ok]
-        active = [m for m in valid if pres_row[m] > 0.0] or ([max(valid, key=lambda m: pres_row[m])] if valid else [])
+        active = sorted([m for m in valid if pres_row[m] > 0.0] or ([max(valid, key=lambda m: pres_row[m])] if valid else []))
         m_slots = len(mask_row)
+        v = self.model.coda.vocab
+        vs = v.vocab_size
         copied_cid = (lambda s: None if _G.is_arbitrary_var_name(s) else s)(str(fact_records[cptr - m_slots]["dst_id"])) if (cptr is not None and 0 <= cptr - m_slots < len(fact_records)) else None
         kl_all, ml_all, ql_all = (t[0].detach().float() for t in (out.node_kind_logits, out.node_mod_logits, out.query_slot_logits))
-        top_sid = max(active, key=lambda m: pres_row[m]) if active else None
-        nodes, q_slots = [], []
+        pred_kinds: dict[int, _G.NodeKind] = {}
         for sid in active:
             kl = kl_all[sid].clone()
             kl[int(_G.NodeKind.PAD)] = float("-inf")
-            cid = copied_cid if (sid == top_sid and copied_cid is not None) else slot_concepts.get(sid)
+            pred_kinds[sid] = _G.NodeKind(int(kl.argmax().item()))
+        top_sid = max(active, key=lambda m: pres_row[m]) if active else None
+        nodes, q_slots = [], []
+        for sid in active:
+            pk = pred_kinds[sid]
+            if slot_tokens is not None and sid in slot_tokens:
+                tok = int(slot_tokens[sid])
+                if tok == v.copy_slot_marker_id:
+                    cid: str | None = None
+                elif vs <= tok < vs + m_slots:
+                    cid = self._select_slot_concept(tok - vs, pk, slot_concepts, slot_cands)
+                elif vs + m_slots <= tok < vs + m_slots + len(fact_records):
+                    cid = str(fact_records[tok - vs - m_slots]["dst_id"])
+                else:
+                    cid = self._select_slot_concept(sid, pk, slot_concepts, slot_cands)
+            else:
+                cid = copied_cid if (sid == top_sid and copied_cid is not None) else self._select_slot_concept(sid, pk, slot_concepts, slot_cands)
             if cid is not None and (not cid.strip() or _G.is_arbitrary_var_name(cid)):
                 cid = None
             ml, mods = ml_all[sid].tolist(), 0
             for bi, fl in enumerate(_G.MODIFIER_FLAG_BITS):
                 if ml[bi] > 0.0:
                     mods |= int(fl)
-            nodes.append(_G.GraphNode(sid, _G.NodeKind(int(kl.argmax().item())), cid, mods & _G.VALID_MODIFIER_MASK))
+            nodes.append(_G.GraphNode(sid, pk, cid, mods & _G.VALID_MODIFIER_MASK))
             if float(ql_all[sid].item()) > 0.0:
                 q_slots.append(sid)
         edges: list[_G.GraphEdge] = []
@@ -596,10 +719,11 @@ class BinBrain(BrainInterface):
                     for gn in obs_g.nodes:
                         if 0 <= int(gn.slot_id) < len(slot_concepts) and gn.concept_id:
                             slot_concepts[int(gn.slot_id)] = gn.concept_id
+                    slot_cands: dict[int, tuple[str, ...]] = {k: ((vv,) if vv is not None else ()) for k, vv in slot_concepts.items()}
                     seeds = [c for c in dict.fromkeys(v for v in slot_concepts.values() if v is not None) if not c.startswith("FUNC:")]
                 else:
                     p_out = self.model.prelude(inp["surf_bytes"], inp["surf_mask"], inp["cand_closed_ids"], inp["cand_concept_vecs"], cand_mask=inp["cand_mask"], node_mask=inp["obs_node_mask"])
-                    slot_concepts, seeds = self._map_slots(p_out.slot_attn, p_out.node_mask, analysis)
+                    slot_concepts, slot_cands, seeds = self._map_slots_with_cands(p_out.slot_attn, p_out.node_mask, analysis)
                 fact_records: list[dict[str, Any]] = []
                 fact_keys: set[tuple[str, str, str, int]] = set()
                 if self.store is not None and seeds:
@@ -608,7 +732,7 @@ class BinBrain(BrainInterface):
                         cand_q = np.mean(np.stack([self._proto(pcache, c) for c in seeds]), axis=0, dtype=np.float32)
                         if float(np.linalg.norm(cand_q)) > 1e-12:
                             q_emb = cand_q
-                    for h in self.store.hybrid_retrieve(seed_entities=seeds, query_embed=q_emb, top_k=k_init, active_only=True):
+                    for h in self.store.hybrid_retrieve(seed_entities=seeds, query_embed=q_emb, top_k=k_init, active_only=True, include_ontology=True):
                         if len(fact_records) >= k_max:
                             break
                         fk = (h.src_id, h.rel_type, h.dst_id, int(h.polarity))
@@ -626,12 +750,34 @@ class BinBrain(BrainInterface):
                 surp = float(out.surprise_delta[0].item()) if out.surprise_delta is not None else None
                 self.working_memory.push_turn(turn_vec, surprise=surp, delta_state=out.delta_state)
                 if out.p_ver is not None:
-                    vdec = _C.VerifierHead.decide_action(out.p_ver[0], self.cfg.reasoning.verifier_thresholds, conformal_q_hat=self.conformal_q_hat)
-                    pk, pc, pg = (float(x) for x in out.p_ver[0].detach().cpu().tolist())
+                    if self._verifier_temperature is not None:
+                        p_ver_eff = (
+                            apply_temperature_scaling(out.verifier_logits[0], self._verifier_temperature, from_logits=True)
+                            if out.verifier_logits is not None
+                            else apply_temperature_scaling(out.p_ver[0], self._verifier_temperature, from_logits=False)
+                        )
+                    else:
+                        p_ver_eff = out.p_ver[0]
+                    vdec = _C.VerifierHead.decide_action(p_ver_eff, self.cfg.reasoning.verifier_thresholds, conformal_q_hat=self.conformal_q_hat)
+                    pk, pc, pg = (float(x) for x in p_ver_eff.detach().cpu().tolist())
                 else:
                     vdec, pk, pc, pg = _C.VerifierDecision("answer", 1), None, None, None
                 cptr = int(out.logits_ptr[0, 1].argmax().item()) if (out.logits_ptr.shape[-1] > 0 and bool(torch.isfinite(out.logits_ptr[0, 1]).any().item())) else None
-                pred_g = self._decode_graph(out, obs, lang, tgt_lang, slot_concepts, fact_records, cptr)
+                il0 = out.intent_logits[0].detach().float().clone()
+                if obs.domain == _G.Domain.NL:
+                    il0[_NL_CODE_INTENT_IDS] = float("-inf")
+                pi0 = _G.Intent(int(il0.argmax().item()))
+                mr0, pr0 = out.node_mask[0].detach().cpu().tolist(), out.prelude_out.slot_presence_logits[0].detach().cpu().float().tolist()
+                val0 = [m for m, ok in enumerate(mr0) if ok]
+                act0 = sorted([m for m in val0 if pr0[m] > 0.0] or ([max(val0, key=lambda m: pr0[m])] if val0 else []))
+                kl0 = out.node_kind_logits[0].detach().float()
+                pk0: dict[int, _G.NodeKind] = {}
+                for sid in act0:
+                    kr = kl0[sid].clone()
+                    kr[int(_G.NodeKind.PAD)] = float("-inf")
+                    pk0[sid] = _G.NodeKind(int(kr.argmax().item()))
+                slot_tokens = self._decode_slot_pointers(out, pi0, tgt_lang, act0, pk0)
+                pred_g = self._decode_graph(out, obs, lang, tgt_lang, slot_concepts, fact_records, cptr, slot_tokens=slot_tokens, slot_cands=slot_cands)
                 sel_cx: str | None = None
                 if self.store is not None and obs.domain == _G.Domain.NL:
                     rows = self.store.get_constructions(lang=tgt_lang.name, intent=pred_g.intent.name)
@@ -648,6 +794,7 @@ class BinBrain(BrainInterface):
             "halted_at": int(out.reasoning_out.halted_at[0].item()), "retrieval_tier1_count": tier1_n,
             "retrieval_hops": sum(1 for x in out.retrieval_trace if not x.get("skipped", False)), "retrieval_trace": [dict(x) for x in out.retrieval_trace],
             "total_facts_buffered": len(fact_records), "p_known": pk, "p_consistent": pc, "p_grounded": pg,
+            "verifier_temperature": list(self._verifier_temperature) if self._verifier_temperature is not None else None,
             "verifier_decision": vdec.action, "conformal_set_size": int(vdec.conformal_set_size),
             "delta_state_norm": self.working_memory.delta_state_norm(),
             "delta_snapshot_bytes": len(self.working_memory.to_snapshot_bytes()) if self.model.use_delta_state else 0,

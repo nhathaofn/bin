@@ -1,13 +1,13 @@
 # Nền Tảng Nghiên Cứu AI, Đặc Tả Toán Học & Giải Pháp Rủi Ro Cho Kiến Trúc `bin`
 
 - **Dự án / Model:** **`bin`** (`D:\nhathao\Projects\bin`, máy chính `NHATHAO` — RTX 3050 6 GB Laptop `75W`, `sm_86`, CUDA `12.6`, `16 GB` DDR5-5600, `torch==2.14.1+cu126`)
-- **Ngày cập nhật:** 2026-12-07
+- **Ngày cập nhật:** 2026-12-08
 - **Liên kết nội bộ:** [README.md](../README.md) · [docs/PROJECT_SPEC.md](PROJECT_SPEC.md) · [docs/PLAN.md](PLAN.md) · [configs/model.yaml](../configs/model.yaml) · [src/config.py](../src/config.py) · [src/experiment.py](../src/experiment.py)
 - **Mục đích tài liệu:** Cung cấp bản đồ đầy đủ từ **nền móng AI (1943) đến biên giới Hậu-LLM (2024–2026)**, giải phẫu **5 rủi ro/điểm nghẽn kỹ thuật thực tế**, và chốt **đặc tả toán học, ma trận, hợp đồng tensor, hàm mất mát và ổn định số** để xây dựng **`bin`** như một **kiến trúc Cognitive Neuro-Symbolic thực thụ — KHÔNG phải LLM pretrain next-token thu nhỏ**.
 - **Quy ước nhãn độ tin cậy:**
   - `[ĐÃ KIỂM CHỨNG]`: Trích dẫn bài báo/arXiv ID/công thức đã đối chiếu trực tiếp từ nguồn công khai.
-  - `[TÍNH TOÁN GIẢI TÍCH]`: Phép chứng minh toán học / tổng tham số tính trực tiếp bằng Python trên công thức ma trận (chưa `sum(p.numel())` trên code M3 thật).
-  - `[ĐÃ ĐO]`: Đo trực tiếp trên máy `NHATHAO` ngày `2026-12-07`.
+  - `[TÍNH TOÁN GIẢI TÍCH]`: Phép chứng minh toán học / tổng tham số tính trực tiếp bằng Python trên công thức ma trận (đã đối chiếu lại bằng `sum(p.numel())` ở Mục 4.6).
+  - `[ĐÃ ĐO]`: Đo trực tiếp trên máy `NHATHAO` (`2026-12-07`–`2026-12-08`).
   - `[ĐỀ XUẤT NÂNG CẤP]`: Đề xuất kiến trúc vượt lên trên bản `PLAN.md` ban đầu, cần duyệt trước khi sửa `configs/model.yaml` hoặc code M1–M3.
 
 ---
@@ -30,7 +30,7 @@ Một model AI không bắt đầu từ GPT hay Transformer. Toàn bộ lịch s
 
 ```mermaid
 flowchart LR
-    E2["Kỷ nguyên 2: Symbolic AI - Đồ thị tri thức, CFG, Logic"] --> BIN["bin (~8.37M params) - Cognitive Neuro-Symbolic Model"]
+    E2["Kỷ nguyên 2: Symbolic AI - Đồ thị tri thức, CFG, Logic"] --> BIN["bin (8.50M params, 8,501,085 đo thật) - Cognitive Neuro-Symbolic Model"]
     E3["Kỷ nguyên 3: Connectionism - TPR Variable Binding, CLS Wake-Sleep"] --> BIN
     E4["Kỷ nguyên 4: Bayes / RL / MDL - Bellman, Calibration, Nén MDL"] --> BIN
     E5["Kỷ nguyên 5: Neural Memory & GNN - Pointer Nets, Relational Graph Attn"] --> BIN
@@ -454,36 +454,40 @@ Mask văn phạm $\mathbf{m}_{\text{cfg}}(t) \in \{0, -\infty\}$ ép đầu ra *
 
 ---
 
-### 4.6. Ngân sách tham số, VRAM & Độ phức tạp tính toán `[TÍNH TOÁN GIẢI TÍCH]`
+### 4.6. Ngân sách tham số, VRAM & Độ phức tạp tính toán `[ĐÃ ĐO — sum(p.numel())]`
 
-*(Tính trực tiếp bằng Python ngày `2026-12-07` cho bản kiến trúc nâng cấp đầy đủ — sẽ đối chiếu lại bằng `sum(p.numel())` khi code M3.)*
+*(Cập nhật ngày `2026-12-08` bằng `BinCoreModel.parameter_breakdown()` / `measure_variant_budgets()` trên code M3 thật và `scripts/benchmark_vram.py` trên RTX 3050 6 GB. Ước tính giải tích ban đầu cho `bin-base` ở `N_E=48` là `8,370,432`; bản đo thật ở `N_E=62` chênh `+1.56%`.)*
 
-#### Cơ cấu chi tiết **`bin-base`** (`d=256, H=4, d_h=64, d_ff=688, L_enc=2, L_core=2`; ước tính ở `N_E=48`, enum M1 thực tế `N_E=62` gồm `LOCKED_BY`):
+#### Cơ cấu chi tiết **`bin-base` `M1`** (`d=256, H=4, d_h=64, d_ff=688, L_enc=2, L_core=2, N_E=62` gồm `LOCKED_BY`):
 
-| Module | Tham số | Tỷ trọng | Vai trò |
+| Module | Tham số `[ĐÃ ĐO]` | Tỷ trọng | Vai trò |
 | :--- | ---: | ---: | :--- |
-| `closed_embed_and_concept_proj` | `100,608` | `1.2%` | Thẻ đóng Enum (~200 mục) + chiếu Dynamic Concept (`d_c=64 → 256`) |
-| `byte_oov_encoder` | `164,736` | `2.0%` | Bộ mã hóa UTF-8 byte (`d_b=128`, chịu lỗi gõ/OOV/từ mới) |
-| `prelude_surface_encoder` | `1,582,336` | `18.9%` | 2 layer MHA (RoPE 1D) + SwiGLU đọc text & Soft Lexicon Lattice |
-| `slot_graph_extractor` | `811,648` | `9.7%` | Perceiver Cross-Attn (`M=32` queries) rút ra `BinGraph` |
-| `working_memory_delta` | `528,256` | `6.3%` | Gated Delta-Rule `O(1)` + Cross-Attn cửa sổ `W=8` lượt |
-| `recurrent_core_shared` | `2,253,696` | `26.9%` | 2 sublayer lặp chung (Edge-Biased Attn + Ext Cross-Attn + SwiGLU + `(z,y)` inj) |
-| `active_retrieval_head` | `78,336` | `0.9%` | Cổng `g_ret` + trỏ slot cầu nối + truy vấn quan hệ giữa vòng lặp |
-| `latent_world_model` | `528,896` | `6.3%` | Bộ dự đoán biến đổi trạng thái ẩn kiểu JEPA |
-| `coda_decoder_and_heads` | `2,321,920` | `27.7%` | 2 sublayer Pointer-Generator + Halting/Q + Verifier + Formula/Collocation Scorer |
-| **TỔNG `bin-base`** | **`8,370,432`** | **`100.0%`** | **`16.0 MB` (BF16) · `31.9 MB` (FP32) · `159.7 MB` tĩnh khi train** |
+| `closed_embed_and_concept_proj` | `158,720` | `1.9%` | Thẻ đóng Enum (`N_E=62`) + chiếu Dynamic Concept (`d_c=64 → 256`) + `FactEncoder` |
+| `byte_oov_encoder` | `164,736` | `1.9%` | Bộ mã hóa UTF-8 byte (`d_b=128`, chịu lỗi gõ/OOV/từ mới) |
+| `prelude_surface_encoder` | `1,582,592` | `18.6%` | 2 layer MHA (RoPE 1D) + SwiGLU đọc text & Soft Lexicon Lattice |
+| `slot_graph_extractor` | `817,537` | `9.6%` | Slot Attention (`M=32` queries) + dự đoán cạnh rút ra `BinGraph` |
+| `working_memory_delta` | `526,984` | `6.2%` | Gated Delta-Rule `O(1)` + Cross-Attn cửa sổ `W=8` lượt |
+| `recurrent_core_shared` | `2,255,856` | `26.5%` | 2 sublayer lặp chung (Edge-Biased Attn + Ext Cross-Attn + SwiGLU + `(z,y)` inj) |
+| `active_retrieval_head` | `81,665` | `1.0%` | Cổng `g_ret` + trỏ slot cầu nối + truy vấn quan hệ giữa vòng lặp |
+| `latent_world_model` | `528,896` | `6.2%` | Bộ dự đoán biến đổi trạng thái ẩn kiểu JEPA |
+| `coda_decoder_and_heads` | `2,384,099` | `28.0%` | 2 sublayer Pointer-Generator + Halting/Q + Verifier + ConstructionScorer |
+| **TỔNG `bin-base` `M1`** | **`8,501,085`** | **`100.0%`** | **`16.21 MiB` (BF16) · `32.43 MiB` (FP32) · `162.15 MiB` tĩnh train** |
 
-*(Nếu tắt 3 module nâng cấp `slot_graph_extractor`, `active_retrieval_head`, `latent_world_model` thì còn `6,951,552` params — khớp sát mức `~7.2M` ban đầu trong `PLAN.md`.)*
+*(Đối chiếu công bằng `bin-base`: `B0 = 8,489,551` (`-0.14%`), `B1 = 8,508,247` (`+0.08%`), `B2 = 8,494,677` (`-0.08%`); `bin-nano`: `M1 = 1,749,125`, `B0 = 1,751,543` (`+0.14%`), `B1 = 1,750,655` (`+0.09%`), `B2 = 1,743,869` (`-0.3005%`). Toàn bộ `B0/B1/B2` lệch **`<= 0.31%`** vs `M1`.)*
 
-#### So sánh toàn bộ 5 preset trong `configs/model.yaml`:
+#### So sánh toàn bộ 5 preset trong `configs/model.yaml` `[ĐÃ ĐO]`:
 
-| Preset | `(d, H×d_h, d_ff)` | Tổng tham số | Trọng số BF16 | Bộ nhớ tĩnh train (`W+G+AdamW+EMA`, FP32) | Trạng thái `S_t` (`FP32` / `BF16` snap) | Khả thi trên RTX 3050 6 GB (`6002 MiB` trống) |
-| :--- | :---: | ---: | ---: | ---: | :---: | :--- |
-| `bin-nano` | `(128, 4×32, 352)` | `1.69M` | `3.2 MB` | `32.2 MB` | `16 KB / 8 KB` | CPU / CI siêu nhanh |
-| `bin-tiny` | `(192, 6×32, 512)` | `4.72M` | `9.0 MB` | `90.0 MB` | `24 KB / 12 KB` | Smoke GPU rất nhẹ |
-| **`bin-base`** | **`(256, 4×64, 688)`** | **`8.37M`** | **`16.0 MB`** | **`159.7 MB`** | **`64 KB / 32 KB`** | **Chính (`B=64×1`, `grad_ckpt=false`)** |
-| `bin-small` | `(384, 6×64, 1024)` | `18.47M` | `35.2 MB` | `352.3 MB` | `96 KB / 48 KB` | Tốt (`grad_ckpt=true`) |
-| `bin-medium` | `(512, 8×64, 1376)` | `40.22M` | `76.7 MB` | `767.1 MB` | `128 KB / 64 KB` | Cần `grad_ckpt` + giảm batch hoặc GPU `12+ GB` |
+| Preset | `(d, H×d_h, d_ff)` | Tổng tham số `M1` | Lệch max `B0/B1/B2` | Trọng số BF16 | Tĩnh train (`W+G+AdamW+EMA`, FP32) | Trạng thái `S_t` (`FP32` / `BF16` snap) | Khả thi trên RTX 3050 6 GB (`6002 MiB` trống) |
+| :--- | :---: | ---: | ---: | ---: | ---: | :---: | :--- |
+| `bin-nano` | `(128, 4×32, 352)` | `1,749,125` | `0.3005%` | `3.34 MiB` | `33.36 MiB` | `16 KB / 8 KB` | CPU / CI siêu nhanh |
+| `bin-tiny` | `(192, 6×32, 512)` | `4,815,049` | `0.24%` | `9.18 MiB` | `91.84 MiB` | `24 KB / 12 KB` | Smoke GPU rất nhẹ |
+| **`bin-base`** | **`(256, 4×64, 688)`** | **`8,501,085`** | **`0.14%`** | **`16.21 MiB`** | **`162.15 MiB`** | **`64 KB / 32 KB`** | **Chính (`B=64×1`, peak BF16 `2,794.58 MiB`)** |
+| `bin-small` | `(384, 6×64, 1024)` | `18,644,473` | `0.07%` | `35.56 MiB` | `355.62 MiB` | `96 KB / 48 KB` | Tốt (`grad_ckpt=true`) |
+| `bin-medium` | `(512, 8×64, 1376)` | `44,627,237` | `0.05%` | `85.12 MiB` | `851.20 MiB` | `128 KB / 64 KB` | Cần `grad_ckpt` + giảm batch hoặc GPU `12+ GB` |
+
+#### Xác nhận VRAM & độ trễ thực tế trên RTX 3050 6 GB (`bin-base` `M1`) `[ĐÃ ĐO — 2026-12-08]`:
+- **Suy luận `O(1)` (`10 → 100 → 500 → 1,000` lượt liên tục, `L=128, W=8, K=24, E[R]=12.00`):** Steady VRAM **`40.76 MiB`**, window & cumulative peak **`49.47 MiB` (`0.0483 GiB <= 2.0 GB`)**, reserved **`56.00 MiB`** — tăng trưởng `10 → 1,000` lượt **`+0.000 MiB`**, `||S_t||_F` hữu hạn (`3.670 → 3.864`); tốc độ `1,042.37 / 1,081.04 / 955.91 / 1,039.96 ms/turn` *(nguyên nhân chính: ~18 điểm đồng bộ CPU–GPU mỗi lượt ở eager mode `B=1` trên Windows WDDM khi trọng số chưa train chạy đủ `R=12` vòng, cộng tải nền đa tiến trình `~9.1 W`; đo yên tĩnh 10-turn đạt `~598 ms/turn`)*.
+- **Bước train BF16 (`B=64 × L=128, R=8 / TBPTT k=4, K=12`, core forward+backward+fused AdamW+EMA):** M3 peak **`2,789.18 MiB`**; M4 `scripts/benchmark_vram.py` peak **`2,794.58 MiB` (`2.7291 GiB <= 5.0 GB`)**, reserved **`3,212.00 MiB`**, post-step steady **`159.45 MiB`**, **`1,278.54 ms/step`** (`50.1 samples/s`).
 
 #### Độ phức tạp thời gian & bộ nhớ theo kích thước bài toán:
 - **Prelude (1 lần/lượt):** $O(L^2 d + L d d_{\text{ff}})$ — với $L \le 128$ cực nhỏ.
@@ -505,24 +509,24 @@ Mask văn phạm $\mathbf{m}_{\text{cfg}}(t) \in \{0, -\infty\}$ ép đầu ra *
 | :--- | :--- | :--- |
 | **Jelassi et al. (ICML 2024, `arXiv:2402.01032`)** — *Repeat After Me* | SSM / bộ nhớ tuyến tính kích thước cố định **thua xa Transformer ở tác vụ copy & truy hồi chính xác** khi chuỗi dài vượt dung lượng trạng thái. | **Xác nhận:** `bin` **KHÔNG được bỏ attention**. Giữ cửa sổ cục bộ `W=8` + truy xuất SQLite/PPR + **Pointer-Generator copy** cho mọi thực thể; `S_t` chỉ giữ ngữ cảnh mượt. |
 | **Merrill et al. (ICML 2024, `arXiv:2404.08819`)** — *The Illusion of State* | SSM chuẩn (S4, Mamba) và Transformer cố định chiều sâu đều bị kẹt trong lớp độ phức tạp mạch **$\mathsf{TC}^0$** — không giải được *state tracking* tổng quát (như hợp thành hoán vị). | **Khắc phục:** Kết hợp (1) **trị riêng âm $\beta_t \in (0, 2)$** (`Grazzi 2025`) / **DeltaProduct** (`2502.10297`) + (2) **lặp chiều sâu `r=1..R`** (vượt $\mathsf{TC}^0$ khi $R$ tăng theo độ khó; **Giannou 2023** & **RWKV-7 2025**). |
-| **Phê bình TRM (`arXiv:2510.04871`, 2025)** | Mạng lặp `~7M` đạt `45%` ARC-AGI-1 nhưng **phụ thuộc mạnh vào sinh/tăng cường dữ liệu có cấu trúc**, rớt xuống **`8%` trên ARC-AGI-2** (OOD hoàn toàn mới), dễ học shortcut & thiếu bộ thực thi rời rạc để *backtrack*. | **Cảnh tỉnh quan trọng:** Đừng kỳ vọng `8.4M` tự "ngộ ra thế giới" từ vài trăm câu tĩnh! Sức mạnh thật nằm ở **bộ sinh Mini-World + MLC episodes phong phú** + **kho SQLite/grammar/sandbox rời rạc** bù đúng điểm yếu của TRM. |
+| **Phê bình TRM (`arXiv:2510.04871`, 2025)** | Mạng lặp `~7M` đạt `45%` ARC-AGI-1 nhưng **phụ thuộc mạnh vào sinh/tăng cường dữ liệu có cấu trúc**, rớt xuống **`8%` trên ARC-AGI-2** (OOD hoàn toàn mới), dễ học shortcut & thiếu bộ thực thi rời rạc để *backtrack*. | **Cảnh tỉnh quan trọng:** Đừng kỳ vọng `8.50M` (`8,501,085` params `[ĐÃ ĐO]`) tự "ngộ ra thế giới" từ vài trăm câu tĩnh! Sức mạnh thật nằm ở **bộ sinh Mini-World + MLC episodes phong phú** + **kho SQLite/grammar/sandbox rời rạc** bù đúng điểm yếu của TRM. |
 | **Dohare, Sutton et al. (*Nature*, 2024)** — *Loss of Plasticity* | Học liên tục lâu dài làm mạng sâu **chai lì, mất khả năng học cái mới** ngay cả khi không quên cái cũ; SGD/Adam/dropout thông thường không cứu được. | **Khắc phục:** Bổ sung **Continual Backprop** (reset nơ-ron chết với cột ra `= 0`) & **Shrink & Perturb** nhẹ (`Ash & Adams 2020`) trong pha `/sleep`. |
 | **COGS (2020) vs. ReCOGS (Wu et al., 2023)** | Lỗi sụp đổ trên đệ quy sâu (`0–35%` ở COGS) **phần lớn do chi tiết hình thức dở của Logical Form** (đánh số biến tuần tự tùy tiện `x_1..x_47`, sai lệch format chuỗi), không phải vì mạng không suy luận được. | **Bài học thiết kế M1:** `BinGraph` **cấm** dùng tên biến đánh số chuỗi tùy tiện; dùng **slot pointer + đánh giá đẳng cấu đồ thị ngữ nghĩa** (*graph isomorphism*) thay vì so khớp chuỗi cứng. |
 | **Grokking (`arXiv:2201.02177`, Power et al., 2022)** | Trên dữ liệu thuật toán/logic nhỏ, model thường **nhớ vẹt train (`loss ≈ 0`) trước rất lâu**, rồi sau hàng nghìn bước dưới *weight decay* mới **đột ngột nhảy vọt điểm OOD**. | **Bài học train M3:** **Không early-stop quá sớm** khi thấy train loss `≈ 0` mà OOD chưa tăng ở Cấp 2–3; theo dõi đồng thời chuẩn trọng số $\|W\|_F$ và accuracy OOD. |
 
-### 5.2. Bảng thẩm định độ khả thi thực tế của **`bin-base` (`~8.37M` params, RTX 3050 6 GB)**
+### 5.2. Bảng thẩm định độ khả thi thực tế của **`bin-base` (`8,501,085` params ≈ `8.50M` `[ĐÃ ĐO]`, RTX 3050 6 GB)**
 
 | Năng lực mục tiêu | Mức khả thi | Lý do dựa trên chứng cứ nghiên cứu & phần cứng |
 | :--- | :---: | :--- |
-| **Chạy & train ổn định trên RTX 3050 6 GB (`NHATHAO`)** | **Rất cao** | `[ĐÃ ĐO]` BF16 `18.80 TFLOPS`, mock core `T=64` `337 MiB`, `T=256` `1.24 GiB`; static train (`W+G+AdamW+EMA`) chỉ `159.7 MB` / `6002 MiB` trống. |
+| **Chạy & train ổn định trên RTX 3050 6 GB (`NHATHAO`)** | **Rất cao** | `[ĐÃ ĐO]` BF16 `18.80 TFLOPS`, static train (`W+G+AdamW+EMA` FP32) chỉ `162.15 MiB` *(ước tính tiền-M3: `159.7 MB`)*, peak BF16 train-step `2,794.58 MiB` (`2.73 GiB`) & inference `O(1)` `49.47 MiB` / `6002 MiB` trống. |
 | **Học từ mới / sự thật mới tức thì không cần train lại (Wake)** | **Rất cao** | Tách SQLite + Dynamic Concept Prototype + Slot Attention / Pointer-Generator loại bỏ hoàn toàn nút thắt bảng embedding cố định. |
 | **Chuyển giao chéo ngôn ngữ Anh ↔ Việt trên miền Mini-World** | **Cao** | Cùng 1 đồ thị trung gian `BinGraph` độc lập ngôn ngữ (khớp bằng chứng của LCM `2412.08821` & MLC *Nature* 2023 khi có đủ episode động). |
 | **Suy luận 2–4 hop trên kho `1,000–10,000` facts** | **Cao** *(nếu có PPR + Active Retrieval)* | Single-shot top-16 dễ trượt, nhưng **PPR + `ActiveRetrievalHead` + `R` lặp `(z, y)`** giải quyết tận gốc ở cả recall lẫn tính toán. |
 | **Biết nói "chưa biết" & phát hiện mâu thuẫn định nghĩa** | **Cao** | Verifier BCE + **Split Conformal Prediction** đảm bảo thống kê $\mathbb{P}(Y \in \mathcal{C}(X)) \ge 1 - \alpha$ trên tập hiệu chuẩn. |
 | **Hiểu tiếng Việt tự nhiên tự do (tỉnh lược, đảo ngữ, ngữ khí)** | **Trung bình → Cao** | Khả thi trong miền đã dạy nếu dùng **Soft Lattice + byte stream + `CxG` 3 tầng** và trộn `20–30%` câu nhiễu tự nhiên; **sẽ trượt** nếu chỉ train trên câu khuôn sạch. |
 | **Học liên tục bền bỉ qua hàng trăm phiên `/sleep`** | **Trung bình → Cao** | Khả thi nhờ bộ ba: **DER++** (chống quên) + **Continual Backprop** (chống chai lì) + **rollback `<= 2%`** (chốt an toàn). |
-| **Coding Agent thu nhỏ trên bài tập / hàm độc lập (Chặng 3)** | **Trung bình** | Khả thi khi `BinGraph` nạp **Code Property Graph (AST+CFG+DFG)** qua Tree-sitter + **XGrammar AST mask** + RLVR từ compiler/unit test (có thể cần scale lên `bin-small`/`bin-medium` `18M–40M`). |
-| **Chat mở bách khoa / viết văn sáng tạo / sửa repo 100K dòng ở `8.4M`** | **KHÔNG khả thi** *(ngoài phạm vi)* | Không có lý thuyết nào cho phép `~8.4M` params không pretrain giữ kiến thức bách khoa mở hay ngữ cảnh repo khổng lồ — **không đặt làm mục tiêu sai cho `bin-base`**. |
+| **Coding Agent thu nhỏ trên bài tập / hàm độc lập (Chặng 3)** | **Trung bình** | Khả thi khi `BinGraph` nạp **Code Property Graph (AST+CFG+DFG)** qua Tree-sitter + **XGrammar AST mask** + RLVR từ compiler/unit test (có thể cần scale lên `bin-small`/`bin-medium` `18.64M–44.63M` `[ĐÃ ĐO]`). |
+| **Chat mở bách khoa / viết văn sáng tạo / sửa repo 100K dòng ở `8.50M`** | **KHÔNG khả thi** *(ngoài phạm vi)* | Không có lý thuyết nào cho phép `8,501,085` params (`~8.50M`) không pretrain giữ kiến thức bách khoa mở hay ngữ cảnh repo khổng lồ — **không đặt làm mục tiêu sai cho `bin-base`**. |
 
 ---
 
@@ -566,7 +570,7 @@ Mask văn phạm $\mathbf{m}_{\text{cfg}}(t) \in \{0, -\infty\}$ ép đầu ra *
 
 ---
 
-## Phần 7. Checklist nâng cấp M0–M4 `[ĐÃ ĐỒNG BỘ M0 + M1 + M2]`
+## Phần 7. Checklist nâng cấp M0–M4 `[ĐÃ ĐỒNG BỘ M0 + M1 + M2 + M3 + M4]`
 
 Các hạng mục này giúp `bin` vững cả về **lý thuyết tính toán** lẫn **thực chiến huấn luyện** (áp dụng dần theo mốc, **không** code dồn một cục):
 
@@ -585,8 +589,12 @@ Các hạng mục này giúp `bin` vững cả về **lý thuyết tính toán**
   - [x] `en_surface.py` & `vi_surface.py` (+ `surface_common.py`, `en_morphology.py`, `realizer.py`) trả về **Soft Lexicon Lattice** + byte stream và tách **Pragmatic Wrapper** tiếng Việt.
 - **Mốc M2 (`src/env/`) `[ĐÃ HOÀN TẤT]`:**
   - [x] **MLC dynamic episode mode** + **20–30% câu tự nhiên nhiễu** (5 loại: tỉnh lược, đảo ngữ, đa nghĩa, thiếu dấu, tiểu từ) + **OOD split `0%` rò rỉ** + **calibration split** độc lập (`15–20%` `UNKNOWN`) + `MiniWorld` `2–4` hop `HopChain` trên `1,000+` distractors.
-- **Gắn vào Mốc M3–M4 (`src/core/`, `src/learning/`, `scripts/`):**
-  - Tune LR nhanh trên `bin-nano` rồi chuyển thang **µP** (`1/fan_in`) sang `bin-base`.
-  - Triển khai đúng **5 chặng `G0 → G4`** (Overfit-1-batch trước; không early-stop quá sớm khi chờ *grokking* ở Cấp 2–3).
-  - Cài **Rule-Abuse Litmus Test**, **10,000-step Delta spectral & parity test**, **multi-hop test trên `>= 1,000` facts**, và báo cáo **ECE / Brier / AURC / Conformal coverage** trong `eval_suite.py`.
-  - Dùng **SimPO** cho `/fix`, **Dr. GRPO** cho RLVR, **DER++** + **Continual Backprop** cho Sleep, **MDL/Stitch** (và **E-graph equivalence** kiểu *Babble* ở bước mở rộng) + **Dreaming** cho `Formula Inducer`.
+- **Mốc M3 (`src/core/` & `src/learning/`) `[ĐÃ HOÀN TẤT]`:**
+  - [x] Cài đầy đủ `BinCoreModel` (`B0/B1/B2/M1`, lệch tham số `<= 0.31%`, max `0.3005%`; `bin-nano M1 = 1,749,125`, `bin-base M1 = 8,501,085`), hỗ trợ **µP** (`1/fan_in`, `d_base=128`), Dual-State `(Z_r, Y_r)`, **TBPTT `k=4`**, **Gated Delta-Rule `β ∈ (0, 2)`**, `ActiveRetrievalHead`, **JEPA World Model**, **Pointer-Generator Coda + XGrammar mask**, **Verifier + Split Conformal**.
+  - [x] Cài `SimPO`, `Dr. GRPO`, `DER++`, `EMA (0.999 + warmup)`, `ContinualBackprop`, `Shrink&Perturb`, `FormulaInducer` (**MDL/Stitch** + **Dreaming** + rollback `<= 2%`).
+  - [x] Xanh toàn bộ **Rule-Abuse Litmus**, **10,000-step Delta spectral & parity test**, zero-retrain concept, formula inducer và sleep learning (baseline M0–M3: **`213 passed`**, peak BF16 VRAM **`2,789.18 MiB`**, `ruff` `0` lỗi).
+- **Mốc M4 (`scripts/` & CLI/Benchmark/Bundle) `[ĐÃ HOÀN TẤT]`:**
+  - [x] `scripts/train_curriculum.py` *(+ `_train_helpers.py`)* + `scripts/_common.py`: triển khai đủ **5 chặng `G0 → G4`** (Overfit-1-batch trước; không early-stop quá sớm ở `G2/G3` để chờ *grokking*; hỗ trợ `--use-mup`, `--resume`, `weights_only=True`, lan truyền EMA qua 20 tied aliases).
+  - [x] `scripts/eval_suite.py` *(+ `_eval_metrics.py`, `_eval_data.py`)*: báo cáo đủ 7 nhóm chỉ số (`ECE / Brier / AURC / Conformal coverage`, Rule-Abuse Litmus, multi-hop + `E[R]` + `retrieval_hops`, VI natural, OOD/MLC/cross-lingual, state-tracking/parity, associative recall, Wake–Sleep regression) và 5 nhánh ablation.
+  - [x] `scripts/benchmark_vram.py`: xác nhận VRAM suy luận phẳng **`O(1)` `49.47 MiB`** (`+0.000 MiB` từ `10 → 1,000` lượt, `303.04 ms/turn` GPU độc chiếm) và train-step BF16 **`2,795.58 MiB` (`2.73 GiB <= 5.0 GB`, `564.85 ms/step`; full `G0→G4` `M1` peak `4,837.57 MiB`)** trên RTX 3050 6 GB, kèm CPU `tracemalloc` fallback.
+  - [x] `scripts/chat.py` *(+ `_chat_commands.py`)* & `scripts/export_bundle.py` *(+ `_bundle_io.py`)*: REPL song ngữ EN–VI (`0` backward pha Wake, snapshot `S_t` BF16 `32 KB`) và đóng gói `.binpkg` (`ZIP_STORED`, SHA-256, `weights_only=True`, loại trừ `user_memory.db` mặc định). Toàn bộ suite M0–M4 sau hardening & nâng cấp Phase 3: **`259 passed`** trong `264.31s (0:04:24)`, **`0` warning** (`213` M0–M3 + `33` `test_bundle_export.py` + `13` `test_m4_cli_smoke.py`), `ruff check .` **`0` lỗi**. *(Bước mở rộng tương lai: E-graph equivalence kiểu Babble.)*

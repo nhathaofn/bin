@@ -21,8 +21,9 @@ from src.utils import require_finite_float, require_strict_int
 ArrayLike = torch.Tensor | np.ndarray | Sequence[Any]
 
 __all__ = [
-    "ConformalSetOutput", "calibrate_threshold", "compute_aurc", "compute_brier",
-    "compute_conformal_coverage", "compute_ece", "conformal_predict_set", "nonconformity_scores",
+    "ConformalSetOutput", "apply_temperature_scaling", "calibrate_threshold", "compute_aurc",
+    "compute_brier", "compute_conformal_coverage", "compute_ece", "conformal_predict_set",
+    "fit_temperature_scaler", "nonconformity_scores", "probs_to_logits",
 ]
 
 
@@ -261,3 +262,207 @@ def compute_conformal_coverage(probs: ArrayLike, targets: ArrayLike, q_hat: floa
         "singleton_rate": float((sz == 1).float().mean().item()),
         "clarify_rate": float((sz > 1).float().mean().item()),
     }
+
+
+def _validate_temperatures(
+    temperatures: float | Sequence[float] | torch.Tensor | np.ndarray,
+    *,
+    device: torch.device,
+) -> torch.Tensor:
+    """Validate strictly positive finite scalar or 1D per-head temperatures (rejects bool)."""
+    if isinstance(temperatures, bool):
+        raise ValueError("temperatures must be finite float(s) > 0, got bool")
+    if isinstance(temperatures, (int, float)):
+        t_val = require_finite_float(float(temperatures), "temperatures", minimum=0.0, exclusive_min=True)
+        return torch.tensor(t_val, device=device, dtype=torch.float32)
+    if isinstance(temperatures, torch.Tensor):
+        if temperatures.dtype == torch.bool or temperatures.is_complex():
+            raise ValueError(f"temperatures must be real numeric, got {temperatures.dtype}")
+        t = temperatures.detach().to(device=device, dtype=torch.float32)
+    elif isinstance(temperatures, np.ndarray):
+        if temperatures.dtype == np.bool_ or np.iscomplexobj(temperatures):
+            raise ValueError(f"temperatures must be real numeric, got {temperatures.dtype}")
+        t = torch.from_numpy(np.asarray(temperatures)).to(device=device, dtype=torch.float32)
+    elif isinstance(temperatures, Sequence) and not isinstance(temperatures, (str, bytes)):
+        vals = [
+            require_finite_float(
+                float(v) if not isinstance(v, bool) else float("nan"),
+                f"temperatures[{i}]",
+                minimum=0.0,
+                exclusive_min=True,
+            )
+            for i, v in enumerate(temperatures)
+        ]
+        if not vals:
+            raise ValueError("temperatures sequence must be non-empty")
+        return torch.tensor(vals, device=device, dtype=torch.float32)
+    else:
+        raise TypeError(f"Unsupported temperatures type: {type(temperatures).__name__}")
+    if t.ndim not in (0, 1) or t.numel() == 0:
+        raise ValueError(f"temperatures must be scalar or non-empty 1D, got shape {tuple(t.shape)}")
+    _check_finite(t, "temperatures")
+    if bool((t <= 0.0).any().item()):
+        raise ValueError("temperatures must all be strictly > 0")
+    return t
+
+
+def probs_to_logits(probs: ArrayLike, *, eps: float = 1e-6) -> torch.Tensor:
+    """Safe clamped inverse-sigmoid ``logit(clamp(probs, eps, 1 - eps))`` in ``float32``."""
+    eps_f = require_finite_float(eps, "eps", minimum=0.0, maximum=0.5, exclusive_min=True, exclusive_max=True)
+    p = _to_tensor(probs, dtype=torch.float32)
+    _check_finite(p, "probs")
+    if p.numel() == 0:
+        return p.clone()
+    return torch.logit(p.clamp(min=eps_f, max=1.0 - eps_f))
+
+
+def apply_temperature_scaling(
+    logits_or_probs: ArrayLike,
+    temperatures: float | Sequence[float] | torch.Tensor,
+    *,
+    from_logits: bool = True,
+    eps: float = 1e-6,
+) -> torch.Tensor:
+    """Return temperature-scaled binary probabilities ``sigmoid(logits / T)`` in ``[0, 1]``."""
+    if not isinstance(from_logits, bool):
+        raise TypeError(f"from_logits must be bool, got {type(from_logits).__name__}")
+    raw = _to_tensor(logits_or_probs, dtype=torch.float32)
+    _check_finite(raw, "logits_or_probs")
+    logits = raw if from_logits else probs_to_logits(raw, eps=eps)
+    temp = _validate_temperatures(temperatures, device=logits.device)
+    if temp.ndim == 0 or temp.numel() == 1:
+        scale = temp.reshape(())
+    else:
+        c = int(temp.numel())
+        if logits.ndim < 1 or int(logits.shape[-1]) != c:
+            raise ValueError(
+                f"temperatures length {c} does not match last dimension of shape {tuple(logits.shape)}"
+            )
+        scale = temp.view(*([1] * (logits.ndim - 1)), c)
+    return torch.sigmoid(logits / scale)
+
+
+def _fit_1d_inv_temp(
+    z: torch.Tensor, y: torch.Tensor, *, s_lo: float, s_hi: float, max_iter: int, lr: float
+) -> float:
+    """Minimize strictly convex ``mean(BCEWithLogits(s * z, y))`` over ``s = 1 / T in [s_lo, s_hi]``."""
+    def _nll(s_val: float) -> float:
+        sz = z * s_val
+        return float((F.softplus(sz) - y * sz).mean().item())
+
+    if s_hi <= s_lo + 1e-15:
+        return s_lo
+
+    grid = torch.exp(torch.linspace(math.log(s_lo), math.log(s_hi), steps=65, device=z.device, dtype=torch.float64))
+    has_one = s_lo <= 1.0 <= s_hi
+    if has_one:
+        grid = torch.sort(torch.cat([grid, torch.tensor([1.0], device=z.device, dtype=torch.float64)])).values
+    sz_all = grid.unsqueeze(1) * z.unsqueeze(0)
+    losses = (F.softplus(sz_all) - y.unsqueeze(0) * sz_all).mean(dim=1)
+    best_idx = int(torch.argmin(losses).item())
+    s_cur = float(grid[best_idx].item())
+    f_cur = float(losses[best_idx].item())
+
+    # Damped Newton with monotone backtracking line search in exact float64.
+    damp = max(1e-12, float(lr) * 1e-6)
+    for _ in range(max_iter):
+        sz = z * s_cur
+        p = torch.sigmoid(sz)
+        grad = float(((p - y) * z).mean().item())
+        if abs(grad) <= 1e-12:
+            break
+        if (s_cur <= s_lo + 1e-15 and grad > 0.0) or (s_cur >= s_hi - 1e-15 and grad < 0.0):
+            break
+        hess = float((p * (1.0 - p) * (z * z)).mean().item())
+        step = -grad / (hess + damp) if hess > 1e-14 else (-float(lr) * (1.0 if grad > 0.0 else -1.0) * s_cur)
+        alpha_ls = 1.0
+        improved = False
+        while alpha_ls >= 1e-6:
+            s_try = min(s_hi, max(s_lo, s_cur + alpha_ls * step))
+            if abs(s_try - s_cur) <= 1e-15:
+                break
+            f_try = _nll(s_try)
+            if f_try < f_cur:
+                s_cur, f_cur, improved = s_try, f_try, True
+                break
+            alpha_ls *= 0.5
+        if not improved:
+            break
+
+    # Final tie-break: keep exact T=1.0 (s=1.0) if no strictly better NLL was achieved.
+    if has_one and _nll(1.0) <= f_cur + 1e-15:
+        return 1.0
+    return s_cur
+
+
+def fit_temperature_scaler(
+    logits_or_probs: ArrayLike,
+    targets: ArrayLike,
+    *,
+    from_logits: bool = True,
+    min_temp: float = 0.05,
+    max_temp: float = 20.0,
+    max_iter: int = 80,
+    lr: float = 0.1,
+    mask: ArrayLike | None = None,
+    eps: float = 1e-6,
+) -> tuple[float, ...]:
+    """Fit per-head scalar temperature ``T_h > 0`` minimizing binary NLL via convex 1D optimization.
+
+    Accepts ``[N]`` (returns 1-tuple) or ``[N, H]`` (e.g. ``[N, 3]`` for ``VerifierHead`` -> 3-tuple).
+    Returns ``1.0`` for any head with ``< 2`` valid samples, constant labels, or all-zero logits.
+    """
+    if not isinstance(from_logits, bool):
+        raise TypeError(f"from_logits must be bool, got {type(from_logits).__name__}")
+    t_min = require_finite_float(min_temp, "min_temp", minimum=0.0, exclusive_min=True)
+    t_max = require_finite_float(max_temp, "max_temp", minimum=t_min)
+    max_it = require_strict_int(max_iter, "max_iter", minimum=1)
+    lr_f = require_finite_float(lr, "lr", minimum=0.0, exclusive_min=True)
+
+    raw = _to_tensor(logits_or_probs, dtype=torch.float32)
+    if raw.ndim not in (1, 2):
+        raise ValueError(f"logits_or_probs expected 1D [N] or 2D [N, H], got shape {tuple(raw.shape)}")
+    tgt_raw = _to_tensor(targets, dtype=torch.float32).to(device=raw.device)
+    if tgt_raw.shape != raw.shape:
+        raise ValueError(f"targets expected shape {tuple(raw.shape)}, got {tuple(tgt_raw.shape)}")
+
+    was_1d = raw.ndim == 1
+    x2 = raw.unsqueeze(-1) if was_1d else raw
+    y2 = tgt_raw.unsqueeze(-1) if was_1d else tgt_raw
+    n, h_dim = int(x2.shape[0]), int(x2.shape[1])
+    if h_dim < 1:
+        raise ValueError(f"logits_or_probs must have at least 1 head, got shape {tuple(raw.shape)}")
+
+    if mask is not None:
+        m_raw = _to_tensor(mask, dtype=torch.bool).to(device=x2.device)
+        if m_raw.shape == (n,):
+            m2 = m_raw.unsqueeze(-1).expand(n, h_dim)
+        elif not was_1d and m_raw.shape == (n, h_dim):
+            m2 = m_raw
+        else:
+            raise ValueError(f"mask expected shape {(n,)} or {(n, h_dim)}, got {tuple(m_raw.shape)}")
+    else:
+        m2 = torch.ones((n, h_dim), device=x2.device, dtype=torch.bool)
+
+    s_lo, s_hi = 1.0 / t_max, 1.0 / t_min
+    default_t = 1.0 if (t_min <= 1.0 <= t_max) else float(math.sqrt(t_min * t_max))
+    temps: list[float] = []
+    for h in range(h_dim):
+        mh = m2[:, h]
+        xh, yh = x2[:, h][mh], y2[:, h][mh]
+        _check_finite(xh, f"logits_or_probs[:, {h}]")
+        _check_finite(yh, f"targets[:, {h}]")
+        if int(xh.numel()) < 2:
+            temps.append(1.0)
+            continue
+        if bool(((yh < 0.0) | (yh > 1.0)).any().item()):
+            raise ValueError(f"targets[:, {h}] must lie in [0, 1]")
+        zh = (xh if from_logits else probs_to_logits(xh, eps=eps)).to(dtype=torch.float64)
+        yf = yh.to(dtype=torch.float64)
+        if float((yf.max() - yf.min()).item()) <= 1e-12 or float(zh.abs().max().item()) <= 1e-12:
+            temps.append(1.0)
+            continue
+        s_opt = _fit_1d_inv_temp(zh, yf, s_lo=s_lo, s_hi=s_hi, max_iter=max_it, lr=lr_f)
+        t_opt = min(t_max, max(t_min, 1.0 / s_opt)) if s_opt > 0.0 else default_t
+        temps.append(float(t_opt))
+    return tuple(temps)

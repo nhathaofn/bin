@@ -20,6 +20,7 @@ from src.config import EffectiveConfig, ModelConfig, VerifierThresholds
 from src.core.layers import (
     QKNorm,
     SwiGLU,
+    apply_rope_1d,
     as_bool_mask,
     build_norm,
     ensure_effective_config,
@@ -267,6 +268,11 @@ class VerifierOutput:
     p_consistent: torch.Tensor  # [B]
     p_grounded: torch.Tensor  # [B]
 
+    @property
+    def logits_ver(self) -> torch.Tensor:
+        """Alias for ``logits`` (raw ``[B, 3]`` float32 pre-sigmoid verifier logits)."""
+        return self.logits
+
 
 class VerifierHead(nn.Module):
     """Compact 2-layer MLP (``2d -> d//2 -> 3``) predicting ``(p_known, p_consistent, p_grounded)``."""
@@ -348,7 +354,8 @@ class _CodaAttention(nn.Module):
         self.qk_norm = QKNorm(self.d_head, eps=norm_eps, norm_type=norm_type) if qk_norm else None
 
     def forward(
-        self, q_in: torch.Tensor, kv_in: torch.Tensor, *, key_mask: torch.Tensor | None = None, causal: bool = False
+        self, q_in: torch.Tensor, kv_in: torch.Tensor, *, key_mask: torch.Tensor | None = None,
+        causal: bool = False, rope_cos: torch.Tensor | None = None, rope_sin: torch.Tensor | None = None,
     ) -> torch.Tensor:
         bsz, t_q, _ = q_in.shape
         t_k = kv_in.shape[1]
@@ -360,6 +367,8 @@ class _CodaAttention(nn.Module):
         v = self.w_v(kv_s).view(bsz, t_k, self.n_heads, self.d_head).transpose(1, 2)
         if self.qk_norm is not None:
             q, k = self.qk_norm(q, k)
+        if rope_cos is not None and rope_sin is not None:
+            q, k = apply_rope_1d(q, rope_cos, rope_sin), apply_rope_1d(k, rope_cos, rope_sin)
         with torch.amp.autocast(device_type=q_in.device.type, enabled=False):
             scores = torch.matmul(q.float(), k.float().transpose(-2, -1)) * self.scale
             if causal:
@@ -391,11 +400,13 @@ class CodaDecoderLayer(nn.Module):
         self.ffn = SwiGLU(d_model, eff_ff, dropout=dropout)
 
     def forward(
-        self, x: torch.Tensor, context: torch.Tensor, *, tgt_mask: torch.Tensor | None = None, context_mask: torch.Tensor | None = None
+        self, x: torch.Tensor, context: torch.Tensor, *, tgt_mask: torch.Tensor | None = None,
+        context_mask: torch.Tensor | None = None, rope_cos: torch.Tensor | None = None,
+        rope_sin: torch.Tensor | None = None,
     ) -> torch.Tensor:
         x = zero_masked(x, tgt_mask)
         hs = self.norm_self(x)
-        x = x + self.self_attn(hs, hs, key_mask=tgt_mask, causal=True)
+        x = x + self.self_attn(hs, hs, key_mask=tgt_mask, causal=True, rope_cos=rope_cos, rope_sin=rope_sin)
         x = x + self.cross_attn(self.norm_cross(x), context, key_mask=context_mask, causal=False)
         return zero_masked(x + self.ffn(self.norm_ffn(x)), tgt_mask)
 
@@ -414,6 +425,7 @@ class CodaOutput:
     node_mod_logits: torch.Tensor  # [B, M, NUM_MODIFIER_BITS] float32
     query_slot_logits: torch.Tensor  # [B, M] float32
     edge_logits: torch.Tensor  # [B, M, M, len(EdgeType)] float32
+    copy_logits: torch.Tensor | None = None  # [B, T_out, 1] float32 pre-sigmoid gate logits
 
 
 class PointerGeneratorCoda(nn.Module):
@@ -492,8 +504,17 @@ class PointerGeneratorCoda(nn.Module):
         context, ctx_mask = self._build_context(y_s, nm, m_ext, ext_mask)
 
         dec_h = self.token_embed(dec_ids).to(dtype=y_r.dtype)
+        # Parameter-free, buffer-free 1D RoPE on causal decoder self-attention so repeated
+        # NODE_KIND / COPY_SLOT_MARKER tokens at distinct slot steps are distinguishable.
+        rope_cos = rope_sin = None
+        if t_out > 0 and len(self.layers) > 0:
+            dh = int(self.layers[0].self_attn.d_head)
+            if dh >= 2 and dh % 2 == 0:
+                inv_f = 1.0 / (10000.0 ** (torch.arange(0, dh, 2, device=dev, dtype=torch.float32) / float(dh)))
+                freqs = torch.outer(torch.arange(t_out, device=dev, dtype=torch.float32), inv_f)
+                rope_cos, rope_sin = freqs.cos()[None, None, :, :], freqs.sin()[None, None, :, :]
         for layer in self.layers:
-            dec_h = layer(dec_h, context, tgt_mask=tm, context_mask=ctx_mask)
+            dec_h = layer(dec_h, context, tgt_mask=tm, context_mask=ctx_mask, rope_cos=rope_cos, rope_sin=rope_sin)
         dec_h = zero_masked(self.norm_out(dec_h), tm)
 
         with torch.amp.autocast(device_type=dev.type, enabled=False):
@@ -518,7 +539,8 @@ class PointerGeneratorCoda(nn.Module):
                 attn_ptr, has_ptr = logits_ptr.clone(), torch.zeros((bsz, t_out, 1), device=dev, dtype=torch.bool)
                 c_t = torch.zeros_like(d_f)
 
-            g_copy = torch.sigmoid(linear_f32(self.w_copy, torch.cat([d_f, c_t], dim=-1), scale=scale))
+            copy_logits = linear_f32(self.w_copy, torch.cat([d_f, c_t], dim=-1), scale=scale)
+            g_copy = torch.sigmoid(copy_logits)
             p_vocab, has_vocab = _safe_softmax_f32(logits_vocab)
             g_eff = torch.where(has_vocab & has_ptr, g_copy, torch.where(has_ptr, torch.ones_like(g_copy), torch.zeros_like(g_copy)))
             probs_combined = torch.cat([(1.0 - g_eff) * p_vocab, g_eff * attn_ptr], dim=-1)
@@ -533,6 +555,7 @@ class PointerGeneratorCoda(nn.Module):
         return CodaOutput(
             logits_vocab, logits_ptr, g_copy, probs_combined, dec_h,
             intent_logits, node_kind_logits, node_mod_logits, query_slot_logits, edge_logits,
+            copy_logits=copy_logits,
         )
 
 

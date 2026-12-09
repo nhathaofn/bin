@@ -1,8 +1,8 @@
 # PLAN — `bin`: Kiến Trúc & Kế Hoạch Triển Khai Model AI Giao Tiếp Song Ngữ Tự Học Từ Con Số 0
 
-- **Ngày tạo / cập nhật:** 2026-12-07
+- **Ngày tạo / cập nhật:** 2026-12-08
 - **Tên dự án, package & model:** **`bin`** (`bin==0.1.0`)
-- **Trạng thái:** `[ĐÃ XONG M0 + M1 + M2 — ĐÃ ĐỒNG BỘ 26 NGHIÊN CỨU — SẴN SÀNG TRIỂN KHAI MỐC M3]`
+- **Trạng thái:** `[ĐÃ HOÀN TẤT M0 + M1 + M2 + M3 + M4 — ĐÃ ĐỒNG BỘ 26 NGHIÊN CỨU — SẴN SÀNG HUẤN LUYỆN DÀI HẠN]`
 - **Thư mục dự án:** `D:\nhathao\Projects\bin` (máy chính `NHATHAO`)
 - **Tài liệu liên kết:**
   - [PROJECT_SPEC.md](PROJECT_SPEC.md) — Đặc tả dài hạn & thông số phần cứng `[ĐÃ ĐO]` (`NHATHAO`: Windows 11 Home `26H2`, `i5-13420H` `8C/12T`, **RTX 3050 6 GB Laptop** `75W` `sm_86` trống `6002 MiB`, driver `560.94` / CUDA `12.6`, BF16 GEMM **`18.80 TFLOPS`**, RAM `16 GB` DDR5-5600, pagefile auto `~2.62 GB` trên `C:\`, `LongPathsEnabled = 1`, NVMe `SKHynix 1 TB`, `C:\` trống `304.44 GB`, `D:\` trống `147.20 GB`, `.venv` `CPython 3.13.18` + `torch==2.14.1+cu126`).
@@ -10,9 +10,9 @@
   - [configs/model.yaml](../configs/model.yaml) · [configs/paths.yaml](../configs/paths.yaml) · [src/config.py](../src/config.py) · [src/experiment.py](../src/experiment.py) · [requirements.lock](../requirements.lock)
 - **Quy ước nhãn độ tin cậy:**
   - `[ĐÃ CHỐT]`: Quyết định kiến trúc từ chủ dự án.
-  - `[ĐÃ ĐO]`: Số liệu đo trực tiếp trên `NHATHAO` ngày `2026-12-07`.
-  - `[TÍNH TOÁN GIẢI TÍCH]`: Tổng tham số/bộ nhớ/phổ tính chính xác bằng Python trên công thức ma trận (sẽ đo lại bằng `sum(p.numel())` khi code M3).
-  - `[ƯỚC TÍNH]`: Khoảng dự phóng VRAM/hiệu năng thực tế trước khi có checkpoint M3.
+  - `[ĐÃ ĐO]`: Số liệu đo trực tiếp trên `NHATHAO` (`2026-12-07`–`2026-12-08`, gồm `sum(p.numel())` M3 và `scripts/benchmark_vram.py` M4).
+  - `[TÍNH TOÁN GIẢI TÍCH]`: Tổng tham số/bộ nhớ/phổ tính bằng Python trên công thức ma trận trước khi có code M3 (đã đối chiếu với `sum(p.numel())` ở [Mục 4.6](AI_RESEARCH_FOUNDATIONS.md#L457)).
+  - `[ƯỚC TÍNH]`: Khoảng dự phóng hiệu năng/VRAM dài hạn trước khi hoàn tất huấn luyện đầy đủ.
 
 > [!IMPORTANT]
 > **Bản chất & phạm vi dự án:** **`bin` KHÔNG phải LLM** pretrain next-token trên corpus khổng lồ ([so sánh 10 trục LLM vs. `bin`](AI_RESEARCH_FOUNDATIONS.md#L41)). Giai đoạn hiện tại tạm gác nhánh **coding** để dựng và kiểm chứng **lõi tư duy + giao tiếp song ngữ Anh–Việt đối xứng** từ trạng thái trắng tinh (*blank slate*). Cả giao diện `Environment ↔ Brain` **lẫn** biểu diễn đồ thị lõi **`BinGraph`** đều được thiết kế tổng quát để cắm **Code Property Graph (`AST+CFG+PDG`)** và sandbox lập trình ở Chặng 3 **mà không phải đập lõi viết lại** ([Mục 3.4 — Giải pháp độ vênh Coding](AI_RESEARCH_FOUNDATIONS.md#L167)).
@@ -20,7 +20,7 @@
 > [!WARNING]
 > **Ràng buộc phần cứng `NHATHAO` & giới hạn kỳ vọng thực tế:**
 > - **Phần cứng:** RTX 3050 6 GB Laptop (`6002 MiB` trống, driver `560.94` / CUDA `12.6`), RAM `16 GB` (`num_workers = 0` trên Windows để tránh spawn nhân đôi commit DLL PyTorch), `rtx3050-6gb` dùng AMP (`param=float32`, `compute=bfloat16`, `state=float32`), `fused AdamW`, `batch=64×1`, `target_vram_gb=5.0`. Khi scale lên `bin-small`/`bin-medium`, bật `grad_checkpointing=true` và cân nhắc nâng pagefile lên `24–32 GB`.
-> - **Phạm vi thực tế của `bin-base` (`~8.37M` params):** Xem [Bảng thẩm định độ khả thi](AI_RESEARCH_FOUNDATIONS.md#L513) — `bin-base` **không** nhắm chat bách khoa mở hay sửa repo 100K dòng; sức mạnh thật đến từ **Mini-World + MLC episodes động + SQLite/PPR + ràng buộc cấu trúc rời rạc**.
+> - **Phạm vi thực tế của `bin-base` (`8,501,085` params ≈ `8.50M` `[ĐÃ ĐO]`):** Xem [Bảng thẩm định độ khả thi](AI_RESEARCH_FOUNDATIONS.md#L517) — `bin-base` **không** nhắm chat bách khoa mở hay sửa repo 100K dòng; sức mạnh thật đến từ **Mini-World + MLC episodes động + SQLite/PPR + ràng buộc cấu trúc rời rạc**.
 
 ---
 
@@ -28,7 +28,7 @@
 
 Xây dựng từ đầu model **`bin`** — hệ thống **Cognitive Neuro-Symbolic AI giao tiếp song ngữ Anh–Việt** không dùng trọng số/model có sẵn và không pretrain đọc văn bản thụ động ([7 kỷ nguyên AI & vị trí `bin`](AI_RESEARCH_FOUNDATIONS.md#L15)):
 
-1. **Tách "tri thức / từ điển / công thức" khỏi "não tư duy":** Kho ngoài SQLite 4 tầng giữ từ vựng, khái niệm, quan hệ bản thể, luật chia từ, construction ngữ pháp, collocation và ký ức. Mạng nơ-ron siêu gọn (`bin-base`: **`8.37M`** tham số bản đầy đủ, `6.95M` bản rút gọn `[TÍNH TOÁN GIẢI TÍCH]`) chỉ học **thuật toán hiểu, suy luận đa bước, truy xuất chủ động, kiểm chứng tự tin/mâu thuẫn và lựa chọn diễn đạt**.
+1. **Tách "tri thức / từ điển / công thức" khỏi "não tư duy":** Kho ngoài SQLite 4 tầng giữ từ vựng, khái niệm, quan hệ bản thể, luật chia từ, construction ngữ pháp, collocation và ký ức. Mạng nơ-ron siêu gọn (`bin-base` `M1`: **`8,501,085`** tham số `[ĐÃ ĐO]`, ước tính giải tích ban đầu `8.37M`) chỉ học **thuật toán hiểu, suy luận đa bước, truy xuất chủ động, kiểm chứng tự tin/mâu thuẫn và lựa chọn diễn đạt**.
 2. **Song ngữ đối xứng qua một lõi đồ thị chung (*Interlingua `BinGraph`*):** Tiếng Anh và tiếng Việt là 2 bộ adapter bề mặt *gợi ý mềm* (**Neural-First**, cấm luật tay làm hộ phần hiểu — [Mục 3.1](AI_RESEARCH_FOUNDATIONS.md#L81)), cùng ánh xạ về **`BinGraph`** (`SemanticFrame` là view ngôn ngữ tự nhiên). Dạy sự thật bằng tiếng Việt (`"Con mèo ở trong hộp"`), hỏi bằng tiếng Anh (`"Where is the cat?"`) vẫn suy luận và đáp đúng (`"The cat is in the box."`).
 3. **Lớn lên như trẻ nhỏ + học kỹ năng "học từ mới" (*MLC*):** Khởi đầu từ hạt giống sạch (`~150–300` khái niệm, `~15–25` construction nền/ngôn ngữ), neo nghĩa trong **thế giới mô phỏng mini (Mini-World)** kết hợp **episode động kiểu MLC** (từ giả + `IS_A` ngay trong ngữ cảnh — *Nature* 2023) và **dạy/sửa trực tiếp qua chat**.
 4. **Học liên tục bền bỉ — chống cả *quên* lẫn *chai lì*:** Vận hành theo chu trình **Wake–Sleep (CLS)**:
@@ -43,10 +43,10 @@ Xây dựng từ đầu model **`bin`** — hệ thống **Cognitive Neuro-Symbo
 | :-: | :--- | :--- | :---: | :--- | :--- |
 | 1 | Phạm vi | Ngôn ngữ giao tiếp đầu tiên | `[ĐÃ CHỐT]` | Song ngữ Anh–Việt (1 lõi khái niệm chung, 2 kho từ vựng & 2 bộ construction tách rời) | [Phần 1.2](AI_RESEARCH_FOUNDATIONS.md#L41) |
 | 1b | Phạm vi | Chế độ vận hành song ngữ | `[ĐÃ CHỐT]` | Đối xứng qua lõi chung ngay từ đầu (hỏi ngôn ngữ nào đáp ngôn ngữ đó, chuyển giao Anh ↔ Việt & dịch) | [Phần 1.2](AI_RESEARCH_FOUNDATIONS.md#L41) |
-| 2 | Neo nghĩa | *Symbol Grounding* | `[ĐÃ CHỐT]` | Hybrid: Mini-World xác định (kèm **MLC dynamic episodes** & **20–30% câu tự nhiên nhiễu**) + dạy/sửa qua chat | [Mục 3.1](AI_RESEARCH_FOUNDATIONS.md#L81) · [Mục 6.1](AI_RESEARCH_FOUNDATIONS.md#L531) |
+| 2 | Neo nghĩa | *Symbol Grounding* | `[ĐÃ CHỐT]` | Hybrid: Mini-World xác định (kèm **MLC dynamic episodes** & **20–30% câu tự nhiên nhiễu**) + dạy/sửa qua chat | [Mục 3.1](AI_RESEARCH_FOUNDATIONS.md#L81) · [Mục 6.1](AI_RESEARCH_FOUNDATIONS.md#L535) |
 | 3 | Chuẩn đầu ra | Độ trôi chảy giai đoạn 1 | `[ĐÃ CHỐT]` | 2 nấc: Nấc 1 đúng nghĩa/logic/cấu trúc → Nấc 2 mở rộng biến thể, ngữ khí & collocation qua `/fix` (**SimPO**) | [Mục 3.5](AI_RESEARCH_FOUNDATIONS.md#L192) · [Mục 4.4](AI_RESEARCH_FOUNDATIONS.md#L402) |
 | 4 | Tỉ trọng | Neural vs. Symbolic | `[ĐÃ CHỐT]` | Neuro-Symbolic tách lớp **Neural-First** (frontend chỉ sinh *Soft Lexicon Lattice*, cấm luật tay phán quyết `intent/role`) | [Mục 3.1](AI_RESEARCH_FOUNDATIONS.md#L81) |
-| 5 | Biểu diễn | Ý nghĩ trung gian | `[ĐÃ CHỐT]` | Đồ thị quan hệ có kiểu **`BinGraph`** (không đánh số biến chuỗi tùy tiện kiểu ReCOGS); `SemanticFrame` là view EN–VI, mở rộng thẳng sang **Code Property Graph** ở Chặng 3 | [Mục 3.4](AI_RESEARCH_FOUNDATIONS.md#L167) · [Mục 5.1](AI_RESEARCH_FOUNDATIONS.md#L502) |
+| 5 | Biểu diễn | Ý nghĩ trung gian | `[ĐÃ CHỐT]` | Đồ thị quan hệ có kiểu **`BinGraph`** (không đánh số biến chuỗi tùy tiện kiểu ReCOGS); `SemanticFrame` là view EN–VI, mở rộng thẳng sang **Code Property Graph** ở Chặng 3 | [Mục 3.4](AI_RESEARCH_FOUNDATIONS.md#L167) · [Mục 5.1](AI_RESEARCH_FOUNDATIONS.md#L506) |
 | 6 | Bề mặt | Đơn vị vào/ra | `[ĐÃ CHỐT]` | Song song **UTF-8 byte stream** + **Soft Lexicon Lattice** (EN lemma+morph; VI NFC, ứng viên từ ghép chồng lấn, hư từ, loại từ, **tách Pragmatic Wrapper**) + chủ động hỏi OOV (**Active Inference**) | [Mục 3.1](AI_RESEARCH_FOUNDATIONS.md#L81) · [Mục 3.5](AI_RESEARCH_FOUNDATIONS.md#L192) |
 | 7 | Tư duy | `Reasoning Core` | `[ĐÃ CHỐT]` | **Dual-State `(Z_r, Y_r)`** lặp sâu `1..R` (TRM), **Edge-Biased Graph Attn** (NO RoPE), `Slot Attention` trích slot, **TBPTT + Depth Sampling** (Huginn), halting **`convergence` + `Q_head` BCE** (`ponder_kl` để ablation), + **JEPA World Model** + **Verifier hiệu chuẩn Conformal** | [Mục 4.3(2b–8)](AI_RESEARCH_FOUNDATIONS.md#L298) · [Mục 4.4](AI_RESEARCH_FOUNDATIONS.md#L402) |
 | 8 | Nhớ ngắn hạn | Ngữ cảnh & Retrieval | `[ĐÃ CHỐT]` | **Gated Delta-Rule đối xứng `O(1)` với trị riêng âm `β_t ∈ (0, 2)`** (`64 KB` FP32 / `32 KB` BF16) + cửa sổ cục bộ `W=8` + **Retrieval 2 tầng: Hybrid Vector (`embed BLOB`, `0.4`) + PPR (`0.6`) & `ActiveRetrievalHead` giữa vòng lặp** | [Mục 3.2](AI_RESEARCH_FOUNDATIONS.md#L105) · [Mục 4.3(4)](AI_RESEARCH_FOUNDATIONS.md#L316) |
@@ -54,7 +54,7 @@ Xây dựng từ đầu model **`bin`** — hệ thống **Cognitive Neuro-Symbo
 | 10 | Học & ổn định | Thuật toán học | `[ĐÃ CHỐT]` | **Wake–Sleep**: AMP `fp32/bf16`, `fused AdamW`, lịch **`WSD`**, **µP**, **EMA `0.999`**, **4 pha `loss_stages`**, **Dr. GRPO**, **SimPO**, **DER++**, **Continual Backprop** & rollback `<= 2%` | [Mục 3.3](AI_RESEARCH_FOUNDATIONS.md#L142) · [Mục 4.4–4.5](AI_RESEARCH_FOUNDATIONS.md#L402) |
 | 11 | Dữ liệu | Hạt giống ban đầu | `[ĐÃ CHỐT]` | `~150–300` khái niệm EN–VI + `~15–25` construction nền/ngôn ngữ + bất quy tắc EN & hư từ/loại từ/tiểu từ VI + `~30` collocation | Mốc M1 |
 | 12a | Stack | Prototype runtime | `[ĐÃ CHỐT]` | `Python 3.13.18` (`.venv` via `uv 0.13.13`) + `torch==2.14.1+cu126` + `SQLite 3.54.1` (WAL) + `numpy`, `pyyaml`, `pytest`, `rich`, `ruff` | [PROJECT_SPEC.md](PROJECT_SPEC.md) |
-| 12b | Quy mô | Tham số & VRAM đích | `[ĐÃ CHỐT]` | Lõi siêu gọn `1.7M–18.5M` (`bin-base` **`8.37M`** đầy đủ / `6.95M` rút gọn `[TÍNH TOÁN GIẢI TÍCH]`), đích suy luận `<= 2–4 GB` VRAM | [Mục 4.6](AI_RESEARCH_FOUNDATIONS.md#L457) |
+| 12b | Quy mô | Tham số & VRAM đích | `[ĐÃ CHỐT]` | Lõi siêu gọn `1.75M–44.63M` (`bin-base` `M1`: **`8,501,085`** ≈ **`8.50M`** `[ĐÃ ĐO]`; ước tính giải tích tiền-M3: `8.37M` đầy đủ / `6.95M` rút gọn), đích suy luận `<= 2–4 GB` VRAM *(đo thật `49.47 MiB`)* | [Mục 4.6](AI_RESEARCH_FOUNDATIONS.md#L457) |
 
 ---
 
@@ -102,7 +102,7 @@ Chi tiết toán học: [Mục 4.3(1)](AI_RESEARCH_FOUNDATIONS.md#L276) và [M�
 2. **Open-Class Concept Prototype (lưu ngoài SQLite, `d_c = 64`):**
    $$\mathbf{e}(c) = \text{RMSNorm}\!\Big(W_{\text{onto}}\,\overline{\mathbf{e}}_{\text{onto}}(\mathcal{A}(c)) + W_{\text{prop}}\,\overline{\mathbf{v}}(\mathcal{P}(c)) + W_{\text{id}}\,\mathbf{v}_c\Big)$$
    Từ mới khởi tạo $\mathbf{v}_c = \mathbf{0}$ nên kế thừa ngay ngữ nghĩa tổ tiên (`IS_A`) và thuộc tính (`HAS_PROP`) ngay ở pha *Wake* với `0` bước backward.
-3. **Competitive `Slot Attention` (`SLOT_0 .. SLOT_31`, `arXiv:2006.15055`):** Dùng **softmax cạnh tranh theo trục slot `M`** qua `2–3` vòng GRU để buộc các slot tranh giành các thực thể *khác nhau* (tránh 2 slot sụp trùng vào cùng 1 danh từ). Lõi thao tác qua **con trỏ slot** (không đánh số biến chuỗi tùy tiện `x_1..x_47` theo bài học **ReCOGS** — [Mục 5.1](AI_RESEARCH_FOUNDATIONS.md#L502)).
+3. **Competitive `Slot Attention` (`SLOT_0 .. SLOT_31`, `arXiv:2006.15055`):** Dùng **softmax cạnh tranh theo trục slot `M`** qua `2–3` vòng GRU để buộc các slot tranh giành các thực thể *khác nhau* (tránh 2 slot sụp trùng vào cùng 1 danh từ). Lõi thao tác qua **con trỏ slot** (không đánh số biến chuỗi tùy tiện `x_1..x_47` theo bài học **ReCOGS** — [Mục 5.1](AI_RESEARCH_FOUNDATIONS.md#L506)).
 
 ### 3.3. Biểu diễn lõi hợp nhất: `BinGraph` (và View `SemanticFrame` cho EN–VI)
 
@@ -163,15 +163,17 @@ Cấu hình mặc định **`bin-base`**: `d=256`, `H=4`, `d_h=64`, `d_ff=688` (
   - Kèm **JEPA Latent World Model** (`EMA` target stop-gradient) và **Constrained Pointer-Generator Coda** (XGrammar-style schema mask).
   - Hiệu chuẩn `Verifier (p_known, p_consistent, p_grounded)` bằng **Split Conformal Prediction** (`α = 0.05`, đảm bảo $\mathbb{P}(Y \in \mathcal{C}(X)) \ge 1 - \alpha$ — [Mục 4.4(8)](AI_RESEARCH_FOUNDATIONS.md#L402)).
 
-#### Ngân sách tham số & bộ nhớ `[TÍNH TOÁN GIẢI TÍCH]` *(chi tiết 9 module xem [Mục 4.6](AI_RESEARCH_FOUNDATIONS.md#L457))*
+#### Ngân sách tham số & bộ nhớ `[ĐÃ ĐO — sum(p.numel())]` *(chi tiết 9 module xem [Mục 4.6](AI_RESEARCH_FOUNDATIONS.md#L457))*
 
-| Preset | `(d, H×d_h, d_ff)` | Tham số *(bản đầy đủ)* | Trọng số BF16 | Tĩnh khi train (`W+G+AdamW+EMA` FP32) | `S_t` (`FP32 / BF16`) | Ghi chú RTX 3050 6 GB (`6002 MiB` trống) |
-| :--- | :---: | ---: | ---: | ---: | :---: | :--- |
-| `bin-nano` | `(128, 4×32, 352)` | **`1.69M`** | `3.2 MB` | `32.2 MB` | `16 / 8 KB` | CPU/CI + **tune LR µP** (`d_base=128`) |
-| `bin-tiny` | `(192, 6×32, 512)` | **`4.72M`** | `9.0 MB` | `90.0 MB` | `24 / 12 KB` | Warp-aligned `d_head=32`, smoke GPU |
-| **`bin-base`** | **`(256, 4×64, 688)`** | **`8.37M`** *(rút gọn `6.95M`)* | **`16.0 MB`** | **`159.7 MB`** | **`64 / 32 KB`** | **Chính** (`B=64×1`, `grad_ckpt=false`) |
-| `bin-small` | `(384, 6×64, 1024)` | **`18.47M`** | `35.2 MB` | `352.3 MB` | `96 / 48 KB` | Bật `grad_checkpointing=true` |
-| `bin-medium` | `(512, 8×64, 1376)` | **`40.22M`** | `76.7 MB` | `767.1 MB` | `128 / 64 KB` | `grad_ckpt` + giảm batch hoặc GPU `12+ GB` |
+| Preset | `(d, H×d_h, d_ff)` | Tham số `M1` *(đo thật)* | Lệch max `B0/B1/B2` | Trọng số BF16 | Tĩnh train (`W+G+AdamW+EMA` FP32) | `S_t` (`FP32 / BF16`) | Ghi chú RTX 3050 6 GB (`6002 MiB` trống) |
+| :--- | :---: | ---: | ---: | ---: | ---: | :---: | :--- |
+| `bin-nano` | `(128, 4×32, 352)` | **`1,749,125`** | `0.3005%` | `3.34 MiB` | `33.36 MiB` | `16 / 8 KB` | CPU/CI + **tune LR µP** (`d_base=128`) |
+| `bin-tiny` | `(192, 6×32, 512)` | **`4,815,049`** | `<= 0.24%` | `9.18 MiB` | `91.84 MiB` | `24 / 12 KB` | Warp-aligned `d_head=32`, smoke GPU |
+| **`bin-base`** | **`(256, 4×64, 688)`** | **`8,501,085`** | **`<= 0.14%`** | **`16.21 MiB`** | **`162.15 MiB`** | **`64 / 32 KB`** | **Chính** (`B=64×1`, `grad_ckpt=false`, peak BF16 **`2,794.58 MiB`**) |
+| `bin-small` | `(384, 6×64, 1024)` | **`18,644,473`** | `<= 0.07%` | `35.56 MiB` | `355.62 MiB` | `96 / 48 KB` | Bật `grad_checkpointing=true` |
+| `bin-medium` | `(512, 8×64, 1376)` | **`44,627,237`** | `<= 0.05%` | `85.12 MiB` | `851.20 MiB` | `128 / 64 KB` | `grad_ckpt` + giảm batch hoặc GPU `12+ GB` |
+
+*(So khớp ngân sách `B0/B1/B2` vs `M1` qua `core_first` `d_ff` override đạt **`<= 0.31%`** — lớn nhất `0.3005%` trên `bin-nano/B2` — vượt xa ngưỡng `<= 3.0%`. Đo peak BF16 train-step ở M3: **`2,789.18 MiB`**; M4 `scripts/benchmark_vram.py` kèm EMA + `fact_encoder`: **`2,794.58 MiB`** = `2.73 GiB <= 5.0 GB`.)*
 
 ### 3.5. Schema bộ nhớ dài hạn 4 tầng SQLite — Tách 2 DB & Cột Vector `embed BLOB`
 
@@ -226,7 +228,7 @@ Chi tiết công thức: [Mục 4.4](AI_RESEARCH_FOUNDATIONS.md#L402) và [Mục
    - **Cổng hồi quy & rollback:** So sánh `regression_eval` trên $\theta_{\text{EMA}}$ mới vs cũ; **tự rollback nếu tụt `> 2%`**. Ghi checkpoint **atomic** (`.tmp` + `os.replace`) vào `runs/<run_id>/`.
    - **Rút `Construction` + *Dreaming* (`Formula Inducer`):** Tách `Pragmatic Wrapper` → tạo pattern có slot tùy chọn `?` → chỉ đưa vào `CANDIDATE` khi `count >= 3`, **`ΔL_MDL > 0`** (Stitch) và `conflicts == 0`. Khi duyệt sang `VERIFIED` (qua `/approve` hoặc round-trip `>= 95%` trên 20 tổ hợp), chạy bước **Dreaming** (DreamCoder) tự sinh câu tổng hợp từ mẫu mới để luyện lại `Prelude` & `Scorer`.
 
-### 3.8. Ma trận Baseline & Ablation công bằng (cùng ngân sách tham số `~8.37M`)
+### 3.8. Ma trận Baseline & Ablation công bằng (cùng ngân sách tham số `8.50M` — `8,501,085` `[ĐÃ ĐO]`, lệch `<= 0.14%`)
 
 | Model ID | Đặc điểm | Mục đích kiểm chứng |
 | :--- | :--- | :--- |
@@ -282,7 +284,7 @@ Thực hiện tuần tự — **mốc trước xanh toàn bộ test rồi mới 
 - [x] [docs/AI_RESEARCH_FOUNDATIONS.md](AI_RESEARCH_FOUNDATIONS.md) (**26 công trình kiểm chứng**, 40 khối công thức).
 
 #### Bổ sung cấu hình P0 trong `configs/model.yaml` & `src/config.py` `[ĐÃ ĐỒNG BỘ]`
-*(Khớp [Checklist Phần 7](AI_RESEARCH_FOUNDATIONS.md#L569), có strict schema validation trong [src/config.py](../src/config.py)):*
+*(Khớp [Checklist Phần 7](AI_RESEARCH_FOUNDATIONS.md#L573), có strict schema validation trong [src/config.py](../src/config.py)):*
 - [x] `memory`: `delta_beta_scale: 2.0`, `delta_beta_init_bias: -1.9459` ($\beta_0 = 0.25$, mở khóa trị riêng âm), `surprise_momentum: 0.5`, khối `retrieval` (**Hybrid `use_vector_search: true`, `vector_weight: 0.4`, `use_ppr: true`, `ppr_weight: 0.6`, `embed_storage_dtype: "float16"`, `ann_switch_threshold: 100000`**, `ppr_damping: 0.6`, `ppr_iters: 15`, `initial_topk: 12`, `active_max_hops: 3`, `active_step_k: 4`, `active_gate_threshold: 0.5`, `max_total_facts: 24`) và `der_pp` (`logit_mse_weight: 0.5`, `label_ce_weight: 1.0`).
 - [x] `paths.yaml` & `.gitignore`: tách `base_knowledge_db` + `user_memory_db`, thêm `exports_dir: "exports"` và loại trừ `exports/`, `*.binpkg`, `*.usearch`.
 - [x] `reasoning`: `dual_state_zy: true`, `slot_attention_iters: 3`, `tbptt_steps: 4`, `depth_sampling: {enabled: true, sigma: 0.5}`.
@@ -297,7 +299,7 @@ Thực hiện tuần tự — **mốc trước xanh toàn bộ test rồi mới 
 | `src/memory/schema.sql` | Tạo schema tách 2 DB (`base_knowledge.db` + `user_memory.db`, WAL mode), hỗ trợ đa nghĩa `lexicon_*`, `TRANSIENT` vs `DEFINITIONAL`, bảng `pragmatic_wrappers`, **cột vector `embed BLOB` (`float16`, `128B`)** trên `concepts`/`semantic_facts`/`episodes`, **cột `surprise_score REAL` + `teacher_logits BLOB`** trong `replay_buffer`, **`mdl_gain REAL`** trong `induction_candidates`, bảng `schema_meta(version)` | [Mục 3.5 — CxG](AI_RESEARCH_FOUNDATIONS.md#L192) · [Mục 4.4(6) — DER++](AI_RESEARCH_FOUNDATIONS.md#L402) |
 | `src/memory/store.py` | Quản lý dual-DB (`ATTACH DATABASE` + gắn read-only Knowledge Packs), CRUD 4 tầng, giải xung đột `TRANSIENT`/`DEFINITIONAL`, hàng đợi `CANDIDATE → VERIFIED`, **helper `pack_embed`/`unpack_embed` (`fp16` BLOB)**, **`hybrid_retrieve()` = cosine vector (`0.4`) + sparse PPR (`0.6`)**, truy vấn hop `(entity_id, rel_type)`, và **`safe_snapshot()`** (`backup()` + `wal_checkpoint(TRUNCATE)`) | [Mục 3.2 — PPR](AI_RESEARCH_FOUNDATIONS.md#L105) · [Mục 4.3(7)](AI_RESEARCH_FOUNDATIONS.md#L379) |
 | `data/seed/*.json` | `concepts.json` (`~200` khái niệm có `IS_A`/thuộc tính/loại từ), `lexicon_en.json`, `lexicon_vi.json` (gồm một số từ đồng âm/đa nghĩa & từ ghép chồng lấn), `morphology_en.json`, `constructions_en.json` (`~20`), `constructions_vi.json` (`~20`), `pragmatic_wrappers.json`, `collocations.json` (`~30`) | [Mục 3.1](AI_RESEARCH_FOUNDATIONS.md#L81) · [Mục 3.5](AI_RESEARCH_FOUNDATIONS.md#L192) |
-| `src/representation/graph.py` | Định nghĩa **`BinGraph`, `GraphNode`, `GraphEdge`** + toàn bộ `Enum` đóng (`Domain`, `Intent`, `NodeKind`, `EdgeType`, `ModifierFlag`, `Lang`, `PosTag` — *nguồn sinh kích thước vocab*), serializer tensor không đánh số biến tùy tiện, **so khớp đẳng cấu đồ thị `graphs_isomorphic()`** | [Mục 3.4 — BinGraph](AI_RESEARCH_FOUNDATIONS.md#L167) · [Mục 5.1 — ReCOGS](AI_RESEARCH_FOUNDATIONS.md#L502) |
+| `src/representation/graph.py` | Định nghĩa **`BinGraph`, `GraphNode`, `GraphEdge`** + toàn bộ `Enum` đóng (`Domain`, `Intent`, `NodeKind`, `EdgeType`, `ModifierFlag`, `Lang`, `PosTag` — *nguồn sinh kích thước vocab*), serializer tensor không đánh số biến tùy tiện, **so khớp đẳng cấu đồ thị `graphs_isomorphic()`** | [Mục 3.4 — BinGraph](AI_RESEARCH_FOUNDATIONS.md#L167) · [Mục 5.1 — ReCOGS](AI_RESEARCH_FOUNDATIONS.md#L506) |
 | `src/representation/frames.py` | View **`SemanticFrame`** cho EN–VI với `to_bin_graph()` / `from_bin_graph()` lossless & `validate_frame()` | [Mục 3.4](AI_RESEARCH_FOUNDATIONS.md#L167) |
 | `src/representation/en_surface.py` & `vi_surface.py` & `oov.py` | Xuất **Soft Lexicon Lattice** (tối đa `A <= 3` ứng viên/vị trí) + **UTF-8 byte stream** (`oov.py`); VI chuẩn hóa NFC, tách **Pragmatic Wrapper**, gợi ý từ ghép/hư từ/loại từ; `SurfaceRealizer` sinh câu EN/VI + gắn lại wrapper | [Mục 3.1 — Soft Surface](AI_RESEARCH_FOUNDATIONS.md#L81) · [Mục 3.5 — VI CxG](AI_RESEARCH_FOUNDATIONS.md#L192) |
 
@@ -308,12 +310,12 @@ Thực hiện tuần tự — **mốc trước xanh toàn bộ test rồi mới 
 | File `[NEW]` | Nhiệm vụ cụ thể | Tham chiếu công thức/thiết kế |
 | :--- | :--- | :--- |
 | `src/env/interface.py` | Hợp đồng cứng `Observation`, `Action`, `Feedback`, `BrainInterface`, `EnvironmentInterface` (dùng chung cho Mini-World, Chat và sandbox Code ở Chặng 3) | [PROJECT_SPEC.md](PROJECT_SPEC.md) |
-| `src/env/mini_world.py` | Thế giới xác định theo seed: phòng, vật chứa đóng/mở (`box/bag/cabinet`), màu/kích thước/số lượng, tác nhân, hành động `move/put/take/open/close/give/eat/count`, lịch sử `tick`, bắc cầu `2–4` hop (trả về **chuỗi hop ground-truth** để supervise `depth_sup` & `ActiveRetrievalHead`!), `UNKNOWN`, hỗ trợ chèn `1,000+` fact nhiễu | [Mục 3.2](AI_RESEARCH_FOUNDATIONS.md#L105) · [Mục 5.2](AI_RESEARCH_FOUNDATIONS.md#L513) |
-| `src/env/curriculum_gen.py` | Sinh bài Cấp 0–3 đối xứng EN & VI với: (1) **Compositional OOD Split** không rò rỉ, (2) **MLC dynamic episodes** (từ giả + `IS_A` trong ngữ cảnh), (3) **20–30% biến thể tự nhiên** (tỉnh lược chủ ngữ, *topic–comment*, đa nghĩa, thiếu dấu, tiểu từ ngữ khí VI), (4) **Calibration Split** độc lập cho Conformal Prediction | [Mục 3.1](AI_RESEARCH_FOUNDATIONS.md#L81) · [Mục 4.4(8)](AI_RESEARCH_FOUNDATIONS.md#L402) · [Mục 6.1(5)](AI_RESEARCH_FOUNDATIONS.md#L531) |
+| `src/env/mini_world.py` | Thế giới xác định theo seed: phòng, vật chứa đóng/mở (`box/bag/cabinet`), màu/kích thước/số lượng, tác nhân, hành động `move/put/take/open/close/give/eat/count`, lịch sử `tick`, bắc cầu `2–4` hop (trả về **chuỗi hop ground-truth** để supervise `depth_sup` & `ActiveRetrievalHead`!), `UNKNOWN`, hỗ trợ chèn `1,000+` fact nhiễu | [Mục 3.2](AI_RESEARCH_FOUNDATIONS.md#L105) · [Mục 5.2](AI_RESEARCH_FOUNDATIONS.md#L517) |
+| `src/env/curriculum_gen.py` | Sinh bài Cấp 0–3 đối xứng EN & VI với: (1) **Compositional OOD Split** không rò rỉ, (2) **MLC dynamic episodes** (từ giả + `IS_A` trong ngữ cảnh), (3) **20–30% biến thể tự nhiên** (tỉnh lược chủ ngữ, *topic–comment*, đa nghĩa, thiếu dấu, tiểu từ ngữ khí VI), (4) **Calibration Split** độc lập cho Conformal Prediction | [Mục 3.1](AI_RESEARCH_FOUNDATIONS.md#L81) · [Mục 4.4(8)](AI_RESEARCH_FOUNDATIONS.md#L402) · [Mục 6.1(5)](AI_RESEARCH_FOUNDATIONS.md#L535) |
 
 ---
 
-### Mốc M3 — Lõi nơ-ron `bin` (`M1`), Baselines (`B0/B1/B2`) & `Wake–Sleep` Engine *(tiếp theo)*
+### Mốc M3 — Lõi nơ-ron `bin` (`M1`), Baselines (`B0/B1/B2`) & `Wake–Sleep` Engine `[ĐÃ HOÀN TẤT]`
 
 | File `[NEW]` | Nhiệm vụ cụ thể | Tham chiếu công thức/thiết kế |
 | :--- | :--- | :--- |
@@ -337,15 +339,30 @@ Thực hiện tuần tự — **mốc trước xanh toàn bộ test rồi mới 
 
 ---
 
-### Mốc M4 — CLI dạy tương tác (`rich`) & Bộ benchmark khoa học
+### Mốc M4 — CLI dạy tương tác (`rich`) & Bộ benchmark khoa học `[ĐÃ HOÀN TẤT]`
 
-| File `[NEW]` | Nhiệm vụ cụ thể |
+| File | Nhiệm vụ cụ thể |
 | :--- | :--- |
-| `scripts/chat.py` | CLI REPL song ngữ (dùng `rich`): chat tự nhiên, `/teach`, `/fix`, `/sleep [quick\|standard\|deep]`, `/trace` (in `BinGraph`, `SemanticFrame`, `retrieval_hops`, số vòng `R`, `δ_r`, `p_known/p_consistent/p_grounded`, `\|C(x)\|`, construction chọn), `/candidates`, `/approve <id>`, `/reject <id>`, `/world`, `/import <file>`, `/stats`. |
-| `scripts/train_curriculum.py` | Chạy tuần tự `G0 → G4` cho `B0/B1/B2/M1`, lưu đầy đủ vào `runs/<run_id>/` (`config_resolved.yaml`, `git_rev.txt`, `metrics.jsonl`, `best.pt`, `last.pt`). |
-| `scripts/eval_suite.py` | So sánh `B0/B1/B2/M1` + bảng ablation phụ, xuất **ECE, Brier, AURC, Conformal coverage**, điểm **Rule-Abuse Litmus**, và độ chính xác theo từng split (ID / OOD / VI-natural / MLC / 1,000-fact multi-hop). |
-| `scripts/benchmark_vram.py` | Đo `torch.cuda.max_memory_allocated()` và latency ở `10 → 100 → 500 → 1,000` lượt hội thoại trên RTX 3050 6 GB — xác nhận VRAM `O(1)` và suy luận `<= 2–4 GB`. |
-| `scripts/export_bundle.py` | Đóng gói model portable `exports/<name>.binpkg` (`manifest.json` + SHA-256 + trọng số EMA + `base_knowledge.db` đã `backup()` & `wal_checkpoint(TRUNCATE)` + `vectors.usearch` tùy chọn; **mặc định loại trừ `user_memory.db`**) và hỗ trợ `--import` để bung/kiểm tra trên máy đích. |
+| `scripts/_common.py` | Tiện ích dùng chung: resolve config/ablation (`num_workers=0`), `open_memory_store`, checkpoint hợp nhất (kèm lan truyền EMA qua 20 tied aliases), `SurfaceBatchCollator` (`include_world_snapshots=False`). |
+| `scripts/chat.py` *(+ `_chat_commands.py`)* | CLI REPL song ngữ (dùng `rich`): chat tự nhiên (`0` backward pha Wake, lưu/nạp snapshot `S_t` BF16), `/teach`, `/fix`, `/sleep [quick\|standard\|deep]`, `/trace`, `/candidates`, `/approve <id>`, `/reject <id>`, `/world`, `/import <file>`, `/stats`. |
+| `scripts/train_curriculum.py` *(+ `_train_helpers.py`)* | Chạy tuần tự `G0 → G4` cho `B0/B1/B2/M1` (hỗ trợ `--use-mup`, `--resume`, `--ablation`), lưu đầy đủ vào `runs/<run_id>/` (`config_resolved.yaml`, `git_rev.txt`, `metrics.jsonl`, `best.pt`, `last.pt`, `stable.pt`). |
+| `scripts/eval_suite.py` *(+ `_eval_metrics.py`, `_eval_data.py`)* | So sánh `B0/B1/B2/M1` + bảng ablation phụ, xuất **ECE, Brier, AURC, Conformal coverage**, điểm **Rule-Abuse Litmus**, và độ chính xác theo từng split (ID / OOD / VI-natural / MLC / 1,000-fact multi-hop). |
+| `scripts/benchmark_vram.py` | Đo `torch.cuda.max_memory_allocated()`, steady-state/window peak VRAM và latency ở `10 → 100 → 500 → 1,000` lượt hội thoại + `--train-step` BF16 (fallback an toàn sang CPU `tracemalloc`). |
+| `scripts/export_bundle.py` *(+ `_bundle_io.py`)* | Đóng gói model portable `exports/<name>.binpkg` (`ZIP_STORED`, `manifest.json` + SHA-256 + trọng số EMA + `base_knowledge.db` đã `backup()` & `wal_checkpoint(TRUNCATE)` + `vectors.usearch` tùy chọn; **mặc định loại trừ `user_memory.db`**) và `--import` (chống zip-slip, `weights_only=True`). |
+
+#### Kết quả đo thực tế `scripts/benchmark_vram.py` trên RTX 3050 6 GB `[ĐÃ ĐO — 2026-12-09]`
+*(Preset `bin-base`, `M1` = `8,501,085` params, profile `rtx3050-6gb`, `cuda:0` `sm_86` `6,143.5 MiB`, `torch==2.14.1+cu126`, `param=fp32`, `compute=bf16`, `state=fp32` / snap `bf16` `32 KB`, `L=128`, `W=8`, `K=24`, GPU độc chiếm sau Phase 3.)*
+
+| Mốc lượt | `E[R]` | `\|\|S_t\|\|_F` | `ms/turn` *(tb / p50 / p95)* | Steady VRAM | WinPeak VRAM | CumPeak VRAM | Reserved Peak |
+| ---: | ---: | ---: | :---: | ---: | ---: | ---: | ---: |
+| `10` | `12.00` | `3.670` | `319.25 / 323.63 / 336.56` | `40.76 MiB` | `49.47 MiB` | `49.47 MiB` | `56.00 MiB` |
+| `100` | `12.00` | `3.799` | `306.80 / 304.61 / 337.51` | `40.76 MiB` | `49.47 MiB` | `49.47 MiB` | `56.00 MiB` |
+| `500` | `12.00` | `3.799` | `303.80 / 302.30 / 334.40` | `40.76 MiB` | `49.47 MiB` | `49.47 MiB` | `56.00 MiB` |
+| **`1,000`** | **`12.00`** | **`3.864`** | **`303.04 / 302.13 / 332.57`** | **`40.76 MiB`** | **`49.47 MiB`** | **`49.47 MiB`** | **`56.00 MiB`** |
+
+- **Suy luận `O(1)` (`10 → 1,000` lượt):** Tăng trưởng VRAM **`steady = +0.000 MiB`**, **`win_peak = +0.000 MiB`**, đỉnh **`49.47 MiB` (`0.0483 GiB`)** — **PASS** ngưỡng lý tưởng `<= 2.0 GB` (và cứng `<= 4.0 GB`), tốc độ **`3.30 turns/s`** trên GPU độc chiếm (`B0`: `39.74 ms/t` / `48.83 MiB`; `B1`: `41.69 ms/t` / `57.62 MiB`; `B2`: `293.96 ms/t` / `57.29 MiB` ở 100 lượt). *(Eager mode `B=1` trên Windows WDDM chạy đủ `r_max_eval=12` vòng dual-state khi chưa train; trọng số đã train dừng sớm ở `R ≈ 6–8`.)*
+- **Training step BF16 (`--train-step`, `B=64 × L=128`, `R=8 / TBPTT k=4`, `K=12`, fused AdamW + EMA):** Đo core forward + backward + fused AdamW + EMA *(gồm `fact_encoder`, `prelude`, `working_memory`, `reasoning_core`, `verifier`, `world_model`, `coda`; chưa gồm `construction_scorer`, `concept_encoder` và lượt forward DER++ thứ 2 của G4)*: peak allocated **`2,795.58 MiB` (`2.7301 GiB <= 5.0 GB` — PASS)**, peak reserved **`3,214.00 MiB` (`3.14 GiB`)**, steady post-step **`159.45 MiB`**, **`564.85 ms/step`** (`113.3 samples/s`; `B0`: `1,652.17 MiB` / `222.85 ms`; `B1`: `1,674.97 MiB` / `258.63 ms`; `B2`: `2,770.49 MiB` / `531.09 ms`; full `G0→G4` `train_curriculum.py` gồm G4 DER++: `M1` peak **`4,837.57 MiB` `<= 5.0 GB`**).
+- **CPU fallback (`--device cpu --preset bin-nano --turns 5,10 --train-step`):** Tự chọn profile `cpu-debug` (`8×96`, `R=4/6`), trả trường CUDA `null`, `tracemalloc` peak `1.247 MiB` (inference) / `0.169 MiB` (train), exit `0`.
 
 ---
 
@@ -356,11 +373,13 @@ Thực hiện tuần tự — **mốc trước xanh toàn bộ test rồi mới 
 - `tests/test_memory_store.py` *(M1 — đã xanh)*: Dual-DB (`base_knowledge.db` + `user_memory.db` + read-only pack), **pack/unpack `embed BLOB` (`float16`, `128B`)**, `schema_meta` dtype/dim guard, reentrant `transaction()`, `teacher_logits` + `surprise_score`, `TRANSIENT` vs `DEFINITIONAL`, **`hybrid_retrieve()` (cosine vector + PPR 2–4 hop `< 5 ms`)**, `safe_snapshot()` WAL checkpoint, M3 Sleep replay helpers, `CANDIDATE → VERIFIED`.
 - `tests/test_surface_roundtrip.py` *(M1 — đã xanh)*: EN lemma/inflect (bất quy tắc, stacked modals), VI NFC + **Soft Lattice giữ từ đồng âm & chồng lấn**, tách/gắn **Pragmatic Wrapper**, `knowledge_epoch` read cache, bijection `SemanticFrame ↔ BinGraph` (`N_E = 62` gồm `LOCKED_BY`) + `graphs_isomorphic()`, UTF-8 OOV.
 - `tests/test_mini_world.py` *(M2 — đã xanh)*: Hợp đồng `Environment ↔ Brain` (`NL` & `CODE`, `MappingProxyType`), xác định theo seed, 8 hành động lõi + `lock`/`unlock`, bắc cầu `2–4` hop + chuỗi hop ground-truth trên `1,000+` distractor facts, từ chối hành động vô lý, `UNKNOWN`, OOD split `0%` rò rỉ, **MLC dynamic episode**, biến thể tự nhiên `20–30%` (5 loại), calibration split độc lập (`15–20%` `UNKNOWN`).
-- `tests/test_math_and_shapes.py` *(M3)*: Hợp đồng tensor ([Mục 4.2](AI_RESEARCH_FOUNDATIONS.md#L253)), AMP `fp32/bf16` không `NaN`, **`Slot Attention` tổng trọng số `= 1` theo trục slot**, **`EdgeBiasedGraphAttention` bất biến hoán vị**, **`10,000` bước Gated Delta-Rule `β ∈ (0, 2)` không nổ norm + giải đúng bài test *parity***, gradient TBPTT `detach()`, `EMA` warmup, **`ContinualBackprop` reset nơ-ron không làm giật output logits**.
-- `tests/test_zero_retrain_concept.py` *(M3)*: Thêm khái niệm mới ở pha *Wake* (`0` backward) → nhận diện, trỏ slot & sinh câu đúng cả Anh lẫn Việt.
-- `tests/test_formula_inducer.py` *(M3)*: Bóc tiểu từ ngữ khí VI, slot tùy chọn `?`, chấm điểm **MDL `ΔL > 0`**, từ chối mẫu xung đột, sinh `CANDIDATE` không tự promote, **Dreaming** sinh mẫu hợp lệ, rollback khi tụt hồi quy `> 2%`.
-- `tests/test_rule_abuse_litmus.py` *(M3)*: Chạy pipeline với trọng số mạng ngẫu nhiên (chưa train) → xác nhận accuracy Cấp 1–2 **`<= 15%`** (chứng minh frontend không ăn gian làm hộ mạng).
-- `tests/test_bundle_export.py` *(M4)*: Export `.binpkg` → kiểm tra SHA-256, xác nhận `user_memory.db` **không** bị rò rỉ mặc định, không sót `-wal`/`-shm`, và import chạy lại ở thư mục sạch cho kết quả giống hệt.
+- `tests/test_math_and_shapes.py` *(M3 — đã xanh, `35 passed`, 0 warning)*: Hợp đồng tensor ([Mục 4.2](AI_RESEARCH_FOUNDATIONS.md#L253)), AMP `fp32/bf16` không `NaN`, **`Slot Attention` tổng trọng số `= 1` theo trục slot**, **`EdgeBiasedGraphAttention` bất biến hoán vị**, **`10,000` bước Gated Delta-Rule `β ∈ (0, 2)` không nổ norm + giải đúng bài test *parity***, gradient TBPTT `detach()`, `EMA` warmup, **`ContinualBackprop` reset nơ-ron không làm giật output logits**.
+- `tests/test_zero_retrain_concept.py` *(M3 — đã xanh)*: Thêm khái niệm mới ở pha *Wake* (`0` backward) → nhận diện, trỏ slot & sinh câu đúng cả Anh lẫn Việt.
+- `tests/test_formula_inducer.py` *(M3 — đã xanh)*: Bóc tiểu từ ngữ khí VI, slot tùy chọn `?`, chấm điểm **MDL `ΔL > 0`**, từ chối mẫu xung đột, sinh `CANDIDATE` không tự promote, **Dreaming** sinh mẫu hợp lệ, rollback khi tụt hồi quy `> 2%`.
+- `tests/test_sleep_learning.py` *(M3 — đã xanh, `15 passed`)*: `EMA` warmup, `ContinualBackprop`, `Shrink&Perturb`, `Dr. GRPO`, `SimPO`, `DER++`, Split Conformal `calibrate_threshold()`, lịch `WSD`, `G3` & `SleepTrainer` (checkpoint atomic, cổng hồi quy & rollback).
+- `tests/test_rule_abuse_litmus.py` *(M3 — đã xanh)*: Chạy pipeline với trọng số mạng ngẫu nhiên (chưa train) → xác nhận accuracy Cấp 1–2 **`<= 15%`** (chứng minh frontend không ăn gian làm hộ mạng).
+- `tests/test_bundle_export.py` *(M4 — đã xanh, `33 passed`)*: Export `.binpkg` → kiểm tra SHA-256, `ZIP_STORED` local-header extents, `weights_only=True`, xác nhận `user_memory.db` **không** bị rò rỉ mặc định, không sót `-wal`/`-shm`/`-journal`, rollback atomic khi import lỗi, và import chạy lại ở thư mục sạch cho kết quả giống hệt.
+- `tests/test_m4_cli_smoke.py` *(M4 — đã xanh, `13 passed`)*: Smoke & regression test end-to-end trên `bin-nano` CPU (`tmp_path`) cho `train_curriculum.py`, `eval_suite.py`, `benchmark_vram.py`, `chat.py`. *(Tổng toàn bộ M0–M4 sau hardening & nâng cấp Phase 3: **`259 passed`** trong `264.31s (0:04:24)`, **`0` warning** — gồm `213` M0–M3 + `33` `test_bundle_export.py` + `13` `test_m4_cli_smoke.py` — và `ruff check .` **`0` lỗi**.)*
 
 ### 6.2. Benchmarks & Ablation trên RTX 3050 6 GB (`NHATHAO`)
 So sánh **`B0` vs `B1` vs `B2` vs `M1`** cùng ngân sách tham số & compute qua **7 chỉ số**:
@@ -383,7 +402,7 @@ So sánh **`B0` vs `B1` vs `B2` vs `M1`** cùng ngân sách tham số & compute 
 
 ## 7. Rủi ro kỹ thuật, Giới hạn & Điểm dừng sớm
 
-*(Phân tích đầy đủ kèm trích dẫn nằm ở [Phần 3](AI_RESEARCH_FOUNDATIONS.md#L77) và [Phần 5](AI_RESEARCH_FOUNDATIONS.md#L498) của `AI_RESEARCH_FOUNDATIONS.md`.)*
+*(Phân tích đầy đủ kèm trích dẫn nằm ở [Phần 3](AI_RESEARCH_FOUNDATIONS.md#L77) và [Phần 5](AI_RESEARCH_FOUNDATIONS.md#L502) của `AI_RESEARCH_FOUNDATIONS.md`.)*
 
 | Rủi ro | Dấu hiệu cảnh báo sớm | Biện pháp xử lý đã khóa |
 | :--- | :--- | :--- |
@@ -394,7 +413,7 @@ So sánh **`B0` vs `B1` vs `B2` vs `M1`** cùng ngân sách tham số & compute 
 | **5. Nhiễu `Formula Inducer` tiếng Việt** | Sinh hàng loạt candidate trùng nghĩa dính `à/ạ/nhé` | `CxG` 3 tầng tách `Pragmatic Wrapper` + MDL/Stitch (`ΔL > 0`) |
 | **6. Quên cũ & chai lì khi `/sleep`** | Tụt hồi quy `> 2%` hoặc không học được mẫu mới | **DER++** + **Continual Backprop** + **EMA** + **rollback tự động `<= 2%`** |
 | **7. Early-stop trước khi *grokking*** | Train loss `≈ 0` nhưng OOD Cấp 2–3 còn thấp | Theo dõi `||W||_F` & tiếp tục train dưới weight decay trước khi kết luận fail |
-| **8. Kỳ vọng sai quy mô `8.37M`** | Đòi chat bách khoa mở / ARC-AGI-2 zero-data | Giữ đúng phạm vi Mini-World + dạy tương tác; tăng cường MLC episodes; scale lên `bin-small`/`bin-medium` khi cần |
+| **8. Kỳ vọng sai quy mô `8.50M`** | Đòi chat bách khoa mở / ARC-AGI-2 zero-data | Giữ đúng phạm vi Mini-World + dạy tương tác (`8,501,085` params `[ĐÃ ĐO]`); tăng cường MLC episodes; scale lên `bin-small`/`bin-medium` (`18.64M–44.63M`) khi cần |
 
 ---
 

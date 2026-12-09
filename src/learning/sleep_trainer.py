@@ -182,13 +182,19 @@ def _extract_diag(extras: Any, *, want_delta: bool) -> tuple[float | None, int |
 
 
 def _capture_rng_state() -> dict[str, Any]:
-    return {"python": random.getstate(), "numpy": np.random.get_state(), "torch_cpu": torch.random.get_rng_state().clone(), "torch_cuda": [s.detach().cpu().clone() for s in torch.cuda.get_rng_state_all()] if torch.cuda.is_available() else None}
+    ns = np.random.get_state()
+    np_safe: Any = (str(ns[0]), [int(x) for x in ns[1].tolist()], int(ns[2]), int(ns[3]), float(ns[4])) if (isinstance(ns, tuple) and len(ns) == 5 and hasattr(ns[1], "tolist")) else ns
+    return {"python": random.getstate(), "numpy": np_safe, "torch_cpu": torch.random.get_rng_state().clone(), "torch_cuda": [s.detach().cpu().clone() for s in torch.cuda.get_rng_state_all()] if torch.cuda.is_available() else None}
 
 def _restore_rng_state(state: Mapping[str, Any]) -> None:
-    if state.get("python") is not None:
-        random.setstate(state["python"])
-    if state.get("numpy") is not None:
-        np.random.set_state(state["numpy"])
+    if (ps := state.get("python")) is not None:
+        if isinstance(ps, (list, tuple)) and len(ps) == 3 and isinstance(ps[1], (list, tuple)):
+            ps = (int(ps[0]), tuple(int(x) for x in ps[1]), None if ps[2] is None else float(ps[2]))
+        random.setstate(ps)
+    if (ns := state.get("numpy")) is not None:
+        if isinstance(ns, (list, tuple)) and len(ns) == 5:
+            ns = (str(ns[0]), np.asarray(ns[1], dtype=np.uint32), int(ns[2]), int(ns[3]), float(ns[4]))
+        np.random.set_state(ns)
     if isinstance(state.get("torch_cpu"), torch.Tensor):
         torch.random.set_rng_state(state["torch_cpu"].to(device="cpu", dtype=torch.uint8))
     if (cs := state.get("torch_cuda")) and torch.cuda.is_available() and len(cs) == torch.cuda.device_count():
@@ -485,7 +491,7 @@ class SleepTrainer:
                 update_ratio = math.sqrt(diff_sq) / max(math.sqrt(pre_sq), 1e-12)
             del pre_w
         self.global_step += 1
-        ema_mu = self.ema.update(self.model, step=self.global_step - 1) if (update_ema and self.ema is not None) else None
+        ema_mu = self.ema.update(self.model, step=self.ema.num_updates) if (update_ema and self.ema is not None) else None
         cbp_rep = 0
         if self.cbp is not None and self.cbp.enabled:
             self.cbp.commit_step()

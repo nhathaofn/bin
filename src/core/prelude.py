@@ -48,6 +48,7 @@ class SlotAttentionOutput:
     attn_norm: torch.Tensor  # [B, L, M], float32 slot-normalized weights A_tilde
     node_mask: torch.Tensor  # [B, M], bool active slot mask
     slot_presence_logits: torch.Tensor  # [B, M], float32 differentiable presence logits
+    attn_logits: torch.Tensor | None = None  # [B, L, M], float32 raw pre-softmax logits
 
 
 @dataclass
@@ -61,6 +62,7 @@ class PreludeOutput:
     node_mask: torch.Tensor  # [B, M], bool
     slot_presence_logits: torch.Tensor  # [B, M], float32
     edge_logits: torch.Tensor | None = None  # [B, M, M, N_E], float32
+    slot_attn_logits: torch.Tensor | None = None  # [B, L, M], float32 raw pre-softmax logits
 
 
 def _safe_nonempty_mask(mask: torch.Tensor) -> torch.Tensor:
@@ -238,9 +240,9 @@ class SlotAttentionExtractor(nn.Module):
         if seq_len == 0:
             ea = torch.zeros((bsz, 0, self.num_slots), device=device, dtype=torch.float32)
             if base_slots is not None and init_mask is not None:
-                return SlotAttentionOutput(base_slots, ea, ea.clone(), init_mask.clone(), self._presence_logits_f32(base_slots))
+                return SlotAttentionOutput(base_slots, ea, ea.clone(), init_mask.clone(), self._presence_logits_f32(base_slots), ea.clone())
             zs = h_surf.new_zeros((bsz, self.num_slots, self.d_model), dtype=out_dtype)
-            return SlotAttentionOutput(zs, ea, ea.clone(), torch.zeros((bsz, self.num_slots), device=device, dtype=torch.bool), self._presence_logits_f32(zs))
+            return SlotAttentionOutput(zs, ea, ea.clone(), torch.zeros((bsz, self.num_slots), device=device, dtype=torch.bool), self._presence_logits_f32(zs), ea.clone())
 
         has_any = valid.any(dim=-1) if valid is not None else torch.ones((bsz,), device=device, dtype=torch.bool)
         h_norm = self.norm_inputs(zero_masked(h_surf, valid))
@@ -252,7 +254,7 @@ class SlotAttentionExtractor(nn.Module):
         valid_f32 = valid.unsqueeze(-1).float() if valid is not None else None
         explicit_f32 = explicit.unsqueeze(1).float() if explicit is not None else None
         in_ac, gru_dt = torch.is_autocast_enabled(device.type), self.gru.weight_ih.dtype
-        attn = attn_norm = torch.empty((bsz, seq_len, self.num_slots), device=device, dtype=torch.float32)
+        attn = attn_norm = logits = torch.empty((bsz, seq_len, self.num_slots), device=device, dtype=torch.float32)
         slot_mass = torch.empty((bsz, 1, self.num_slots), device=device, dtype=torch.float32)
         for _ in range(iters):
             q = self.w_q(self.norm_slots(slots))
@@ -286,7 +288,7 @@ class SlotAttentionExtractor(nn.Module):
         if base_slots is not None and init_mask is not None:
             slots = torch.where(has_any[:, None, None], slots, base_slots)
             out_mask = torch.where(has_any[:, None], out_mask, init_mask)
-        return SlotAttentionOutput(slots, attn, attn_norm, out_mask, self._presence_logits_f32(slots))
+        return SlotAttentionOutput(slots, attn, attn_norm, out_mask, self._presence_logits_f32(slots), logits)
 
 
 class SoftSurfacePrelude(nn.Module):
@@ -376,7 +378,7 @@ class SoftSurfacePrelude(nn.Module):
                 valid = as_bool_mask(surf_mask, (bsz_g, 0), init_slots.device, "surf_mask")
                 slot_out = self.slot_extractor(h_surf, valid, num_iters=num_slot_iters, stochastic_init=stochastic_slots, node_mask=node_mask, active_mass_threshold=active_mass_threshold, init_slots=init_slots)
                 edge_logits = self.predict_edge_logits(slot_out.slots, slot_out.node_mask) if compute_edge_logits else None
-                return PreludeOutput(h_surf, slot_out.slots, slot_out.attn, slot_out.attn_norm, slot_out.node_mask, slot_out.slot_presence_logits, edge_logits)
+                return PreludeOutput(h_surf, slot_out.slots, slot_out.attn, slot_out.attn_norm, slot_out.node_mask, slot_out.slot_presence_logits, edge_logits, slot_out.attn_logits)
             valid = as_bool_mask(surf_mask, (int(ref.shape[0]), int(ref.shape[1])), ref.device, "surf_mask")
             parts: list[torch.Tensor] = []
             if byte_embeds is not None:
@@ -403,7 +405,7 @@ class SoftSurfacePrelude(nn.Module):
         h_surf = self.surface_encoder(fused, valid)
         slot_out = self.slot_extractor(h_surf, valid, num_iters=num_slot_iters, stochastic_init=stochastic_slots, node_mask=node_mask, active_mass_threshold=active_mass_threshold, init_slots=init_slots)
         edge_logits = self.predict_edge_logits(slot_out.slots, slot_out.node_mask) if compute_edge_logits else None
-        return PreludeOutput(h_surf, slot_out.slots, slot_out.attn, slot_out.attn_norm, slot_out.node_mask, slot_out.slot_presence_logits, edge_logits)
+        return PreludeOutput(h_surf, slot_out.slots, slot_out.attn, slot_out.attn_norm, slot_out.node_mask, slot_out.slot_presence_logits, edge_logits, slot_out.attn_logits)
 
 
 __all__ = ["PreludeOutput", "SlotAttentionExtractor", "SlotAttentionOutput", "SoftSurfacePrelude", "SurfaceAttention", "SurfaceComprehensionEncoder", "SurfaceEncoderLayer"]
