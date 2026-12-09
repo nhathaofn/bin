@@ -7,6 +7,7 @@ import gc
 import json
 import math
 import pathlib
+import random
 import weakref
 from collections import Counter
 
@@ -988,3 +989,209 @@ def test_wave2_cbp_ema_sync_use_ema_rollback_and_ln12() -> None:
     assert torch.equal(frozen_p, frozen_before)
     assert torch.equal(skip_mod_p, skip_mod_before)
     assert torch.equal(marked_p, marked_before)
+
+
+_SLEEP_PICKLE_FIRED: list[str] = []
+
+
+def _record_sleep_pickle(tag: str) -> dict[str, torch.Tensor]:
+    _SLEEP_PICKLE_FIRED.append(tag)
+    return {"weight": torch.zeros((2, 4))}
+
+
+class _EvilSleepPicklePayload:
+    def __reduce__(self):
+        return (_record_sleep_pickle, ("sleep_pwned",))
+
+
+def test_ts03_sleep_trainer_load_checkpoint_blocks_unsafe_pickle(tmp_path: pathlib.Path) -> None:
+    """TS-03: SleepTrainer.load_checkpoint blocks pickle __reduce__ side effects & enforces strict bool flag."""
+    cfg = _cfg("bin-nano", "M1")
+    model = nn.Linear(4, 2)
+    evil_pt = tmp_path / "evil_sleep.pt"
+    torch.save({"model": model.state_dict(), "evil": _EvilSleepPicklePayload()}, evil_pt)
+    _SLEEP_PICKLE_FIRED.clear()
+    try:
+        with L.SleepTrainer(model, cfg, device="cpu", enable_ema=False, enable_cbp=False, total_steps=4) as trainer:
+            with pytest.raises(ValueError, match="weights_only=True"):
+                trainer.load_checkpoint(evil_pt)
+            with pytest.raises(ValueError, match="weights_only=True"):
+                trainer.load_checkpoint(evil_pt, allow_unsafe_pickle=False)
+            for bad_flag in (1, 0, "true", None, [True]):
+                with pytest.raises(TypeError, match="allow_unsafe_pickle must be a bool"):
+                    trainer.load_checkpoint(evil_pt, allow_unsafe_pickle=bad_flag)  # type: ignore[arg-type]
+        assert _SLEEP_PICKLE_FIRED == []
+    finally:
+        _SLEEP_PICKLE_FIRED.clear()
+
+
+def test_ts08_simpo_closed_form_asymmetric_mask_and_grad() -> None:
+    """TS-08: closed-form SimPO value (margin outside beta), asymmetric masks & exact finite gradients."""
+    beta, margin = 2.0, 0.5
+    chosen_raw = torch.tensor(
+        [
+            [-0.4, -0.8, 99.0, float("nan"), -50.0, float("nan")],
+            [-0.2, -0.6, -1.0, float("nan"), 42.0, -77.0],
+        ],
+        dtype=torch.float32,
+    )
+    rejected_raw = torch.tensor(
+        [
+            [-1.2, -1.6, -1.4, -1.8, -2.0, float("nan")],
+            [-0.9, -1.1, -1.5, -1.7, float("nan"), 88.0],
+        ],
+        dtype=torch.float32,
+    )
+    c_mask = torch.tensor(
+        [
+            [True, True, False, False, False, False],
+            [True, True, True, False, False, False],
+        ],
+        dtype=torch.bool,
+    )
+    r_mask = torch.tensor(
+        [
+            [True, True, True, True, True, False],
+            [True, True, True, True, False, False],
+        ],
+        dtype=torch.bool,
+    )
+    chosen = chosen_raw.clone().requires_grad_(True)
+    rejected = rejected_raw.clone().requires_grad_(True)
+    out = L.simpo_loss(chosen, rejected, chosen_mask=c_mask, rejected_mask=r_mask, beta=beta, margin=margin)
+
+    # Analytical row means: chosen = [-0.6, -0.6], rejected = [-1.6, -1.3].
+    mean_w = torch.tensor([-0.6, -0.6], dtype=torch.float32)
+    mean_l = torch.tensor([-1.6, -1.3], dtype=torch.float32)
+    expected = -F.logsigmoid(beta * (mean_w - mean_l) - margin).mean()
+    wrong_margin_inside = -F.logsigmoid(beta * (mean_w - mean_l - margin)).mean()
+    assert torch.allclose(out.loss, expected, atol=1e-6, rtol=1e-6)
+    assert not torch.allclose(out.loss, wrong_margin_inside, atol=1e-2)
+    assert torch.allclose(out.chosen_rewards, beta * mean_w, atol=1e-6)
+    assert torch.allclose(out.rejected_rewards, beta * mean_l, atol=1e-6)
+    assert torch.allclose(out.margins, beta * (mean_w - mean_l), atol=1e-6)
+    assert out.preference_acc == 1.0
+
+    out.loss.backward()
+    assert chosen.grad is not None and rejected.grad is not None
+    assert torch.isfinite(chosen.grad).all() and torch.isfinite(rejected.grad).all()
+    assert (chosen.grad[~c_mask] == 0.0).all() and (rejected.grad[~r_mask] == 0.0).all()
+    assert (chosen.grad[c_mask] < 0.0).all() and (rejected.grad[r_mask] > 0.0).all()
+    # Exact analytical derivative: dL/dx_{b,t} = -(1/B) * sigmoid(margin - beta * (mw_b - ml_b)) * (beta / len_b).
+    d_diff = -torch.sigmoid(margin - beta * (mean_w - mean_l)) / 2.0
+    for row_i, (cw_len, rl_len) in enumerate(((2.0, 5.0), (3.0, 4.0))):
+        exp_cg = float((d_diff[row_i] * beta / cw_len).item())
+        exp_rg = float((-d_diff[row_i] * beta / rl_len).item())
+        assert torch.allclose(chosen.grad[row_i, c_mask[row_i]], torch.full((int(cw_len),), exp_cg), atol=1e-6)
+        assert torch.allclose(rejected.grad[row_i, r_mask[row_i]], torch.full((int(rl_len),), exp_rg), atol=1e-6)
+
+    # Verify closed-form DPO scalar formula with finite non-zero policy grads and detached refs.
+    pw = torch.tensor([-0.3, -0.5], dtype=torch.float32, requires_grad=True)
+    pl = torch.tensor([-1.4, -0.9], dtype=torch.float32, requires_grad=True)
+    rw = torch.tensor([-0.6, -0.4], dtype=torch.float32, requires_grad=True)
+    rl = torch.tensor([-1.2, -1.0], dtype=torch.float32, requires_grad=True)
+    dpo = L.dpo_loss(pw, pl, rw, rl, beta=0.2)
+    exp_dpo = -F.logsigmoid(0.2 * ((pw.detach() - rw.detach()) - (pl.detach() - rl.detach()))).mean()
+    assert torch.allclose(dpo.loss, exp_dpo, atol=1e-6)
+    dpo.loss.backward()
+    assert rw.grad is None and rl.grad is None
+    assert pw.grad is not None and pl.grad is not None
+    assert torch.isfinite(pw.grad).all() and (pw.grad.abs() > 0.0).all()
+    assert torch.isfinite(pl.grad).all() and (pl.grad.abs() > 0.0).all()
+
+
+def test_ts09_sleep_trainer_checkpoint_resume_next_step_equivalence(tmp_path: pathlib.Path) -> None:
+    """TS-09: save -> reload in a fresh SleepTrainer matches uninterrupted next-step params, moments, RNG & loss."""
+    from tests.conftest import make_base_model_config
+
+    py_state, np_state, th_state = random.getstate(), np.random.get_state(), torch.get_rng_state()
+    try:
+        raw_cfg = make_base_model_config()
+        cfg = resolve_effective_config(
+            raw_cfg, cuda_available=False, profile_override="cpu-debug", preset_override="bin-nano", variant_override="M1",
+        )
+        batch = _make_batch(cfg, bsz=2, seq_len=4, seed=309, device="cpu")
+        random.seed(309)
+        np.random.seed(309)
+        torch.manual_seed(309)
+        m_cont = BinCoreModel(cfg).train()
+
+        def _make_loss_fn(log: list[tuple[float, float, float]]):
+            def _loss_fn(m: BinCoreModel, b: dict[str, torch.Tensor]) -> torch.Tensor:
+                r_py = random.random()
+                r_np = float(np.random.rand())
+                r_th = float(torch.rand(()).item())
+                log.append((r_py, r_np, r_th))
+                scale = 1.0 + 0.05 * (r_py + r_np + r_th)
+                out = _fwd(m, b, fixed_steps=2, enable_halting=False)
+                return scale * (out.intent_logits.pow(2).mean() + out.node_kind_logits.pow(2).mean())
+            return _loss_fn
+
+        draws_cont: list[tuple[float, float, float]] = []
+        draws_res: list[tuple[float, float, float]] = []
+        ckpt_path = tmp_path / "step3.pt"
+        with L.SleepTrainer(m_cont, cfg, device="cpu", enable_ema=True, enable_cbp=True, total_steps=10) as tr_cont:
+            for _ in range(3):
+                tr_cont.train_step(batch, loss_fn=_make_loss_fn(draws_cont))
+            tr_cont.save_checkpoint(ckpt_path)
+            assert tr_cont.ema is not None and tr_cont.cbp is not None
+            snap_model = {k: v.detach().cpu().clone() for k, v in m_cont.state_dict().items()}
+            snap_ema = {k: v.detach().cpu().clone() for k, v in tr_cont.ema.shadow.items()}
+            snap_opt = {
+                k: {sk: (sv.detach().cpu().clone() if isinstance(sv, torch.Tensor) else sv) for sk, sv in sd.items()}
+                for k, sd in tr_cont.optimizer.state_dict()["state"].items()
+            }
+            snap_lrs = [float(g["lr"]) for g in tr_cont.optimizer.param_groups]
+            snap_sched = tr_cont.scheduler.state_dict()
+            snap_cbp = {k: v.detach().cpu().clone() for k, v in tr_cont.cbp.get_ages().items()}
+
+            draws_cont.clear()
+            m4_cont = tr_cont.train_step(batch, loss_fn=_make_loss_fn(draws_cont))
+            post_model_cont = {k: v.detach().cpu().clone() for k, v in m_cont.state_dict().items()}
+            post_ema_cont = {k: v.detach().cpu().clone() for k, v in tr_cont.ema.shadow.items()}
+            post_opt_cont = {
+                k: {sk: (sv.detach().cpu().clone() if isinstance(sv, torch.Tensor) else sv) for sk, sv in sd.items()}
+                for k, sd in tr_cont.optimizer.state_dict()["state"].items()
+            }
+
+        # Scrub RNG states and initialize a distinct model/trainer before restoring.
+        random.seed(9991)
+        np.random.seed(9991)
+        torch.manual_seed(9992)
+        m_res = BinCoreModel(cfg).train()
+        with L.SleepTrainer(m_res, cfg, device="cpu", enable_ema=True, enable_cbp=True, total_steps=10) as tr_res:
+            cs = tr_res.load_checkpoint(ckpt_path)
+            assert cs.global_step == 3 and tr_res.global_step == 3
+            assert tr_res.ema is not None and tr_res.cbp is not None
+            assert all(torch.equal(v.cpu(), snap_model[k]) for k, v in m_res.state_dict().items())
+            assert all(torch.equal(v.cpu(), snap_ema[k]) for k, v in tr_res.ema.shadow.items())
+            assert [float(g["lr"]) for g in tr_res.optimizer.param_groups] == pytest.approx(snap_lrs)
+            assert tr_res.scheduler.state_dict() == snap_sched
+            assert all(torch.equal(v.cpu(), snap_cbp[k]) for k, v in tr_res.cbp.get_ages().items())
+            res_opt = tr_res.optimizer.state_dict()["state"]
+            assert set(res_opt) == set(snap_opt)
+            for k, sd in snap_opt.items():
+                for sk, sv in sd.items():
+                    if isinstance(sv, torch.Tensor):
+                        assert torch.equal(res_opt[k][sk].cpu(), sv), (k, sk)
+                    else:
+                        assert res_opt[k][sk] == sv, (k, sk)
+
+            m4_res = tr_res.train_step(batch, loss_fn=_make_loss_fn(draws_res))
+            assert draws_res == draws_cont
+            assert math.isclose(m4_res.total_loss, m4_cont.total_loss, rel_tol=1e-6, abs_tol=1e-6)
+            for k, ref_t in post_model_cont.items():
+                assert torch.allclose(m_res.state_dict()[k].cpu(), ref_t, atol=1e-6, rtol=1e-5), k
+            for k, ref_t in post_ema_cont.items():
+                assert torch.allclose(tr_res.ema.shadow[k].cpu(), ref_t, atol=1e-6, rtol=1e-5), k
+            post_opt_res = tr_res.optimizer.state_dict()["state"]
+            for k, sd in post_opt_cont.items():
+                for sk, sv in sd.items():
+                    if isinstance(sv, torch.Tensor):
+                        assert torch.allclose(post_opt_res[k][sk].cpu(), sv, atol=1e-6, rtol=1e-5), (k, sk)
+                    else:
+                        assert post_opt_res[k][sk] == sv, (k, sk)
+    finally:
+        random.setstate(py_state)
+        np.random.set_state(np_state)
+        torch.set_rng_state(th_state)

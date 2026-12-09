@@ -50,12 +50,15 @@ from scripts._chat_commands import (  # noqa: E402
     render_trace,
 )
 from scripts._common import (  # noqa: E402
+    SUPPORTED_ABLATIONS,
     LoadedCheckpoint,
     apply_mup_logit_scale,
+    check_checkpoint_config_compat,
     ensure_repo_root,
     extract_mup_settings,
     extract_verifier_temperature,
     load_unified_checkpoint,
+    normalize_verifier_temperature,
     parse_pack_args,
     resolve_cli_config,
 )
@@ -181,6 +184,7 @@ class ChatSession:
         variant: str | None = None,
         profile: str | None = None,
         device: str = "auto",
+        ablations: Sequence[str] | str | None = None,
         trace: bool = False,
         packs: Sequence[str | pathlib.Path] = (),
         session_id: str = "default",
@@ -194,7 +198,7 @@ class ChatSession:
         self.console = console if console is not None else Console(highlight=False)
         resolved = resolve_cli_config(
             preset=preset, variant=variant, profile=profile, device=device,
-            seed=seed, use_local_override=True, repo_root=self.repo_root,
+            seed=seed, ablations=ablations, use_local_override=True, repo_root=self.repo_root,
         )
         self.paths_config: PathsConfig = resolved.paths
         self.model_config: ModelConfig = resolved.model_config
@@ -223,7 +227,9 @@ class ChatSession:
         self._session_row_exists = False
         self._saved_on_exit = False
         self.conformal_q_hat: float | None = None
+        self.intent_q_hat: float | None = None
         self.verifier_temperature: tuple[float, float, float] | None = None
+        self.calibration_stale: bool = False
         self.raw_model_state: dict[str, torch.Tensor] | None = None
         self.ema_state_dict: dict[str, Any] | None = None
         self.weights_source: str = "raw/init"
@@ -298,29 +304,39 @@ class ChatSession:
         )
 
     def _load_bundle_state_dict(self, model: BinCoreModel, raw_sd: Mapping[str, Any], label_name: str, manifest: Mapping[str, Any] | None) -> None:
-        validated = _validate_state_dict_for_model(model, raw_sd)
         use_mup: bool | None = None
         d_base: int | None = None
         ver_temp: tuple[float, float, float] | None = None
+        qf: float | None = None
+        iqf: float | None = None
+        train_errs: list[str] = []
         if isinstance(manifest, Mapping):
             cfg_r = dict(manifest["config_resolved"]) if isinstance(manifest.get("config_resolved"), Mapping) else None
+            model_errs, train_errs = check_checkpoint_config_compat(cfg_r, self.cfg, context="Bundle")
+            if model_errs:
+                raise ValueError(model_errs[0])
             probe_ckpt = LoadedCheckpoint(label_name, {}, config_resolved=cfg_r, metadata={"manifest": dict(manifest)})
             use_mup, d_base = extract_mup_settings(probe_ckpt)
             ver_temp = extract_verifier_temperature(probe_ckpt)
+            with contextlib.suppress(TypeError, ValueError):
+                qf = _parse_finite_q_hat(manifest.get("conformal_q_hat"))
+            with contextlib.suppress(TypeError, ValueError):
+                iqf = _parse_finite_q_hat(manifest.get("intent_q_hat"))
+        validated = _validate_state_dict_for_model(model, raw_sd)
         model.load_state_dict(validated, strict=True)
-        if use_mup is not None:
-            apply_mup_logit_scale(model, use_mup=use_mup, d_base=(128 if d_base is None else d_base))
+        apply_mup_logit_scale(model, use_mup=(bool(use_mup) if use_mup is not None else False), d_base=(128 if d_base is None else d_base), d_model=self.cfg.preset.d_model)
         model.to(self.device)
+        for msg in train_errs:
+            self.console.print(Text(f"Warning: {msg}", style="yellow"))
         w_src = str((manifest or {}).get("weights_source") or "model")
         self.checkpoint_source = f"{label_name} ({w_src})"
         self.raw_model_state = {k: v.detach().cpu().clone() for k, v in validated.items()}
         self.ema_state_dict = None
         self.weights_source = "ema (bundle)" if w_src == "ema" else "model"
         self.verifier_temperature = ver_temp
-        if isinstance(manifest, Mapping):
-            with contextlib.suppress(TypeError, ValueError):
-                if (qf := _parse_finite_q_hat(manifest.get("conformal_q_hat"))) is not None:
-                    self.conformal_q_hat = qf
+        self.conformal_q_hat = qf
+        self.intent_q_hat = iqf
+        self.calibration_stale = False
 
     def _apply_checkpoint(self, model: BinCoreModel, ckpt_path: pathlib.Path) -> None:
         if ckpt_path.is_file() and ckpt_path.suffix.lower() == ".binpkg":
@@ -330,22 +346,33 @@ class ChatSession:
             return
         prefer_ema = bool(self.cfg.training.ema.enabled and self.cfg.training.ema.eval_use_ema)
         loaded = load_unified_checkpoint(ckpt_path, prefer_ema=prefer_ema, map_location="cpu", dir_order=_CKPT_DIR_ORDER)
+        model_errs, train_errs = check_checkpoint_config_compat(loaded.config_resolved, self.cfg, context="Checkpoint")
+        if model_errs:
+            raise ValueError(model_errs[0])
         validated = _validate_state_dict_for_model(model, loaded.selected_state_dict)
+        validated_raw = validated if loaded.model_state_dict is loaded.selected_state_dict else _validate_state_dict_for_model(model, loaded.model_state_dict)
         use_mup, d_base = extract_mup_settings(loaded)
         ver_temp = extract_verifier_temperature(loaded)
+        qf: float | None = None
+        iqf: float | None = None
+        with contextlib.suppress(TypeError, ValueError):
+            qf = _parse_finite_q_hat(loaded.conformal_q_hat)
+        with contextlib.suppress(TypeError, ValueError):
+            iqf = _parse_finite_q_hat(loaded.intent_q_hat)
         model.load_state_dict(validated, strict=True)
-        if use_mup is not None:
-            apply_mup_logit_scale(model, use_mup=use_mup, d_base=(128 if d_base is None else d_base))
+        apply_mup_logit_scale(model, use_mup=(bool(use_mup) if use_mup is not None else False), d_base=(128 if d_base is None else d_base), d_model=self.cfg.preset.d_model)
         model.to(self.device)
+        for msg in train_errs:
+            self.console.print(Text(f"Warning: {msg}", style="yellow"))
         is_bundle = pathlib.Path(loaded.path).suffix.lower() == ".binpkg"
         self.checkpoint_source = f"{pathlib.Path(loaded.path).name} ({loaded.weights_source})"
-        self.raw_model_state = {k: v.detach().cpu().clone() for k, v in loaded.model_state_dict.items()}
+        self.raw_model_state = {k: v.detach().cpu().clone() for k, v in validated_raw.items()}
         self.ema_state_dict = dict(loaded.ema_meta) if loaded.ema_meta is not None else None
         self.weights_source = "ema (bundle)" if (is_bundle and loaded.weights_source == "ema") else str(loaded.weights_source)
         self.verifier_temperature = ver_temp
-        with contextlib.suppress(TypeError, ValueError):
-            if (qf := _parse_finite_q_hat(loaded.conformal_q_hat)) is not None:
-                self.conformal_q_hat = qf
+        self.conformal_q_hat = qf
+        self.intent_q_hat = iqf
+        self.calibration_stale = False
 
     def _apply_bundle_weights(self, model: BinCoreModel, weights_path: pathlib.Path, manifest: Mapping[str, Any] | None) -> None:
         """Strictly load pure-tensor ``.binpkg`` weights with ``weights_only=True`` and zero partial mutation."""
@@ -410,9 +437,13 @@ class ChatSession:
         meta = dict(existing["metadata"]) if (existing and isinstance(existing.get("metadata"), Mapping)) else {}
         meta.update({
             "preset": self.cfg.preset_name, "variant": self.cfg.variant_name,
+            "checkpoint_source": self.checkpoint_source,
             "n_heads": int(self.cfg.preset.n_heads), "d_head": int(self.cfg.preset.d_head),
             "state_snapshot_dtype": sd, "turn_count": int(self.turn_count),
-            "conformal_q_hat": self.conformal_q_hat, "_replay_ema_surprise": self.replay.ema_surprise,
+            "conformal_q_hat": self.conformal_q_hat,
+            "intent_q_hat": self.intent_q_hat,
+            "verifier_temperature": (list(self.verifier_temperature) if self.verifier_temperature is not None else None),
+            "_replay_ema_surprise": self.replay.ema_surprise,
         })
         blob: bytes | None = None
         if self.brain.model.use_delta_state:
@@ -438,16 +469,33 @@ class ChatSession:
             self.active_lang = Lang[ln]
         meta = row.get("metadata") if isinstance(row.get("metadata"), Mapping) else {}
         self.turn_count = int(meta.get("turn_count", 0) or 0)
-        rq = meta.get("conformal_q_hat")
-        if self.conformal_q_hat is None and rq is not None:
-            try:
-                qf = _parse_finite_q_hat(rq)
-            except (TypeError, ValueError):
-                qf = None
-            if qf is not None:
-                self.conformal_q_hat = self.brain.conformal_q_hat = qf
+        rq, riq, rvt = meta.get("conformal_q_hat"), meta.get("intent_q_hat"), meta.get("verifier_temperature")
+        same_ckpt = (
+            meta.get("preset") == self.cfg.preset_name
+            and meta.get("variant") == self.cfg.variant_name
+            and meta.get("checkpoint_source") == self.checkpoint_source
+        )
+        if self.conformal_q_hat is None and self.intent_q_hat is None and self.verifier_temperature is None and any(v is not None for v in (rq, riq, rvt)):
+            if not same_ckpt:
+                self.console.print(Text(
+                    f"Warning: ignoring stale calibration for `{self.session_id}` "
+                    f"(saved {meta.get('preset')}/{meta.get('variant')}@{meta.get('checkpoint_source')!r} "
+                    f"vs current {self.cfg.preset_name}/{self.cfg.variant_name}@{self.checkpoint_source!r}).",
+                    style="yellow",
+                ))
             else:
-                self.console.print(Text(f"Warning: ignoring invalid conformal_q_hat={rq!r} for `{self.session_id}`.", style="yellow"))
+                try:
+                    qf = _parse_finite_q_hat(rq)
+                    iqf = _parse_finite_q_hat(riq)
+                    if (rq is not None and qf is None) or (riq is not None and iqf is None):
+                        raise ValueError("non-finite conformal threshold")
+                    vt = normalize_verifier_temperature(rvt)
+                except (TypeError, ValueError):
+                    self.console.print(Text(f"Warning: ignoring invalid saved calibration metadata for `{self.session_id}`.", style="yellow"))
+                else:
+                    self.conformal_q_hat = self.brain.conformal_q_hat = qf
+                    self.intent_q_hat = iqf
+                    self.verifier_temperature = self.brain.verifier_temperature = vt
         self.replay.load_ema_surprise(session_id=self.session_id)
 
         blob = row.get("state_blob")
@@ -548,6 +596,7 @@ class ChatSession:
                     self._apply_bundle_weights(self.brain.model, cand, manifest)
                     self.brain.conformal_q_hat = self.conformal_q_hat
                     self.brain.verifier_temperature = self.verifier_temperature
+                    self.save_session_state()
                     w_note = f"reloaded `{cand.name}`"
                 except Exception as exc:
                     w_note = f"skipped incompatible weights `{cand.name}` ({exc})"
@@ -577,7 +626,7 @@ class ChatSession:
             assert out is not None and pred_graph is not None
 
             pk, pc, pg = trace.get("p_known"), trace.get("p_consistent"), trace.get("p_grounded")
-            if pk is not None and self.conformal_q_hat is not None:
+            if pk is not None and not isinstance(pk, bool) and math.isfinite(float(pk)) and self.conformal_q_hat is not None:
                 cset = conformal_predict_set([1.0 - float(pk), float(pk)], self.conformal_q_hat)
                 trace["conformal_raw_mask"] = [bool(cset.mask[0].item()), bool(cset.mask[1].item())]
             if pk is not None and pc is not None and pg is not None:
@@ -593,12 +642,18 @@ class ChatSession:
             trace["verifier_temperature"] = list(self.verifier_temperature) if self.verifier_temperature is not None else None
 
             nt = len(analysis.tokens) if analysis is not None else 0
-            trace["epistemic_action"] = decide_epistemic_action(
+            ep_act = decide_epistemic_action(
                 F.softmax(out.intent_logits[0].detach().float(), dim=-1),
                 oov_ratio=(len(trace.get("oov_tokens") or ()) / float(nt)) if nt else 0.0,
                 retrieval_hops_used=int(trace.get("retrieval_hops", 0)),
                 max_hops=int(self.cfg.memory.retrieval.active_max_hops),
             )
+            v_dec = trace.get("verifier_decision")
+            if v_dec == "abstain":
+                ep_act = "abstain"
+            elif v_dec == "clarify" and ep_act == "answer":
+                ep_act = "clarify"
+            trace["epistemic_action"] = ep_act
             sel_cid = trace.get("selected_construction_id")
             tgt_lang = pred_graph.target_lang if pred_graph.target_lang in (Lang.EN, Lang.VI) else lang
             if sel_cid is not None and (rows := self.store.get_constructions(lang=tgt_lang.name, intent=pred_graph.intent.name, status=("SEED", "VERIFIED"))):
@@ -627,8 +682,10 @@ class ChatSession:
             action = self.brain.act()
             abstain_txt = "Tôi chưa biết." if lang == Lang.VI else "I don't know."
             if int(trace.get("conformal_set_size", 0)) == 0 and self.brain.model.use_verifier_head:
+                trace["epistemic_action"] = "abstain"
                 action = Action(text_out=abstain_txt, lang=lang, domain=Domain.NL, graph=BinGraph(Domain.NL, Intent.ABSTAIN, (), (), target_lang=lang, source_lang=lang), abstain=True, trace=trace)
             elif not action.text_out.strip():
+                trace["epistemic_action"] = "abstain"
                 trace["realization_fallback"] = "unrealizable_decoded_graph->abstain"
                 action = Action(text_out=abstain_txt, lang=lang, domain=Domain.NL, graph=action.graph, abstain=True, trace=trace)
 
@@ -639,16 +696,25 @@ class ChatSession:
             ol = action.lang.name if action.lang in (Lang.EN, Lang.VI) else lang.name
             self.store.append_working_turn(self.session_id, "assistant", ol, action.text_out, turn_graph=action.graph.to_dict() if action.graph else {}, tick=self.tick)
             ep_id = self.store.add_episode(lang.name, text_nfc, output_text=action.text_out, session_id=self.session_id, tick=self.tick, trace=trace)
-            t_logits = {"intent": out.intent_logits[0].detach().cpu().float().clone()}
+            il_cpu = out.intent_logits[0].detach().cpu().float().clone()
+            t_logits: dict[str, torch.Tensor] = {"intent": il_cpu} if bool(torch.isfinite(il_cpu).all().item()) else {}
             if out.verifier_logits is not None:
-                t_logits["verifier"] = out.verifier_logits[0].detach().cpu().float().clone()
+                vl_cpu = out.verifier_logits[0].detach().cpu().float().clone()
+                if bool(torch.isfinite(vl_cpu).all().item()):
+                    t_logits["verifier"] = vl_cpu
+            def _fin_or(val: Any, default: float) -> float:
+                if val is None or isinstance(val, bool):
+                    return default
+                fv = float(val)
+                return fv if math.isfinite(fv) else default
+
             self.replay.record_wake_item(
                 {"input_text": text_nfc, "output_text": action.text_out, "lang": lang.name, "pred_graph": pred_graph.to_dict()},
                 bucket="new", episode_id=ep_id, created_tick=self.tick,
-                p_known=float(pk) if pk is not None else 0.5,
-                p_consistent=float(trace["p_consistent"]) if trace.get("p_consistent") is not None else 0.5,
-                delta_error_ratio=float(trace["surprise_delta"]) if trace.get("surprise_delta") is not None else 0.0,
-                teacher_logits=t_logits,
+                p_known=(0.5 if pk is None else _fin_or(pk, 0.0)),
+                p_consistent=_fin_or(trace.get("p_consistent"), 0.5),
+                delta_error_ratio=_fin_or(trace.get("surprise_delta"), 0.0),
+                teacher_logits=(t_logits or None),
             )
 
         self.last_user_text, self.last_assistant_text, self.last_episode_id = text_nfc, action.text_out, ep_id
@@ -715,6 +781,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--variant", type=str, default=None, choices=("B0", "B1", "B2", "M1"), help="Model variant.")
     p.add_argument("--profile", type=str, default=None, help="Hardware profile override.")
     p.add_argument("--device", type=str, default="auto", help="Execution device (auto|cpu|cuda|cuda:<idx>).")
+    p.add_argument("--ablation", action="append", default=None, help=f"Ablation flag (repeatable/comma-separated): {', '.join(SUPPORTED_ABLATIONS)}.")
     p.add_argument("--trace", action="store_true", help="Enable live /trace display after each Wake turn.")
     p.add_argument("--pack", action="append", default=[], help="Read-only .db Knowledge Pack (repeatable or comma-separated).")
     p.add_argument("--session-id", type=str, default="default", help="Session ID for S_t snapshot persistence.")
@@ -736,7 +803,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         session = ChatSession(
             db_dir=args.db_dir, checkpoint=args.checkpoint, preset=args.preset, variant=args.variant,
-            profile=args.profile, device=args.device, trace=bool(args.trace),
+            profile=args.profile, device=args.device, ablations=args.ablation, trace=bool(args.trace),
             packs=args.pack, session_id=args.session_id, seed=args.seed,
             auto_seed=not bool(args.no_seed), seed_dir=args.seed_dir, console=console,
         )

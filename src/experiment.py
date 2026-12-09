@@ -145,9 +145,9 @@ def configure_torch_runtime(effective_cfg: EffectiveConfig) -> dict[str, Any]:
     torch.manual_seed(rt.seed)
     if effective_cfg.device_type == "cuda" and torch.cuda.is_available():
         torch.cuda.manual_seed_all(rt.seed)
+        torch.set_float32_matmul_precision(rt.matmul_precision)
         torch.backends.cuda.matmul.allow_tf32 = rt.allow_tf32
         torch.backends.cudnn.allow_tf32 = rt.allow_tf32
-        torch.set_float32_matmul_precision(rt.matmul_precision)
     if rt.deterministic:
         torch.use_deterministic_algorithms(True, warn_only=True)
 

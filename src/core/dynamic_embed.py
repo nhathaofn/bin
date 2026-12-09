@@ -36,6 +36,31 @@ def _is_rej(row: dict[str, Any] | None) -> bool:
     return row is not None and str(row.get("status", "SEED")).upper() == "REJECTED"
 
 
+def _is_inactive(row: dict[str, Any] | None) -> bool:
+    return row is not None and str(row.get("status", "SEED")).upper() not in {"SEED", "VERIFIED"}
+
+
+def _get_concept_status_aware(
+    store: Any,
+    concept_id: str,
+    cache: dict[str, dict[str, Any] | None],
+) -> dict[str, Any] | None:
+    """Resolve `concept_id` honoring `main` `REJECTED` tombstones without shadowing packs via `CANDIDATE`."""
+    if concept_id in cache:
+        return cache[concept_id]
+    try:
+        # Active or REJECTED in main-first order (so main REJECTED overrides RO packs,
+        # while main CANDIDATE does not shadow an active RO-pack entry).
+        row = store.get_concept(concept_id, include_candidates=False, include_rejected=True)
+        if row is None:
+            # Distinguish CANDIDATE-only concepts (blocked from inheriting edges) from absent IDs.
+            row = store.get_concept(concept_id, include_candidates=True, include_rejected=False)
+    except TypeError:
+        row = cached_get_concept(store, concept_id)
+    cache[concept_id] = row
+    return row
+
+
 def _unpack_embed_ro(blob: Any, store: Any, dim: int) -> tuple[np.ndarray, bool] | None:
     if blob is None:
         vec = np.zeros((dim,), dtype=np.float32)
@@ -245,9 +270,10 @@ class DynamicConceptEncoder(nn.Module):
             if cmap is not None and ckey in cmap:
                 h = cmap[ckey]
                 return {**h, "onto_stored_vecs": dict(h["onto_stored_vecs"]), "prop_stored_vecs": dict(h["prop_stored_vecs"])}
-            root = cached_get_concept(store, concept_id)
-            root_rej = _is_rej(root)
-            root_ok = root is not None and not root_rej
+            row_cache: dict[str, dict[str, Any] | None] = {}
+            root = _get_concept_status_aware(store, concept_id, row_cache)
+            root_inactive = _is_inactive(root)
+            root_ok = root is not None and not root_inactive
             onto_type = str(root["onto_type"]).strip().upper() if (root_ok and root and root.get("onto_type")) else None
             unpacked = _unpack_embed_ro(root.get("embed") if (root_ok and root) else None, store, self.concept_vec_dim)
             if unpacked is None:
@@ -256,20 +282,20 @@ class DynamicConceptEncoder(nn.Module):
             else:
                 id_vec, has_id = unpacked
             ancestors, properties, props_seen = [], [], set()
-            if not root_rej:
+            if not root_inactive:
                 neg_props: set[str] = set()
                 neg_ancestors: set[str] = set()
                 visited, queue = {concept_id}, deque([(concept_id, 0)])
                 while queue:
                     cur, depth = queue.popleft()
-                    row = root if cur == concept_id else cached_get_concept(store, cur)
-                    ok = row is not None and not _is_rej(row)
+                    row = root if cur == concept_id else _get_concept_status_aware(store, cur, row_cache)
+                    ok = row is not None and not _is_inactive(row)
                     neg_props.update(_rel_dsts(store, cur, _G.EdgeType.HAS_PROP.name, include_rels=False, sign=-1))
                     c_props = _rel_dsts(store, cur, _G.EdgeType.HAS_PROP.name, sign=1)
                     if ok and row:
                         c_props.update(p for p in (row.get("default_props") or ()) if isinstance(p, str) and p)
                     for p in sorted(c_props - neg_props - props_seen):
-                        if not _is_rej(cached_get_concept(store, p)):
+                        if not _is_inactive(_get_concept_status_aware(store, p, row_cache)):
                             props_seen.add(p)
                             properties.append(p)
                     if depth < max_depth:
@@ -278,7 +304,7 @@ class DynamicConceptEncoder(nn.Module):
                         if ok and row and row.get("parent_id"):
                             parents.add(str(row["parent_id"]))
                         for nxt in sorted(parents - neg_ancestors - visited):
-                            if not _is_rej(cached_get_concept(store, nxt)):
+                            if not _is_inactive(_get_concept_status_aware(store, nxt, row_cache)):
                                 visited.add(nxt)
                                 ancestors.append(nxt)
                                 queue.append((nxt, depth + 1))

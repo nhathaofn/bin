@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import inspect
 import math
 import shutil
 from collections.abc import Iterator
@@ -302,6 +303,11 @@ def test_verify_candidate_roundtrip_promote_and_hold(seeded_store: MemoryStore, 
     en_id = inducer.induce_candidates(_en_three_inside(), persist=True).admitted[0].candidate_id
     assert vi_id is not None and en_id is not None
 
+    assert inspect.signature(FormulaInducer.verify_candidate).parameters["promote_on_pass"].default is False
+    hold_default = inducer.verify_candidate(vi_id, seed=42, updated_tick=9)
+    assert isinstance(hold_default, VerificationReport) and not hold_default.promoted and hold_default.reason == "passed_not_promoted"
+    assert seeded_store.get_constructions(status=("VERIFIED",)) == []
+
     hold1 = inducer.verify_candidate(vi_id, seed=42, promote_on_pass=False, updated_tick=10)
     hold2 = inducer.verify_candidate(vi_id, seed=42, promote_on_pass=False, updated_tick=11)
     assert isinstance(hold1, VerificationReport) and not hold1.promoted and hold1.reason == "passed_not_promoted"
@@ -348,8 +354,10 @@ def test_verify_candidate_broken_pattern_reject_manual_approve_and_custom_cfg(se
 
     en_cand = inducer.induce_candidates(_en_three_inside(), persist=False).admitted[0]
     custom_cfg = dataclasses.replace(seeded_store.memory_config, formula_induction_min_count=2, formula_auto_verify_samples=5, formula_auto_verify_accuracy=0.80)
+    custom_mcfg = dataclasses.replace(seeded_store.model_config, memory=custom_cfg)
     low_id = seeded_store.add_induction_candidate("EN", "ASSERT", en_cand.pattern_dicts(), frame_template=en_cand.frame_template, match_count=2, conflicts=0, mdl_gain=20.0, status="CANDIDATE")
-    rep_custom = FormulaInducer(seeded_store, custom_cfg).verify_candidate(low_id, updated_tick=23)
+    with MemoryStore(seeded_store.base_db_path, seeded_store.user_db_path, model_config=custom_mcfg) as custom_store:
+        rep_custom = FormulaInducer(custom_store, custom_cfg).verify_candidate(low_id, promote_on_pass=True, updated_tick=23)
     assert rep_custom.promoted and rep_custom.samples_tested == 5
 
     with pytest.raises(KeyError):
@@ -373,7 +381,8 @@ def test_dream_examples_empty_fallback_validity_wrappers_and_usage(seeded_store:
     vi_id = inducer.induce_candidates(_vi_five_variants(), persist=True).admitted[0].candidate_id
     en_id = inducer.induce_candidates(_en_three_inside(), persist=True).admitted[0].candidate_id
     assert vi_id is not None and en_id is not None
-    rep_vi, rep_en = inducer.verify_candidate(vi_id, seed=42), inducer.verify_candidate(en_id, seed=42)
+    rep_vi = inducer.verify_candidate(vi_id, seed=42, promote_on_pass=True)
+    rep_en = inducer.verify_candidate(en_id, seed=42, promote_on_pass=True)
     assert rep_vi.construction_id and rep_en.construction_id
 
     d_a = inducer.dream_examples(count=6, statuses=("VERIFIED",), attach_wrappers=False, track_usage=False, seed=7)
@@ -407,7 +416,7 @@ def test_verify_candidate_regression_rollback_and_exception_safety(seeded_store:
     assert vi_id is not None
 
     epoch_before = seeded_store.knowledge_epoch
-    rep_drop = inducer.verify_candidate(vi_id, baseline_score=0.95, regression_eval_fn=lambda: 0.90, updated_tick=30)
+    rep_drop = inducer.verify_candidate(vi_id, promote_on_pass=True, baseline_score=0.95, regression_eval_fn=lambda: 0.90, updated_tick=30)
     assert not rep_drop.promoted and rep_drop.reason.startswith("regression_rollback(") and rep_drop.construction_id is None
     assert rep_drop.regression_drop is not None and math.isclose(rep_drop.regression_drop, 0.05, abs_tol=1e-9)
     assert seeded_store.get_constructions(status=("VERIFIED",)) == []
@@ -415,26 +424,26 @@ def test_verify_candidate_regression_rollback_and_exception_safety(seeded_store:
     assert row["status"] == "CANDIDATE" and row["promoted_construction_id"] is None and seeded_store.knowledge_epoch > epoch_before
 
     scores = [0.95, 0.92]
-    rep_imp = inducer.verify_candidate(vi_id, regression_eval_fn=lambda _st: scores.pop(0), updated_tick=31)
+    rep_imp = inducer.verify_candidate(vi_id, promote_on_pass=True, regression_eval_fn=lambda _st: scores.pop(0), updated_tick=31)
     assert not rep_imp.promoted and rep_imp.reason.startswith("regression_rollback(") and seeded_store.get_constructions(status=("VERIFIED",)) == []
 
     def _boom(_st: MemoryStore) -> float:
         raise RuntimeError("synthetic regression eval failure")
 
     with pytest.raises(RuntimeError, match="synthetic regression eval failure"):
-        inducer.verify_candidate(vi_id, baseline_score=0.95, regression_eval_fn=_boom, updated_tick=32)
+        inducer.verify_candidate(vi_id, promote_on_pass=True, baseline_score=0.95, regression_eval_fn=_boom, updated_tick=32)
     assert seeded_store.get_constructions(status=("VERIFIED",)) == []
     assert next(r for r in inducer.list_candidates() if r["candidate_id"] == vi_id)["status"] == "CANDIDATE"
 
     with pytest.raises(ValueError):
-        inducer.verify_candidate(vi_id, baseline_score=float("inf"), regression_eval_fn=lambda: 0.95)
+        inducer.verify_candidate(vi_id, promote_on_pass=True, baseline_score=float("inf"), regression_eval_fn=lambda: 0.95)
     with pytest.raises(ValueError):
-        inducer.verify_candidate(vi_id, baseline_score=True, regression_eval_fn=lambda: 0.95)  # type: ignore[arg-type]
+        inducer.verify_candidate(vi_id, promote_on_pass=True, baseline_score=True, regression_eval_fn=lambda: 0.95)  # type: ignore[arg-type]
 
     # P1 #21: 0.90 - 0.879 = 0.021 > 0.02 rolls back, while exact IEEE-754 0.90 - 0.88 (0.020000000000000018) passes
-    rep_over = inducer.verify_candidate(vi_id, baseline_score=0.90, regression_eval_fn=lambda: 0.879, updated_tick=33)
+    rep_over = inducer.verify_candidate(vi_id, promote_on_pass=True, baseline_score=0.90, regression_eval_fn=lambda: 0.879, updated_tick=33)
     assert not rep_over.promoted and rep_over.reason.startswith("regression_rollback(")
-    rep_exact = inducer.verify_candidate(vi_id, baseline_score=0.90, regression_eval_fn=lambda: 0.88, updated_tick=34)
+    rep_exact = inducer.verify_candidate(vi_id, promote_on_pass=True, baseline_score=0.90, regression_eval_fn=lambda: 0.88, updated_tick=34)
     assert rep_exact.promoted and rep_exact.construction_id is not None
     assert seeded_store.get_construction(rep_exact.construction_id)["status"] == "VERIFIED"
 

@@ -41,9 +41,11 @@ from scripts._common import (  # noqa: E402
     SurfaceBatchCollator,
     apply_mup_logit_scale,
     capture_rng_state,
+    check_checkpoint_config_compat,
     encode_batch_facts,
     ensure_repo_root,
     extract_mup_settings,
+    extract_verifier_sizes,
     is_der_pp_enabled,
     load_unified_checkpoint,
     make_curriculum_generator,
@@ -54,6 +56,7 @@ from scripts._common import (  # noqa: E402
     restore_rng_state,
     save_unified_checkpoint,
     temporary_memory_store,
+    temporary_store_overlay,
 )
 
 _build_multiturn_context = _TH.build_multiturn_context
@@ -89,6 +92,7 @@ from src.learning.replay import PrioritizedReplayManager, ReplayRecord  # noqa: 
 from src.learning.sleep_trainer import SleepTrainer, make_g0_sanity_config  # noqa: E402
 from src.memory.store import MemoryStore  # noqa: E402
 from src.representation.graph import Lang  # noqa: E402
+from src.representation.surface_common import clear_store_cache  # noqa: E402
 from src.utils import require_strict_int  # noqa: E402
 
 STAGE_ORDER: tuple[str, ...] = ("G0", "G1", "G2", "G3", "G4")
@@ -252,34 +256,9 @@ def _validate_resume_compat(
     ckpt: LoadedCheckpoint, eff: EffectiveConfig, *, use_mup_cli: bool | None, d_base_cli: int | None, console: Console,
 ) -> tuple[bool, int]:
     """Validate checkpoint preset/variant/ablations/muP BEFORE creating any run directory."""
-    cc = ckpt.config_resolved
-    if isinstance(cc, Mapping):
-        cp = cc.get("preset_name")
-        if cp is not None and str(cp) != eff.preset_name:
-            raise ValueError(f"Resume preset mismatch: checkpoint has {cp!r}, CLI resolved {eff.preset_name!r}")
-        cv = cc.get("variant_name")
-        if cv is not None and str(cv) != eff.variant_name:
-            raise ValueError(f"Resume variant mismatch: checkpoint has {cv!r}, CLI resolved {eff.variant_name!r}")
-        cmem = cc.get("memory") if isinstance(cc.get("memory"), Mapping) else {}
-        if (cb := cmem.get("delta_beta_scale")) is not None and not math.isclose(float(cb), float(eff.memory.delta_beta_scale), rel_tol=1e-6, abs_tol=1e-9):
-            raise ValueError(f"Resume ablation mismatch for beta_scale: checkpoint has {cb}, CLI has {eff.memory.delta_beta_scale} (pass --ablation beta_scale={cb})")
-        crea = cc.get("reasoning") if isinstance(cc.get("reasoning"), Mapping) else {}
-        chalt = crea.get("halting") if isinstance(crea.get("halting"), Mapping) else {}
-        if (chm := chalt.get("mode")) is not None and str(chm) != eff.reasoning.halting.mode:
-            raise ValueError(f"Resume ablation mismatch for halting: checkpoint has {chm!r}, CLI has {eff.reasoning.halting.mode!r} (pass --ablation halting={chm})")
-        ctr = cc.get("training") if isinstance(cc.get("training"), Mapping) else {}
-        if (crl := ctr.get("rlvr_algorithm")) is not None and str(crl) != eff.training.rlvr_algorithm:
-            raise ValueError(f"Resume ablation mismatch for rlvr: checkpoint has {crl!r}, CLI has {eff.training.rlvr_algorithm!r} (pass --ablation rlvr={crl})")
-        cema = ctr.get("ema") if isinstance(ctr.get("ema"), Mapping) else {}
-        if isinstance(cema.get("enabled"), bool) and bool(cema["enabled"]) != bool(eff.training.ema.enabled):
-            hint = " (pass --ablation no_ema)" if not cema["enabled"] else " (remove --ablation no_ema)"
-            raise ValueError(f"Resume ablation mismatch for ema.enabled: checkpoint has {cema['enabled']}, CLI has {eff.training.ema.enabled}{hint}")
-        cder = cmem.get("der_pp") if isinstance(cmem.get("der_pp"), Mapping) else {}
-        if "logit_mse_weight" in cder and "label_ce_weight" in cder:
-            ckpt_der = bool(float(cder["logit_mse_weight"]) > 0.0 or float(cder["label_ce_weight"]) > 0.0)
-            if ckpt_der != is_der_pp_enabled(eff):
-                hint = " (pass --ablation no_der_pp)" if not ckpt_der else " (remove --ablation no_der_pp)"
-                raise ValueError(f"Resume ablation mismatch for der_pp: checkpoint enabled={ckpt_der}, CLI enabled={is_der_pp_enabled(eff)}{hint}")
+    model_errs, train_errs = check_checkpoint_config_compat(ckpt.config_resolved, eff, context="Resume")
+    if all_errs := [*model_errs, *train_errs]:
+        raise ValueError(all_errs[0])
     ckpt_mup, ckpt_db = extract_mup_settings(ckpt)
     if use_mup_cli is None:
         use_mup = bool(ckpt_mup) if ckpt_mup is not None else False
@@ -376,11 +355,48 @@ def _build_curriculum_bundle(store: MemoryStore, eff: EffectiveConfig, model_cfg
     )
 
 
+def _make_g3_verifier_datasets(
+    store: MemoryStore, model_cfg: ModelConfig, *, seed: int, ver_n: int, ver_cal_n: int,
+    held_out_combo_keys: frozenset[tuple[str, str, str]], console: Console | None = None,
+) -> tuple[list[VerifierExample], list[VerifierExample]]:
+    """Generate disjoint G3 verifier train & calibration sets excluding claim keys and held-out combos."""
+    try:
+        ver_ds = generate_verifier_dataset(
+            num_positive=ver_n, num_unknown=ver_n, num_contradiction=ver_n, num_ungrounded=ver_n,
+            seed=seed, store=store, model_config=model_cfg, exclude_combo_keys=held_out_combo_keys,
+        )
+        ver_cal_ds = generate_verifier_dataset(
+            num_positive=ver_cal_n, num_unknown=ver_cal_n, num_contradiction=ver_cal_n, num_ungrounded=ver_cal_n,
+            seed=seed + 10_000, store=store, model_config=model_cfg,
+            exclude_claims={e.claim_text for e in ver_ds},
+            exclude_claim_keys={e.claim_key for e in ver_ds},
+            exclude_combo_keys=held_out_combo_keys,
+        )
+        return ver_ds, ver_cal_ds
+    except RuntimeError as exc:
+        if "Exhausted unique verifier pool" not in str(exc) or not held_out_combo_keys:
+            raise
+        if console is not None:
+            console.print(f"[yellow]Warning:[/yellow] verifier pool exhausted with held_out_combo_keys ({exc}); retrying with disjoint claim keys only.")
+        ver_ds = generate_verifier_dataset(
+            num_positive=ver_n, num_unknown=ver_n, num_contradiction=ver_n, num_ungrounded=ver_n,
+            seed=seed, store=store, model_config=model_cfg,
+        )
+        ver_cal_ds = generate_verifier_dataset(
+            num_positive=ver_cal_n, num_unknown=ver_cal_n, num_contradiction=ver_cal_n, num_ungrounded=ver_cal_n,
+            seed=seed + 10_000, store=store, model_config=model_cfg,
+            exclude_claims={e.claim_text for e in ver_ds},
+            exclude_claim_keys={e.claim_key for e in ver_ds},
+        )
+        return ver_ds, ver_cal_ds
+
+
 def _snapshot_unified_payload(
     trainer: SleepTrainer, *, stage: str, stage_completed: bool, stage_step: int, stage_total_steps: int,
     completed_stages: Sequence[str], metrics: Mapping[str, Any], conformal_q_hat: float | None,
     intent_q_hat: float | None, verifier_temperature: Sequence[float] | None,
     use_mup: bool, d_base: int, local_rng_state: Any, repo_root: pathlib.Path,
+    ver_n: int | None = None, ver_cal_n: int | None = None,
 ) -> dict[str, Any]:
     """Capture an in-memory ``weights_only=True``-safe checkpoint payload (used for G4 ``stable_end``)."""
     model_sd = _clone_sd_preserving_ties(trainer.model.state_dict())
@@ -400,6 +416,10 @@ def _snapshot_unified_payload(
         "completed_stages": list(completed_stages), "use_mup": bool(use_mup), "d_base": int(d_base),
         "local_rng_state": local_rng_state, "phase": "stable_end",
     }
+    if ver_n is not None:
+        meta["ver_n"] = int(ver_n)
+    if ver_cal_n is not None:
+        meta["ver_cal_n"] = int(ver_cal_n)
     if conformal_q_hat is not None:
         meta["conformal_q_hat"] = float(conformal_q_hat)
     if intent_q_hat is not None:
@@ -428,21 +448,29 @@ def _save_run_ckpts(
     metrics: Mapping[str, Any], conformal_q_hat: float | None, intent_q_hat: float | None,
     verifier_temperature: Sequence[float] | None, use_mup: bool, d_base: int,
     local_rng_state: Any, eval_score: float | None, save_stable: bool, force_best: bool,
-    repo_root: pathlib.Path, save_stage_best: bool = False,
-) -> None:
+    repo_root: pathlib.Path, save_stage_best: bool = False, save_calibrated_best: bool = False,
+    ver_n: int | None = None, ver_cal_n: int | None = None, best_ckpt_stage: str = "",
+) -> bool:
     write_best = False
     if eval_score is not None and (trainer.best_score is None or eval_score > trainer.best_score or force_best):
-        if trainer.best_score is None or eval_score > trainer.best_score:
+        if trainer.best_score is None or eval_score > trainer.best_score or force_best:
             trainer.best_score = float(eval_score)
         write_best = True
     elif force_best and not (run_dir / "best.pt").is_file():
         write_best = True
-    meta = {
+    eff_best_stage = stage if write_best else best_ckpt_stage
+    meta: dict[str, Any] = {
         "stage": stage, "stage_completed": bool(stage_completed),
         "stage_step": int(stage_step), "stage_total_steps": int(stage_total_steps),
         "completed_stages": list(completed_stages), "use_mup": bool(use_mup), "d_base": int(d_base),
         "local_rng_state": local_rng_state,
     }
+    if eff_best_stage:
+        meta["best_ckpt_stage"] = eff_best_stage
+    if ver_n is not None:
+        meta["ver_n"] = int(ver_n)
+    if ver_cal_n is not None:
+        meta["ver_cal_n"] = int(ver_cal_n)
     common_kw = dict(
         model=trainer.model, ema=trainer.ema, optimizer=trainer.optimizer, scheduler=trainer.scheduler,
         scaler=trainer.scaler, cbp=trainer.cbp, step=trainer.global_step, stage=stage,
@@ -456,9 +484,12 @@ def _save_run_ckpts(
         save_unified_checkpoint(run_dir / "stable.pt", **common_kw)
     if save_stage_best and stage in ("G1", "G2", "G3", "G4"):
         save_unified_checkpoint(run_dir / f"best_{stage}.pt", **common_kw)
+    if save_calibrated_best:
+        save_unified_checkpoint(run_dir / "best_calibrated.pt", **common_kw)
     if write_best:
         save_unified_checkpoint(run_dir / "best.pt", **common_kw)
     save_unified_checkpoint(run_dir / "last.pt", **common_kw)
+    return write_best
 
 
 def _loss_stats(losses: Sequence[float]) -> tuple[float, float]:
@@ -491,6 +522,13 @@ def _run_training(args: argparse.Namespace, console: Console) -> int:
     if args.resume is not None:
         resume_ckpt = load_unified_checkpoint(args.resume, prefer_ema=False, map_location="cpu", allow_unsafe_pickle=bool(args.allow_unsafe_pickle))
         use_mup, d_base = _validate_resume_compat(resume_ckpt, eff, use_mup_cli=args.use_mup, d_base_cli=args.d_base, console=console)
+        if args.ver_n is None or args.ver_cal_n is None:
+            ckpt_vs = extract_verifier_sizes(resume_ckpt)
+            if ckpt_vs is not None:
+                if args.ver_n is None:
+                    ver_n_cfg = ckpt_vs[0]
+                if args.ver_cal_n is None:
+                    ver_cal_n_cfg = ckpt_vs[1]
     else:
         use_mup = bool(args.use_mup) if args.use_mup is not None else False
         d_base = require_strict_int(args.d_base, "d_base", minimum=1) if args.d_base is not None else DEFAULT_D_BASE
@@ -537,6 +575,7 @@ def _run_training(args: argparse.Namespace, console: Console) -> int:
         "event": "run_start", "run_id": run_paths.run_id, "preset": eff.preset_name, "variant": eff.variant_name,
         "device": eff.device, "params_total": p_counts["total"], "use_mup": use_mup, "d_base": d_base,
         "mup_logit_scale": mup_scale, "width_mult": mup_width_mult(eff.preset.d_model, d_base),
+        "ver_n": ver_n_cfg, "ver_cal_n": ver_cal_n_cfg,
         "stages": stages, "stage_steps": stage_steps, "ablations": res.ablations_applied, "resumed_from": args.resume,
     })
 
@@ -568,14 +607,48 @@ def _run_training(args: argparse.Namespace, console: Console) -> int:
             for ex in bundle.train.examples:
                 tr_by_lv.setdefault(int(ex.level), []).append(ex)
             mlc_queries = [q for ep in bundle.train.mlc_episodes for q in ep.query_examples]
+            mlc_ep_by_id = {q.example_id: ep for ep in bundle.train.mlc_episodes for q in ep.query_examples}
+            held_out_ck = frozenset(bundle.held_out_combo_keys)
+            cached_ver_cal_ds: list[VerifierExample] | None = None
+            raw_best_st = str(resume_ckpt.metadata.get("best_ckpt_stage", "")).strip().upper() if resume_ckpt is not None else ""
+            best_ckpt_stage = raw_best_st if raw_best_st in STAGE_ORDER else (resumed_stage if resumed_stage in STAGE_ORDER else "")
+            best_cal_score: float | None = (
+                float(trainer.best_score)
+                if (best_ckpt_stage in ("G3", "G4") and trainer.best_score is not None)
+                else None
+            )
             eval_l01 = [e for e in bundle.eval_id.examples if e.level in (0, 1)] or list(bundle.eval_id.examples)
             eval_l02 = [e for e in bundle.eval_id.examples if e.level in (0, 1, 2)] or list(bundle.eval_id.examples)
             eval_all = list(bundle.eval_id.examples)
             eval_ood = list(bundle.eval_ood.examples)
+            ckpt_ver_kw = {"ver_n": ver_n_cfg, "ver_cal_n": ver_cal_n_cfg}
+
+            def _pick_examples(pool: Sequence[CurriculumExample], step_i: int) -> list[CurriculumExample]:
+                return [pool[(step_i * batch_size + j) % len(pool)] for j in range(min(batch_size, len(pool)))]
 
             def _make_batch(pool: Sequence[CurriculumExample], step_i: int) -> dict[str, Any]:
-                picks = [pool[(step_i * batch_size + j) % len(pool)] for j in range(min(batch_size, len(pool)))]
+                picks = _pick_examples(pool, step_i)
                 return _ensure_fallback_facts(collator.collate_curriculum(picks), store, collator)
+
+            def _step_with_mlc_overlay(pool: Sequence[CurriculumExample], step_i: int, fk: Mapping[str, Any]) -> Any:
+                picks = _pick_examples(pool, step_i)
+                eps: list[Any] = []
+                seen_ep: set[str] = set()
+                for ex in picks:
+                    ep = mlc_ep_by_id.get(ex.example_id)
+                    if ep is not None and ep.episode_id not in seen_ep:
+                        seen_ep.add(ep.episode_id)
+                        eps.append(ep)
+                if not eps:
+                    b = _ensure_fallback_facts(collator.collate_curriculum(picks), store, collator)
+                    return trainer.train_step(b, loss_fn=lambda m, bt, w, _fk=fk: _compute_batch_loss(m, bt, w, store=store, eff=eff, forward_kwargs=_fk), step_cbp=False)
+                with temporary_store_overlay(store) as ov_store:
+                    for ep in eps:
+                        ep.register_in_store(ov_store, status="VERIFIED")
+                    ov_store.invalidate_graph_cache()
+                    clear_store_cache(ov_store)
+                    b = _ensure_fallback_facts(collator.collate_curriculum(picks), ov_store, collator)
+                    return trainer.train_step(b, loss_fn=lambda m, bt, w, _fk=fk, _st=ov_store: _compute_batch_loss(m, bt, w, store=_st, eff=eff, forward_kwargs=_fk), step_cbp=False)
 
             def _mark_done(st_name: str) -> None:
                 if st_name not in completed_stages:
@@ -619,7 +692,7 @@ def _run_training(args: argparse.Namespace, console: Console) -> int:
                             losses_s.append(sm.total_loss)
                         if idx == start_idx or idx % eff.diagnostics.log_every_steps == 0 or idx == n_steps:
                             append_jsonl(run_paths.metrics_file, {"event": "train_step", "stage": "G0", "stage_step": idx, **sm.to_dict()})
-                    last_acc = _eval_intent_accuracy_batches(model, [fixed_batch], device)
+                    last_acc = _eval_intent_accuracy_batches(model, [fixed_batch], device, forward_kwargs={"fixed_steps": int(g0_sanity_cfg.hardware.r_max_train), "enable_halting": False, "enable_delta_update": False})
                     # Sync EMA from G0 live weights and reset num_updates=0 so G1 starts warmup at mu=0.1.
                     if trainer.ema is not None:
                         trainer.ema.load_from(model)
@@ -629,7 +702,7 @@ def _run_training(args: argparse.Namespace, console: Console) -> int:
                     _mark_done("G0")
                     summary: dict[str, Any] = {"stage": "G0", "loss_stage": loss_stage, "steps": n_steps, "steps_run_this_call": max(0, n_steps - start_idx + 1), "global_step": trainer.global_step, "mean_loss": ml, "final_loss": fl, "train_overfit_acc": last_acc, "eval_score": last_acc, "fixed_r": int(g0_sanity_cfg.hardware.r_max_train), "gate_passed": bool(bool(losses_s) and fl < 0.01 and last_acc >= 0.999), "weight_norm_f": _weight_frobenius_norm(model)}
                     # Never let G0 overfit accuracy poison trainer.best_score or write best.pt.
-                    _save_run_ckpts(run_paths.run_dir, trainer, stage="G0", stage_completed=True, stage_step=n_steps, stage_total_steps=n_steps, completed_stages=completed_stages, metrics=summary, conformal_q_hat=conformal_q_hat, intent_q_hat=intent_q_hat, verifier_temperature=verifier_temperature, use_mup=use_mup, d_base=d_base, local_rng_state=_capture_local_rng(rng), eval_score=None, save_stable=True, force_best=False, repo_root=res.repo_root)
+                    _save_run_ckpts(run_paths.run_dir, trainer, stage="G0", stage_completed=True, stage_step=n_steps, stage_total_steps=n_steps, completed_stages=completed_stages, metrics=summary, conformal_q_hat=conformal_q_hat, intent_q_hat=intent_q_hat, verifier_temperature=verifier_temperature, use_mup=use_mup, d_base=d_base, local_rng_state=_capture_local_rng(rng), eval_score=None, save_stable=True, force_best=False, repo_root=res.repo_root, **ckpt_ver_kw)
 
                 elif stage == "G1":
                     r_g1 = min(4, int(eff.hardware.r_max_eval))
@@ -642,7 +715,7 @@ def _run_training(args: argparse.Namespace, console: Console) -> int:
                         if not sm.skipped_non_finite and math.isfinite(sm.total_loss):
                             losses_s.append(sm.total_loss)
                         if trainer.scheduler.is_stable_end and idx < n_steps and not wrote_mid_stable:
-                            _save_run_ckpts(run_paths.run_dir, trainer, stage="G1", stage_completed=False, stage_step=idx, stage_total_steps=n_steps, completed_stages=completed_stages, metrics={"stage_step": idx, "loss": sm.total_loss}, conformal_q_hat=conformal_q_hat, intent_q_hat=intent_q_hat, verifier_temperature=verifier_temperature, use_mup=use_mup, d_base=d_base, local_rng_state=_capture_local_rng(rng), eval_score=None, save_stable=True, force_best=False, repo_root=res.repo_root)
+                            _save_run_ckpts(run_paths.run_dir, trainer, stage="G1", stage_completed=False, stage_step=idx, stage_total_steps=n_steps, completed_stages=completed_stages, metrics={"stage_step": idx, "loss": sm.total_loss}, conformal_q_hat=conformal_q_hat, intent_q_hat=intent_q_hat, verifier_temperature=verifier_temperature, use_mup=use_mup, d_base=d_base, local_rng_state=_capture_local_rng(rng), eval_score=None, save_stable=True, force_best=False, repo_root=res.repo_root, best_ckpt_stage=best_ckpt_stage, **ckpt_ver_kw)
                             wrote_mid_stable = True
                         if idx == start_idx or idx % eff.diagnostics.log_every_steps == 0 or idx == n_steps:
                             append_jsonl(run_paths.metrics_file, {"event": "train_step", "stage": "G1", "stage_step": idx, **sm.to_dict()})
@@ -658,7 +731,8 @@ def _run_training(args: argparse.Namespace, console: Console) -> int:
                     ml, fl = _loss_stats(losses_s)
                     _mark_done("G1")
                     summary = {"stage": "G1", "loss_stage": loss_stage, "steps": n_steps, "steps_run_this_call": max(0, n_steps - start_idx + 1), "global_step": trainer.global_step, "mean_loss": ml, "final_loss": fl, "eval_score": eval_acc, "eval_metrics": em_g1_all, "eval_l01": em_g1_l01, "slot_align_acc": em_g1_all.get("slot_align_acc", 0.0), "graph_iso_acc": em_g1_all.get("graph_iso_acc", 0.0), "used_ema": used_ema, "fixed_r": r_g1, "weight_norm_f": _weight_frobenius_norm(model), "lr_groups": [float(g["lr"]) for g in trainer.optimizer.param_groups]}
-                    _save_run_ckpts(run_paths.run_dir, trainer, stage="G1", stage_completed=True, stage_step=n_steps, stage_total_steps=n_steps, completed_stages=completed_stages, metrics=summary, conformal_q_hat=conformal_q_hat, intent_q_hat=intent_q_hat, verifier_temperature=verifier_temperature, use_mup=use_mup, d_base=d_base, local_rng_state=_capture_local_rng(rng), eval_score=eval_acc, save_stable=(not wrote_mid_stable), force_best=False, save_stage_best=True, repo_root=res.repo_root)
+                    if _save_run_ckpts(run_paths.run_dir, trainer, stage="G1", stage_completed=True, stage_step=n_steps, stage_total_steps=n_steps, completed_stages=completed_stages, metrics=summary, conformal_q_hat=conformal_q_hat, intent_q_hat=intent_q_hat, verifier_temperature=verifier_temperature, use_mup=use_mup, d_base=d_base, local_rng_state=_capture_local_rng(rng), eval_score=eval_acc, save_stable=(not wrote_mid_stable), force_best=False, save_stage_best=True, repo_root=res.repo_root, best_ckpt_stage=best_ckpt_stage, **ckpt_ver_kw):
+                        best_ckpt_stage = "G1"
 
                 elif stage == "G2":
                     # Full configured step budget — NO premature early-stopping while waiting for L2/L3 grokking.
@@ -667,13 +741,13 @@ def _run_training(args: argparse.Namespace, console: Console) -> int:
                     rng.shuffle(pool)
                     losses_s, step_hist, wrote_mid_stable = [], {}, False
                     for idx in range(start_idx, n_steps + 1):
-                        sm = trainer.train_step(_make_batch(pool, idx - 1), loss_fn=lambda m, b, w, fk=fwd_kw: _compute_batch_loss(m, b, w, store=store, eff=eff, forward_kwargs=fk), step_cbp=False)
+                        sm = _step_with_mlc_overlay(pool, idx - 1, fwd_kw)
                         if not sm.skipped_non_finite and math.isfinite(sm.total_loss):
                             losses_s.append(sm.total_loss)
                         if sm.steps_run is not None:
                             step_hist[sm.steps_run] = step_hist.get(sm.steps_run, 0) + 1
                         if trainer.scheduler.is_stable_end and idx < n_steps and not wrote_mid_stable:
-                            _save_run_ckpts(run_paths.run_dir, trainer, stage="G2", stage_completed=False, stage_step=idx, stage_total_steps=n_steps, completed_stages=completed_stages, metrics={"stage_step": idx, "loss": sm.total_loss}, conformal_q_hat=conformal_q_hat, intent_q_hat=intent_q_hat, verifier_temperature=verifier_temperature, use_mup=use_mup, d_base=d_base, local_rng_state=_capture_local_rng(rng), eval_score=None, save_stable=True, force_best=False, repo_root=res.repo_root)
+                            _save_run_ckpts(run_paths.run_dir, trainer, stage="G2", stage_completed=False, stage_step=idx, stage_total_steps=n_steps, completed_stages=completed_stages, metrics={"stage_step": idx, "loss": sm.total_loss}, conformal_q_hat=conformal_q_hat, intent_q_hat=intent_q_hat, verifier_temperature=verifier_temperature, use_mup=use_mup, d_base=d_base, local_rng_state=_capture_local_rng(rng), eval_score=None, save_stable=True, force_best=False, repo_root=res.repo_root, best_ckpt_stage=best_ckpt_stage, **ckpt_ver_kw)
                             wrote_mid_stable = True
                         if idx == start_idx or idx % eff.diagnostics.log_every_steps == 0 or idx == n_steps:
                             append_jsonl(run_paths.metrics_file, {"event": "train_step", "stage": "G2", "stage_step": idx, **sm.to_dict()})
@@ -693,16 +767,16 @@ def _run_training(args: argparse.Namespace, console: Console) -> int:
                     ml, fl = _loss_stats(losses_s)
                     _mark_done("G2")
                     summary = {"stage": "G2", "loss_stage": loss_stage, "steps": n_steps, "steps_run_this_call": max(0, n_steps - start_idx + 1), "global_step": trainer.global_step, "mean_loss": ml, "final_loss": fl, "eval_score": id_acc, "eval_metrics": em_g2_all, "eval_l02": em_g2_l02, "eval_ood": em_g2_ood, "eval_ood_acc": ood_acc, "slot_align_acc": em_g2_all.get("slot_align_acc", 0.0), "graph_iso_acc": em_g2_all.get("graph_iso_acc", 0.0), "used_ema": used_ema, "step_histogram": step_hist, "tbptt_k": int(eff.reasoning.tbptt_steps), "weight_norm_f": _weight_frobenius_norm(model)}
-                    _save_run_ckpts(run_paths.run_dir, trainer, stage="G2", stage_completed=True, stage_step=n_steps, stage_total_steps=n_steps, completed_stages=completed_stages, metrics=summary, conformal_q_hat=conformal_q_hat, intent_q_hat=intent_q_hat, verifier_temperature=verifier_temperature, use_mup=use_mup, d_base=d_base, local_rng_state=_capture_local_rng(rng), eval_score=id_acc, save_stable=(not wrote_mid_stable), force_best=False, save_stage_best=True, repo_root=res.repo_root)
+                    if _save_run_ckpts(run_paths.run_dir, trainer, stage="G2", stage_completed=True, stage_step=n_steps, stage_total_steps=n_steps, completed_stages=completed_stages, metrics=summary, conformal_q_hat=conformal_q_hat, intent_q_hat=intent_q_hat, verifier_temperature=verifier_temperature, use_mup=use_mup, d_base=d_base, local_rng_state=_capture_local_rng(rng), eval_score=id_acc, save_stable=(not wrote_mid_stable), force_best=False, save_stage_best=True, repo_root=res.repo_root, best_ckpt_stage=best_ckpt_stage, **ckpt_ver_kw):
+                        best_ckpt_stage = "G2"
 
                 elif stage == "G3":
                     # Full configured step budget — NO premature early-stopping while calibrating Delta/Verifier/Halting.
-                    ver_ds = generate_verifier_dataset(num_positive=ver_n_cfg, num_unknown=ver_n_cfg, num_contradiction=ver_n_cfg, num_ungrounded=ver_n_cfg, seed=eff.runtime.seed, store=store, model_config=model_cfg)
-                    ver_cal_ds = generate_verifier_dataset(
-                        num_positive=ver_cal_n_cfg, num_unknown=ver_cal_n_cfg, num_contradiction=ver_cal_n_cfg, num_ungrounded=ver_cal_n_cfg,
-                        seed=eff.runtime.seed + 10_000, store=store, model_config=model_cfg,
-                        exclude_claims={e.claim_text for e in ver_ds},
+                    ver_ds, ver_cal_ds = _make_g3_verifier_datasets(
+                        store, model_cfg, seed=eff.runtime.seed, ver_n=ver_n_cfg, ver_cal_n=ver_cal_n_cfg,
+                        held_out_combo_keys=held_out_ck, console=console,
                     )
+                    cached_ver_cal_ds = ver_cal_ds
                     ver_chunks = _chunk_examples(ver_ds, batch_size)
                     pool = list(bundle.train.examples)
                     rng.shuffle(pool)
@@ -711,10 +785,12 @@ def _run_training(args: argparse.Namespace, console: Console) -> int:
                     stable_q_hat: float | None = None
                     for idx in range(start_idx, n_steps + 1):
                         if idx % 2 == 0 and ver_chunks:
-                            batch_cur = _ensure_fallback_facts(collator.collate_verifier(ver_chunks[(idx // 2) % len(ver_chunks)], include_constructions=True), store, collator)
+                            cur_picks: list[CurriculumExample] | None = None
+                            batch_cur = collator.collate_verifier(ver_chunks[(idx // 2) % len(ver_chunks)], include_constructions=True)
                         else:
-                            batch_cur = _make_batch(pool, idx - 1)
-                        mt_ctx = _build_multiturn_context(model, collator, recall_ep, step_idx=idx, batch_size=int(batch_cur["num_examples"]), window_turns=win_turns, device=device)
+                            cur_picks = _pick_examples(pool, idx - 1)
+                            batch_cur = _ensure_fallback_facts(collator.collate_curriculum(cur_picks), store, collator)
+                        mt_ctx = _build_multiturn_context(model, collator, recall_ep, step_idx=idx, batch_size=int(batch_cur["num_examples"]), window_turns=win_turns, device=device, examples=cur_picks)
                         sm = trainer.train_step(batch_cur, loss_fn=lambda m, b, w, fk=fwd_kw, mt=mt_ctx: _compute_batch_loss(m, b, w, store=store, eff=eff, forward_kwargs=fk, multiturn_ctx=mt), step_cbp=False)
                         if not sm.skipped_non_finite and math.isfinite(sm.total_loss):
                             losses_s.append(sm.total_loss)
@@ -730,7 +806,7 @@ def _run_training(args: argparse.Namespace, console: Console) -> int:
                             trainer.evaluate_with_ema(_mid_cal_fn)
                             stable_q_hat = mid_cal.get("conformal_q_hat")
                             mid_vt = normalize_verifier_temperature(mid_cal.get("verifier_temperature"))
-                            _save_run_ckpts(run_paths.run_dir, trainer, stage="G3", stage_completed=False, stage_step=idx, stage_total_steps=n_steps, completed_stages=completed_stages, metrics={"stage_step": idx, "loss": sm.total_loss, **mid_cal}, conformal_q_hat=stable_q_hat, intent_q_hat=mid_cal.get("intent_q_hat"), verifier_temperature=mid_vt, use_mup=use_mup, d_base=d_base, local_rng_state=_capture_local_rng(rng), eval_score=None, save_stable=True, force_best=False, repo_root=res.repo_root)
+                            _save_run_ckpts(run_paths.run_dir, trainer, stage="G3", stage_completed=False, stage_step=idx, stage_total_steps=n_steps, completed_stages=completed_stages, metrics={"stage_step": idx, "loss": sm.total_loss, **mid_cal}, conformal_q_hat=stable_q_hat, intent_q_hat=mid_cal.get("intent_q_hat"), verifier_temperature=mid_vt, use_mup=use_mup, d_base=d_base, local_rng_state=_capture_local_rng(rng), eval_score=None, save_stable=True, force_best=False, repo_root=res.repo_root, **ckpt_ver_kw)
                             wrote_mid_stable = True
                         if idx == start_idx or idx % eff.diagnostics.log_every_steps == 0 or idx == n_steps:
                             append_jsonl(run_paths.metrics_file, {"event": "train_step", "stage": "G3", "stage_step": idx, **sm.to_dict()})
@@ -740,7 +816,7 @@ def _run_training(args: argparse.Namespace, console: Console) -> int:
 
                     def _run_cal(m: nn.Module, *, _stats: dict[str, Any] = cal_stats, _em: dict[str, float] = em_g3, _vc: list[VerifierExample] = ver_cal_ds) -> float:
                         _stats.update(_calibrate_conformal(m, collator, bundle.calibration.examples, _vc, batch_size, device, eff.training.conformal_alpha))  # type: ignore[arg-type]
-                        _em.update(_eval_composite_metrics(m, collator, eval_all, batch_size, device, strip_hops=True))  # type: ignore[arg-type]
+                        _em.update(_eval_composite_metrics(m, collator, eval_all, batch_size, device, strip_hops=True, enable_delta_update=True))  # type: ignore[arg-type]
                         return _em["composite"]
 
                     eval_acc, used_ema = trainer.evaluate_with_ema(_run_cal)
@@ -749,109 +825,178 @@ def _run_training(args: argparse.Namespace, console: Console) -> int:
                     verifier_temperature = normalize_verifier_temperature(cal_stats.get("verifier_temperature"))
                     ml, fl = _loss_stats(losses_s)
                     _mark_done("G3")
-                    summary = {"stage": "G3", "loss_stage": loss_stage, "steps": n_steps, "steps_run_this_call": max(0, n_steps - start_idx + 1), "global_step": trainer.global_step, "mean_loss": ml, "final_loss": fl, "eval_score": eval_acc, "eval_metrics": em_g3, "slot_align_acc": em_g3.get("slot_align_acc", 0.0), "graph_iso_acc": em_g3.get("graph_iso_acc", 0.0), "used_ema": used_ema, "delta_beta_scale": float(eff.memory.delta_beta_scale), "halting_mode": eff.reasoning.halting.mode, "mean_delta_norm": (sum(delta_norms) / len(delta_norms)) if delta_norms else None, "ver_train_n": len(ver_ds), **cal_stats, "stable_conformal_q_hat": stable_q_hat, "weight_norm_f": _weight_frobenius_norm(model)}
-                    _save_run_ckpts(run_paths.run_dir, trainer, stage="G3", stage_completed=True, stage_step=n_steps, stage_total_steps=n_steps, completed_stages=completed_stages, metrics=summary, conformal_q_hat=conformal_q_hat, intent_q_hat=intent_q_hat, verifier_temperature=verifier_temperature, use_mup=use_mup, d_base=d_base, local_rng_state=_capture_local_rng(rng), eval_score=eval_acc, save_stable=(not wrote_mid_stable), force_best=False, save_stage_best=True, repo_root=res.repo_root)
+                    upgrade_best = best_ckpt_stage in ("", "G1", "G2")
+                    best_cal_score = float(eval_acc)
+                    summary = {"stage": "G3", "loss_stage": loss_stage, "steps": n_steps, "steps_run_this_call": max(0, n_steps - start_idx + 1), "global_step": trainer.global_step, "mean_loss": ml, "final_loss": fl, "eval_score": eval_acc, "eval_metrics": em_g3, "slot_align_acc": em_g3.get("slot_align_acc", 0.0), "graph_iso_acc": em_g3.get("graph_iso_acc", 0.0), "used_ema": used_ema, "delta_beta_scale": float(eff.memory.delta_beta_scale), "halting_mode": eff.reasoning.halting.mode, "mean_delta_norm": (sum(delta_norms) / len(delta_norms)) if delta_norms else None, "ver_n": ver_n_cfg, "ver_cal_per_class": ver_cal_n_cfg, "ver_train_n": len(ver_ds), **cal_stats, "stable_conformal_q_hat": stable_q_hat, "weight_norm_f": _weight_frobenius_norm(model)}
+                    if _save_run_ckpts(run_paths.run_dir, trainer, stage="G3", stage_completed=True, stage_step=n_steps, stage_total_steps=n_steps, completed_stages=completed_stages, metrics=summary, conformal_q_hat=conformal_q_hat, intent_q_hat=intent_q_hat, verifier_temperature=verifier_temperature, use_mup=use_mup, d_base=d_base, local_rng_state=_capture_local_rng(rng), eval_score=eval_acc, save_stable=(not wrote_mid_stable), force_best=upgrade_best, save_stage_best=True, save_calibrated_best=True, repo_root=res.repo_root, best_ckpt_stage=best_ckpt_stage, **ckpt_ver_kw):
+                        best_ckpt_stage = "G3"
 
                 elif stage == "G4":
                     replay_mgr = PrioritizedReplayManager(store, eff)
                     pool = list(bundle.train.examples)
                     seed_n = min(len(pool), 6 if args.smoke else 24)
                     inserted_replay_ids: list[int] = []
-                    with torch.no_grad():
-                        ctx_m = trainer.ema.use_ema_weights(model) if (trainer.ema is not None and eff.training.ema.eval_use_ema) else contextlib.nullcontext()
-                        model.eval()
-                        try:
-                            with ctx_m:
-                                for ri in range(seed_n):
-                                    ex = pool[ri]
-                                    sb_one = _ensure_fallback_facts(collator.collate_curriculum([ex]), store, collator)
-                                    me_o, em_o = encode_batch_facts(model, sb_one, device=device)
-                                    t_out = model(sb_one["surf_bytes"].to(device), sb_one["surf_mask"].to(device), sb_one["cand_closed_ids"].to(device), sb_one["cand_concept_vecs"].to(device), cand_mask=sb_one["cand_mask"].to(device), m_ext=me_o, ext_mask=em_o, dec_input_ids=sb_one["dec_input_ids"].to(device), grammar_phases=sb_one["grammar_phases"], enable_halting=False, enable_delta_update=False)
-                                    t_log = t_out.intent_logits[0].detach().cpu()
-                                    bucket = ("new", "mini_world", "review")[ri % 3]
-                                    if ri == 1:
-                                        _, r_rec = replay_mgr.record_correction(ex.target_lang.name if ex.target_lang in (Lang.EN, Lang.VI) else "EN", ex.input_text, ex.target_text, payload={"pool_idx": ri, "synthetic_g4": True}, level=int(ex.level), teacher_logits=t_log)
-                                    else:
-                                        r_rec = replay_mgr.record_wake_item({"pool_idx": ri, "example_id": ex.example_id, "synthetic_g4": True}, bucket=bucket, level=int(ex.level), teacher_logits=t_log)
-                                    inserted_replay_ids.append(int(r_rec.item_id))
-                        finally:
-                            model.train()
-
+                    inserted_correction_ids: list[int] = []
+                    g4_run_tag = str(run_paths.run_id)
                     rem_steps = max(1, n_steps - start_idx + 1)
                     step_base = start_idx - 1
                     g4_stable_box: list[dict[str, Any] | None] = [None]
                     prev_best = trainer.best_score
+                    try:
+                        with torch.no_grad():
+                            ctx_m = trainer.ema.use_ema_weights(model) if (trainer.ema is not None and eff.training.ema.eval_use_ema) else contextlib.nullcontext()
+                            model.eval()
+                            try:
+                                with ctx_m:
+                                    for ri in range(seed_n):
+                                        ex = pool[ri]
+                                        sb_one = _ensure_fallback_facts(collator.collate_curriculum([ex]), store, collator)
+                                        me_o, em_o = encode_batch_facts(model, sb_one, device=device)
+                                        t_out = model(sb_one["surf_bytes"].to(device), sb_one["surf_mask"].to(device), sb_one["cand_closed_ids"].to(device), sb_one["cand_concept_vecs"].to(device), cand_mask=sb_one["cand_mask"].to(device), m_ext=me_o, ext_mask=em_o, dec_input_ids=sb_one["dec_input_ids"].to(device), grammar_phases=sb_one["grammar_phases"], enable_halting=False, enable_delta_update=True)
+                                        t_log = t_out.intent_logits[0].detach().cpu()
+                                        bucket = ("new", "mini_world", "review")[ri % 3]
+                                        if ri == 1:
+                                            corr_id, r_rec = replay_mgr.record_correction(ex.target_lang.name if ex.target_lang in (Lang.EN, Lang.VI) else "EN", ex.input_text, ex.target_text, payload={"pool_idx": ri, "synthetic_g4": True, "run_id": g4_run_tag}, level=int(ex.level), teacher_logits=t_log)
+                                            inserted_correction_ids.append(int(corr_id))
+                                        else:
+                                            r_rec = replay_mgr.record_wake_item({"pool_idx": ri, "example_id": ex.example_id, "synthetic_g4": True, "run_id": g4_run_tag}, bucket=bucket, level=int(ex.level), teacher_logits=t_log)
+                                        inserted_replay_ids.append(int(r_rec.item_id))
+                            finally:
+                                model.train()
 
-                    def _g4_batch_fn(
-                        step_idx: int, recs: list[ReplayRecord] | None, *,
-                        _pool: list[CurriculumExample] = pool, _sbase: int = step_base, _ntot: int = n_steps,
-                        _box: list[dict[str, Any] | None] = g4_stable_box, _cq: float | None = conformal_q_hat,
-                        _iq: float | None = intent_q_hat, _vt: tuple[float, float, float] | None = verifier_temperature,
-                    ) -> dict[str, Any]:
-                        if step_idx >= 2 and _box[0] is None and trainer.scheduler is not None and trainer.scheduler.is_stable_end:
-                            _box[0] = _snapshot_unified_payload(
-                                trainer, stage="G4", stage_completed=False, stage_step=_sbase + step_idx - 1,
-                                stage_total_steps=_ntot, completed_stages=completed_stages,
-                                metrics={"stage_step": _sbase + step_idx - 1, "phase": "stable_end"},
-                                conformal_q_hat=_cq, intent_q_hat=_iq, verifier_temperature=_vt,
-                                use_mup=use_mup, d_base=d_base,
-                                local_rng_state=_capture_local_rng(rng), repo_root=res.repo_root,
-                            )
-                        abs_step = _sbase + step_idx
-                        cur = _make_batch(_pool, abs_step - 1)
-                        der_pair: tuple[dict[str, Any], torch.Tensor] | None = None
-                        if recs:
-                            valid_r = [(int(r.payload["pool_idx"]), r.teacher_logits) for r in recs if isinstance(r.payload, Mapping) and "pool_idx" in r.payload and r.teacher_logits is not None and 0 <= int(r.payload["pool_idx"]) < len(_pool)]
-                            if valid_r:
-                                rb = _ensure_fallback_facts(collator.collate_curriculum([_pool[i] for i, _ in valid_r]), store, collator)
-                                tl = torch.stack([torch.as_tensor(t, dtype=torch.float32) for _, t in valid_r], dim=0)
-                                der_pair = (rb, tl)
-                        jp = _collate_jepa_pair(collator, recall_ep, step_idx=abs_step, batch_size=batch_size)
-                        mt = _build_multiturn_context(model, collator, recall_ep, step_idx=abs_step, batch_size=int(cur["num_examples"]), window_turns=win_turns, device=device)
-                        return {"batch": cur, "der_pair": der_pair, "jepa_pair": jp, "multiturn_ctx": mt}
+                        def _g4_batch_fn(
+                            step_idx: int, recs: list[ReplayRecord] | None, *,
+                            _pool: list[CurriculumExample] = pool, _sbase: int = step_base, _ntot: int = n_steps,
+                            _box: list[dict[str, Any] | None] = g4_stable_box, _cq: float | None = conformal_q_hat,
+                            _iq: float | None = intent_q_hat, _vt: tuple[float, float, float] | None = verifier_temperature,
+                            _rtag: str = g4_run_tag,
+                        ) -> dict[str, Any]:
+                            if step_idx >= 2 and _box[0] is None and trainer.scheduler is not None and trainer.scheduler.is_stable_end:
+                                _box[0] = _snapshot_unified_payload(
+                                    trainer, stage="G4", stage_completed=False, stage_step=_sbase + step_idx - 1,
+                                    stage_total_steps=_ntot, completed_stages=completed_stages,
+                                    metrics={"stage_step": _sbase + step_idx - 1, "phase": "stable_end"},
+                                    conformal_q_hat=_cq, intent_q_hat=_iq, verifier_temperature=_vt,
+                                    use_mup=use_mup, d_base=d_base,
+                                    local_rng_state=_capture_local_rng(rng), repo_root=res.repo_root,
+                                    **ckpt_ver_kw,
+                                )
+                            abs_step = _sbase + step_idx
+                            cur_picks = _pick_examples(_pool, abs_step - 1)
+                            cur = _ensure_fallback_facts(collator.collate_curriculum(cur_picks), store, collator)
+                            der_pair: tuple[dict[str, Any], torch.Tensor] | None = None
+                            if recs:
+                                valid_r = [
+                                    (int(r.payload["pool_idx"]), r.teacher_logits)
+                                    for r in recs
+                                    if isinstance(r.payload, Mapping)
+                                    and r.payload.get("run_id") == _rtag
+                                    and "pool_idx" in r.payload
+                                    and r.teacher_logits is not None
+                                    and 0 <= int(r.payload["pool_idx"]) < len(_pool)
+                                ]
+                                if valid_r:
+                                    rb = _ensure_fallback_facts(collator.collate_curriculum([_pool[i] for i, _ in valid_r]), store, collator)
+                                    tl = torch.stack([torch.as_tensor(t, dtype=torch.float32) for _, t in valid_r], dim=0)
+                                    der_pair = (rb, tl)
+                            jp = _collate_jepa_pair(collator, recall_ep, step_idx=abs_step, batch_size=batch_size)
+                            mt = _build_multiturn_context(model, collator, recall_ep, step_idx=abs_step, batch_size=int(cur["num_examples"]), window_turns=win_turns, device=device, examples=cur_picks)
+                            return {"batch": cur, "der_pair": der_pair, "jepa_pair": jp, "multiturn_ctx": mt}
 
-                    fwd_kw = {"fixed_steps": None, "tbptt_steps_override": int(eff.reasoning.tbptt_steps), "enable_halting": False, "enable_delta_update": True}
-                    utts = [ObservedUtterance(e.input_text, e.input_lang, e.input_frame) for e in (tr_by_lv[1] + tr_by_lv[2])[: (6 if args.smoke else 24)] if e.input_lang in (Lang.EN, Lang.VI)]
-                    inducer = FormulaInducer(store, eff)
-                    em_g4: dict[str, float] = {}
+                        fwd_kw = {"fixed_steps": None, "tbptt_steps_override": int(eff.reasoning.tbptt_steps), "enable_halting": False, "enable_delta_update": True}
+                        utts = [ObservedUtterance(e.input_text, e.input_lang, e.input_frame) for e in (tr_by_lv[1] + tr_by_lv[2])[: (6 if args.smoke else 24)] if e.input_lang in (Lang.EN, Lang.VI)]
+                        inducer = FormulaInducer(store, eff)
+                        em_g4: dict[str, float] = {}
 
-                    def _g4_reg_eval(m: nn.Module, *, _em: dict[str, float] = em_g4) -> float:
-                        res_m = _eval_composite_metrics(m, collator, eval_all, batch_size, device, strip_hops=True)  # type: ignore[arg-type]
-                        _em.clear()
-                        _em.update(res_m)
-                        return res_m["composite"]
+                        def _g4_reg_eval(m: nn.Module, *, _em: dict[str, float] = em_g4) -> float:
+                            res_m = _eval_composite_metrics(m, collator, eval_all, batch_size, device, strip_hops=True, enable_delta_update=True)  # type: ignore[arg-type]
+                            _em.clear()
+                            _em.update(res_m)
+                            return res_m["composite"]
 
-                    cyc = trainer.run_sleep_cycle(
-                        args.sleep_schedule, batch_iter=_g4_batch_fn,
-                        loss_fn=lambda m, pkt, w, fk=fwd_kw: _compute_batch_loss(m, pkt["batch"], w, store=store, eff=eff, forward_kwargs=fk, ema=trainer.ema, smoke=bool(args.smoke), multiturn_ctx=pkt["multiturn_ctx"], jepa_pair=pkt["jepa_pair"], der_replay_batch=pkt["der_pair"]),
-                        replay_manager=replay_mgr, replay_batch_size=min(batch_size, max(1, seed_n)),
-                        formula_inducer=inducer, induction_examples=utts,
-                        regression_eval_fn=_g4_reg_eval,
-                        loss_stage="stage_3_interactive", steps_override=rem_steps,
-                        warmup_override=(0 if pending_resume is not None else None),
-                        run_dir=run_paths.run_dir, resume_from_stable=(pending_resume is not None),
-                        save_checkpoints=False, log_metrics=True,
-                    )
-                    if cyc.rolled_back and inserted_replay_ids:
-                        store.archive_replay_items(inserted_replay_ids, archived=True)
+                        cyc = trainer.run_sleep_cycle(
+                            args.sleep_schedule, batch_iter=_g4_batch_fn,
+                            loss_fn=lambda m, pkt, w, fk=fwd_kw: _compute_batch_loss(m, pkt["batch"], w, store=store, eff=eff, forward_kwargs=fk, ema=trainer.ema, smoke=bool(args.smoke), multiturn_ctx=pkt["multiturn_ctx"], jepa_pair=pkt["jepa_pair"], der_replay_batch=pkt["der_pair"]),
+                            replay_manager=replay_mgr, replay_batch_size=min(batch_size, max(1, seed_n)),
+                            formula_inducer=inducer, induction_examples=utts,
+                            regression_eval_fn=_g4_reg_eval,
+                            loss_stage="stage_3_interactive", steps_override=rem_steps,
+                            warmup_override=(0 if pending_resume is not None else None),
+                            run_dir=run_paths.run_dir, resume_from_stable=(pending_resume is not None),
+                            save_checkpoints=False, log_metrics=True,
+                        )
+                    finally:
+                        if not getattr(store, "_closed", False) and (inserted_replay_ids or inserted_correction_ids):
+                            with store.transaction():
+                                if inserted_replay_ids:
+                                    ph_r = ", ".join("?" for _ in inserted_replay_ids)
+                                    store.conn.execute(f"DELETE FROM user_mem.replay_buffer WHERE item_id IN ({ph_r})", inserted_replay_ids)
+                                if inserted_correction_ids:
+                                    ph_c = ", ".join("?" for _ in inserted_correction_ids)
+                                    store.conn.execute(f"DELETE FROM user_mem.corrections WHERE correction_id IN ({ph_c})", inserted_correction_ids)
                     eval_acc = cyc.regression_gate.post_score if (not cyc.rolled_back and cyc.regression_gate.post_score is not None) else trainer.evaluate_with_ema(_g4_reg_eval)[0]
+                    cal_stats_g4: dict[str, Any] = {}
+                    if not cyc.rolled_back:
+                        if cached_ver_cal_ds is None:
+                            _, cached_ver_cal_ds = _make_g3_verifier_datasets(
+                                store, model_cfg, seed=eff.runtime.seed, ver_n=ver_n_cfg, ver_cal_n=ver_cal_n_cfg,
+                                held_out_combo_keys=held_out_ck, console=console,
+                            )
+
+                        def _run_g4_cal(m: nn.Module, *, _st: dict[str, Any] = cal_stats_g4, _vc: list[VerifierExample] = cached_ver_cal_ds) -> float:
+                            _st.update(_calibrate_conformal(m, collator, bundle.calibration.examples, _vc, batch_size, device, eff.training.conformal_alpha))  # type: ignore[arg-type]
+                            return 0.0
+
+                        trainer.evaluate_with_ema(_run_g4_cal)
+                        conformal_q_hat = cal_stats_g4.get("conformal_q_hat")
+                        intent_q_hat = cal_stats_g4.get("intent_q_hat")
+                        verifier_temperature = normalize_verifier_temperature(cal_stats_g4.get("verifier_temperature"))
                     ind_n = len(cyc.induction_result.admitted) if (cyc.induction_result is not None and hasattr(cyc.induction_result, "admitted")) else 0
                     if not cyc.rolled_back:
                         _mark_done("G4")
-                    g4_improved = (not cyc.rolled_back) and (prev_best is None or eval_acc > prev_best)
+                    upgrade_best = (not cyc.rolled_back) and best_ckpt_stage in ("", "G1", "G2")
+                    g4_improved = (not cyc.rolled_back) and (upgrade_best or prev_best is None or eval_acc > prev_best)
+                    g4_cal_improved = (not cyc.rolled_back) and (best_cal_score is None or eval_acc > best_cal_score)
+                    if g4_cal_improved:
+                        best_cal_score = float(eval_acc)
                     if g4_improved:
                         trainer.best_score = float(eval_acc)
                     elif not cyc.rolled_back:
                         trainer.best_score = prev_best
-                    summary = {"stage": "G4", "loss_stage": loss_stage, "steps": n_steps, "steps_run_this_call": cyc.steps_completed, "global_step": trainer.global_step, "mean_loss": cyc.mean_loss, "final_loss": cyc.final_loss, "eval_score": eval_acc, "eval_metrics": em_g4, "slot_align_acc": em_g4.get("slot_align_acc", 0.0), "graph_iso_acc": em_g4.get("graph_iso_acc", 0.0), "rlvr_algorithm": eff.training.rlvr_algorithm, "der_pp_enabled": is_der_pp_enabled(eff), "cbp_replaced": cyc.total_cbp_replaced, "induced_candidates": ind_n, "rolled_back": cyc.rolled_back, "regression_gate": cyc.regression_gate.to_dict(), "weight_norm_f": _weight_frobenius_norm(model)}
+                    summary = {"stage": "G4", "loss_stage": loss_stage, "steps": n_steps, "steps_run_this_call": cyc.steps_completed, "global_step": trainer.global_step, "mean_loss": cyc.mean_loss, "final_loss": cyc.final_loss, "eval_score": eval_acc, "eval_metrics": em_g4, "slot_align_acc": em_g4.get("slot_align_acc", 0.0), "graph_iso_acc": em_g4.get("graph_iso_acc", 0.0), "rlvr_algorithm": eff.training.rlvr_algorithm, "der_pp_enabled": is_der_pp_enabled(eff), "cbp_replaced": cyc.total_cbp_replaced, "induced_candidates": ind_n, "rolled_back": cyc.rolled_back, "regression_gate": cyc.regression_gate.to_dict(), "recalibrated": bool(not cyc.rolled_back), **cal_stats_g4, "weight_norm_f": _weight_frobenius_norm(model)}
                     if not cyc.rolled_back and g4_stable_box[0] is not None:
                         snap = g4_stable_box[0]
+                        vt_list = list(verifier_temperature) if verifier_temperature is not None else None
                         snap["best_score"] = trainer.best_score
+                        snap["conformal_q_hat"] = conformal_q_hat
+                        snap["intent_q_hat"] = intent_q_hat
+                        snap["verifier_temperature"] = vt_list
+                        if isinstance((smeta := snap.get("metadata")), dict):
+                            eff_b_st = "G4" if g4_improved else best_ckpt_stage
+                            if eff_b_st:
+                                smeta["best_ckpt_stage"] = eff_b_st
+                            if conformal_q_hat is not None:
+                                smeta["conformal_q_hat"] = float(conformal_q_hat)
+                            else:
+                                smeta.pop("conformal_q_hat", None)
+                            if intent_q_hat is not None:
+                                smeta["intent_q_hat"] = float(intent_q_hat)
+                            else:
+                                smeta.pop("intent_q_hat", None)
+                            if vt_list is not None:
+                                smeta["verifier_temperature"] = list(vt_list)
+                            else:
+                                smeta.pop("verifier_temperature", None)
+                        if isinstance((scfg := snap.get("config_resolved")), dict):
+                            if vt_list is not None:
+                                scfg["verifier_temperature"] = list(vt_list)
+                            else:
+                                scfg.pop("verifier_temperature", None)
                         save_checkpoint_atomic(run_paths.run_dir / "stable.pt", snap)
                         save_stable_end = False
                     else:
                         save_stable_end = (not cyc.rolled_back) or (not (run_paths.run_dir / "stable.pt").is_file())
-                    _save_run_ckpts(
+                    if _save_run_ckpts(
                         run_paths.run_dir, trainer, stage="G4", stage_completed=(not cyc.rolled_back),
                         stage_step=(n_steps if not cyc.rolled_back else done_in_stage), stage_total_steps=n_steps,
                         completed_stages=completed_stages, metrics=summary, conformal_q_hat=conformal_q_hat,
@@ -862,8 +1007,12 @@ def _run_training(args: argparse.Namespace, console: Console) -> int:
                         save_stable=save_stable_end,
                         force_best=(g4_improved or (not cyc.rolled_back and not (run_paths.run_dir / "best.pt").is_file())),
                         save_stage_best=(not cyc.rolled_back),
+                        save_calibrated_best=g4_cal_improved,
                         repo_root=res.repo_root,
-                    )
+                        best_ckpt_stage=best_ckpt_stage,
+                        **ckpt_ver_kw,
+                    ):
+                        best_ckpt_stage = "G4"
 
                 pending_resume = None
                 stage_summaries.append(summary)

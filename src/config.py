@@ -655,8 +655,8 @@ def validate_model_config(cfg: ModelConfig) -> None:
 
     rt = cfg.runtime
     _require_int_ge(rt.device_index, 0, "runtime.device_index")
-    if not is_strict_int(rt.seed):
-        raise ValueError(f"runtime.seed must be an int, got {rt.seed!r}")
+    if not is_strict_int(rt.seed) or not (0 <= rt.seed <= 0xFFFFFFFF):
+        raise ValueError(f"runtime.seed must be an int in [0, 4294967295], got {rt.seed!r}")
     for bname in ("deterministic", "allow_tf32", "compile_model", "non_blocking_transfer"):
         _require_bool(getattr(rt, bname), f"runtime.{bname}")
     if rt.matmul_precision not in VALID_MATMUL_PRECISIONS:

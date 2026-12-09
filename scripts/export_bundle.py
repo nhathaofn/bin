@@ -8,6 +8,7 @@ import dataclasses
 import datetime as dt
 import importlib.metadata
 import json
+import math
 import os
 import pathlib
 import pickle
@@ -232,6 +233,195 @@ def extract_weights_from_checkpoint(
     raise ValueError(f"No model or EMA tensors found in checkpoint (keys: {sorted(str(k) for k in payload)})")
 
 
+_MODEL_STATE_PREFIXES: tuple[str, ...] = (
+    "prelude.",
+    "coda.",
+    "reasoning_core.",
+    "concept_encoder.",
+    "fact_encoder.",
+    "delta_memory.",
+    "verifier.",
+    "world_model.",
+    "construction_scorer.",
+)
+
+
+def _staging_tmp_root(repo_root: pathlib.Path, paths_cfg: _cfg.PathsConfig | None = None) -> pathlib.Path:
+    """Return configured staging temp root (``paths.cache['tmp']``), creating it if missing."""
+    pc = paths_cfg if paths_cfg is not None else _cfg.load_paths_config(repo_root)
+    tmp_root = pathlib.Path(pc.cache["tmp"])
+    tmp_root.mkdir(parents=True, exist_ok=True)
+    return tmp_root
+
+
+def _validate_bundle_tensors(
+    tensors: Mapping[str, Any],
+    *,
+    preset_name: str,
+    variant_name: str,
+    config_resolved: Mapping[str, Any] | None,
+    model_cfg: _cfg.ModelConfig | None,
+) -> None:
+    """Reject non-finite/complex weights and mismatched preset/variant model state_dicts."""
+    th = _bio._torch()
+    _bio._req(isinstance(tensors, Mapping) and len(tensors) > 0, "Bundle weights must be a non-empty tensor mapping")
+    for k, v in tensors.items():
+        _bio._req(isinstance(v, th.Tensor), f"Non-tensor entry for bundle weight {k!r}: {type(v).__name__}")
+        _bio._req(not v.is_complex(), f"Complex tensor forbidden in bundle weight {k!r}")
+        if v.is_floating_point():
+            _bio._req(bool(th.isfinite(v).all().item()), f"Non-finite values (NaN/Inf) in bundle weight {k!r}")
+    if isinstance(config_resolved, Mapping):
+        cp, cv = config_resolved.get("preset_name"), config_resolved.get("variant_name")
+        _bio._req(cp is None or str(cp) == preset_name, f"Bundle preset mismatch: manifest has {preset_name!r}, config_resolved has {cp!r}")
+        _bio._req(cv is None or str(cv) == variant_name, f"Bundle variant mismatch: manifest has {variant_name!r}, config_resolved has {cv!r}")
+    if model_cfg is None:
+        return
+    _bio._req(preset_name in model_cfg.presets, f"Unknown bundle preset {preset_name!r}")
+    _bio._req(variant_name in model_cfg.variants, f"Unknown bundle variant {variant_name!r}")
+    if any(str(k).startswith(_MODEL_STATE_PREFIXES) for k in tensors):
+        from src.core import build_variant_model
+
+        ref_mc = model_cfg
+        if isinstance(config_resolved, Mapping):
+            cmem = config_resolved.get("memory")
+            if isinstance(cmem, Mapping) and isinstance((dbs := cmem.get("delta_beta_scale")), (int, float)) and not isinstance(dbs, bool) and math.isfinite(float(dbs)) and 0.0 < float(dbs) <= 2.0:
+                ref_mc = dataclasses.replace(ref_mc, memory=dataclasses.replace(ref_mc.memory, delta_beta_scale=float(dbs)))
+            crea = config_resolved.get("reasoning")
+            chalt = crea.get("halting") if isinstance(crea, Mapping) else None
+            if isinstance(chalt, Mapping) and isinstance((hm := chalt.get("mode")), str) and hm in _cfg.VALID_HALTING_MODES:
+                ref_mc = dataclasses.replace(ref_mc, reasoning=dataclasses.replace(ref_mc.reasoning, halting=dataclasses.replace(ref_mc.reasoning.halting, mode=str(hm))))
+        ref_eff = _cfg.resolve_effective_config(
+            ref_mc,
+            cuda_available=False,
+            preset_override=preset_name,
+            variant_override=variant_name,
+        )
+        ref_sd = build_variant_model(ref_eff).state_dict()
+        missing = sorted(set(ref_sd) - set(tensors))
+        unexpected = sorted(set(tensors) - set(ref_sd))
+        _bio._req(
+            not missing and not unexpected,
+            f"Bundle weight keys incompatible with {preset_name}/{variant_name}: missing={len(missing)}, unexpected={len(unexpected)}",
+        )
+        for k, ref in ref_sd.items():
+            got = tuple(tensors[k].shape)
+            exp = tuple(ref.shape)
+            _bio._req(got == exp, f"Bundle weight shape mismatch for {k!r} ({preset_name}/{variant_name}): got {got}, expected {exp}")
+
+
+def _merge_embedded_config_overrides(
+    cfg_resolved: dict[str, Any],
+    emb_cfg: Mapping[str, Any] | None,
+    ckpt_extras: Mapping[str, Any],
+    raw_payload: Mapping[str, Any] | None,
+    *,
+    d_model: int,
+) -> dict[str, Any]:
+    """Preserve ablation overrides, ``training.lr``, ``use_mup``, ``d_base``, and ``mup_logit_scale``."""
+    out = dict(cfg_resolved)
+    if isinstance(emb_cfg, Mapping):
+        emem = emb_cfg.get("memory")
+        if isinstance(emem, Mapping) and isinstance(out.get("memory"), Mapping):
+            mem_d = dict(out["memory"])
+            dbs = emem.get("delta_beta_scale")
+            if isinstance(dbs, (int, float)) and not isinstance(dbs, bool) and math.isfinite(float(dbs)):
+                mem_d["delta_beta_scale"] = float(dbs)
+            eder = emem.get("der_pp")
+            if isinstance(eder, Mapping) and isinstance(mem_d.get("der_pp"), Mapping):
+                der_d = dict(mem_d["der_pp"])
+                for dk in ("logit_mse_weight", "label_ce_weight"):
+                    dv = eder.get(dk)
+                    if isinstance(dv, (int, float)) and not isinstance(dv, bool) and math.isfinite(float(dv)):
+                        der_d[dk] = float(dv)
+                mem_d["der_pp"] = der_d
+            out["memory"] = mem_d
+        erea = emb_cfg.get("reasoning")
+        if isinstance(erea, Mapping) and isinstance(out.get("reasoning"), Mapping):
+            rea_d = dict(out["reasoning"])
+            ehalt = erea.get("halting")
+            if isinstance(ehalt, Mapping) and isinstance(rea_d.get("halting"), Mapping):
+                halt_d = dict(rea_d["halting"])
+                if isinstance(ehalt.get("mode"), str) and ehalt["mode"] in _cfg.VALID_HALTING_MODES:
+                    halt_d["mode"] = str(ehalt["mode"])
+                rea_d["halting"] = halt_d
+            out["reasoning"] = rea_d
+        etr = emb_cfg.get("training")
+        if isinstance(etr, Mapping) and isinstance(out.get("training"), Mapping):
+            tr_d = dict(out["training"])
+            if isinstance(etr.get("rlvr_algorithm"), str) and etr["rlvr_algorithm"] in _cfg.VALID_RLVR_ALGORITHMS:
+                tr_d["rlvr_algorithm"] = str(etr["rlvr_algorithm"])
+            lr_v = etr.get("lr")
+            if isinstance(lr_v, (int, float)) and not isinstance(lr_v, bool) and math.isfinite(float(lr_v)) and float(lr_v) > 0.0:
+                tr_d["lr"] = float(lr_v)
+            eema = etr.get("ema")
+            if isinstance(eema, Mapping) and isinstance(tr_d.get("ema"), Mapping):
+                ema_d = dict(tr_d["ema"])
+                for ek in ("enabled", "eval_use_ema"):
+                    if isinstance(eema.get(ek), bool):
+                        ema_d[ek] = bool(eema[ek])
+                tr_d["ema"] = ema_d
+            out["training"] = tr_d
+    meta_src = raw_payload.get("metadata") if (isinstance(raw_payload, Mapping) and isinstance(raw_payload.get("metadata"), Mapping)) else None
+    for key in ("use_mup", "d_base", "mup_logit_scale"):
+        for src in (ckpt_extras, emb_cfg, raw_payload, meta_src):
+            if not isinstance(src, Mapping) or src.get(key) is None:
+                continue
+            val = src[key]
+            if key == "use_mup" and isinstance(val, bool):
+                out[key] = bool(val)
+                break
+            if key == "d_base" and isinstance(val, int) and not isinstance(val, bool) and val >= 1:
+                out[key] = int(val)
+                break
+            if key == "mup_logit_scale" and isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)) and float(val) > 0.0:
+                out[key] = float(val)
+                break
+    if isinstance(out.get("use_mup"), bool) and "mup_logit_scale" not in out:
+        from src.core.dynamic_embed import mup_width_mult
+
+        db = int(out["d_base"]) if isinstance(out.get("d_base"), int) and not isinstance(out.get("d_base"), bool) and int(out["d_base"]) >= 1 else 128
+        out["mup_logit_scale"] = (1.0 / float(mup_width_mult(d_model, d_base=db))) if out["use_mup"] else 1.0
+    out["local_override_used"] = None
+    return out
+
+
+def _stage_and_verify(
+    bundle_path: pathlib.Path,
+    staging_root: pathlib.Path,
+    *,
+    max_bundle_bytes: int = DEFAULT_MAX_BUNDLE_BYTES,
+    model_cfg: _cfg.ModelConfig | None = None,
+    return_weights: bool = False,
+    map_location: str | torch.device = "cpu",
+    st_avail_fn: Any = None,
+) -> tuple[dict[str, Any], dict[str, pathlib.Path], bool, int, str, dict[str, torch.Tensor] | None]:
+    """Delegate archive verification to ``_bundle_io`` and enforce tensor finiteness & variant match."""
+    avail_fn = (lambda: is_safetensors_available()) if st_avail_fn is None else st_avail_fn
+    load_now = bool(return_weights or avail_fn())
+    manifest, staged, all_stored, base_dim, base_dtype, weights = _bio._stage_and_verify(
+        bundle_path,
+        staging_root,
+        max_bundle_bytes=max_bundle_bytes,
+        model_cfg=model_cfg,
+        return_weights=load_now,
+        map_location=map_location if return_weights else "cpu",
+        st_avail_fn=avail_fn,
+    )
+    w_stage = staged[str(manifest["weights_file"])]
+    check_w = weights
+    if check_w is None and w_stage.suffix.lower() == ".pt":
+        check_w = _bio.load_bundle_weights(w_stage, map_location="cpu", _st_avail_fn=avail_fn)
+    if check_w is not None:
+        _validate_bundle_tensors(
+            check_w,
+            preset_name=str(manifest["preset"]),
+            variant_name=str(manifest["variant"]),
+            config_resolved=manifest.get("config_resolved") if isinstance(manifest.get("config_resolved"), Mapping) else None,
+            model_cfg=model_cfg,
+        )
+    return manifest, staged, all_stored, base_dim, base_dtype, (weights if return_weights else None)
+
+
 def read_verified_binpkg_weights(
     bundle_path: str | pathlib.Path,
     *,
@@ -241,13 +431,15 @@ def read_verified_binpkg_weights(
 ) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
     """Run full ``.binpkg`` security/manifest/SHA-256/SQLite validation and return ``(weights, manifest)``.
 
-    Stages inside a system temporary directory so read-only bundle media is supported. Loads
+    Stages inside ``paths.cache['tmp']`` so read-only bundle media is supported. Loads
     ``.pt`` strictly via ``weights_only=True`` (or ``safetensors`` via :func:`load_safetensors_dict`).
     """
     resolved = pathlib.Path(bundle_path).expanduser().resolve()
-    model_cfg = _cfg.load_model_config((repo_root or ROOT).resolve())
-    with tempfile.TemporaryDirectory(prefix="binpkg_read_") as td:
-        manifest, _, _, _, _, weights = _bio._stage_and_verify(
+    root = (repo_root or ROOT).resolve()
+    model_cfg = _cfg.load_model_config(root)
+    tmp_root = _staging_tmp_root(root)
+    with tempfile.TemporaryDirectory(prefix="binpkg_read_", dir=tmp_root) as td:
+        manifest, _, _, _, _, weights = _stage_and_verify(
             resolved,
             pathlib.Path(td),
             max_bundle_bytes=max_bundle_bytes,
@@ -458,6 +650,7 @@ def export_bundle(
     bundle_ver = _bio._safe_name(raw_ver, "bundle version")
 
     emb_cfg: dict[str, Any] | None = None
+    raw_payload: Mapping[str, Any] | None = None
     ckpt_extras: dict[str, Any] = {}
     detected_src = "model"
     if checkpoint is not None:
@@ -488,6 +681,17 @@ def export_bundle(
 
             raw_sd = build_variant_model(eff_cfg).state_dict()
         tensors = propagate_tied_ema(raw_sd, None, clone_tensors=True, target_device="cpu", target_dtype=target_dtype)
+
+    cfg_resolved_dict = _merge_embedded_config_overrides(
+        eff_cfg.to_dict(), emb_cfg, ckpt_extras, raw_payload, d_model=int(eff_cfg.preset.d_model)
+    )
+    _validate_bundle_tensors(
+        tensors,
+        preset_name=eff_cfg.preset_name,
+        variant_name=eff_cfg.variant_name,
+        config_resolved=cfg_resolved_dict,
+        model_cfg=model_cfg,
+    )
 
     final_src = detected_src if weights_source is None else weights_source
     _bio._req(final_src in {"ema", "model"}, f"weights_source must be 'ema' or 'model', got {final_src!r}")
@@ -550,9 +754,10 @@ def export_bundle(
         )
 
     w_file = "weights.pt" if resolved_fmt == "pt" else "weights.safetensors"
+    tmp_root = _staging_tmp_root(root, paths_cfg)
     tmp_zip = _unique_tmp_path(output_path)
     try:
-        with tempfile.TemporaryDirectory(prefix="binpkg_exp_") as td:
+        with tempfile.TemporaryDirectory(prefix="binpkg_exp_", dir=tmp_root) as td:
             staging = pathlib.Path(td)
             w_stage = staging / w_file
             if resolved_fmt == "safetensors":
@@ -625,8 +830,6 @@ def export_bundle(
             for arc, sf in staged:
                 sha_map[arc], sizes[arc] = _bio._sha256_file(sf)
 
-            cfg_resolved_dict = eff_cfg.to_dict()
-            cfg_resolved_dict["local_override_used"] = None
             now = dt.datetime.now(dt.UTC)
             manifest: dict[str, Any] = {
                 "bundle_format_version": BUNDLE_FORMAT_VERSION,
@@ -685,10 +888,12 @@ def inspect_bundle(
     if not resolved.is_file():
         raise FileNotFoundError(f"Bundle file not found: {resolved}")
     archive_size = resolved.stat().st_size
+    root = (repo_root or ROOT).resolve()
+    tmp_root = _staging_tmp_root(root)
     if verify:
-        model_cfg = _cfg.load_model_config((repo_root or ROOT).resolve())
-        with tempfile.TemporaryDirectory(prefix="binpkg_chk_") as td:
-            manifest, staged, all_stored, _, _, _ = _bio._stage_and_verify(
+        model_cfg = _cfg.load_model_config(root)
+        with tempfile.TemporaryDirectory(prefix="binpkg_chk_", dir=tmp_root) as td:
+            manifest, staged, all_stored, _, _, _ = _stage_and_verify(
                 resolved,
                 pathlib.Path(td),
                 max_bundle_bytes=max_bundle_bytes,
@@ -698,7 +903,7 @@ def inspect_bundle(
             return InspectResult(resolved, manifest, (MANIFEST_FILENAME, *sorted(staged)), all_stored, archive_size, True)
 
     _bio._req(archive_size <= max_bundle_bytes, f"Bundle size ({archive_size} B) exceeds max_bundle_bytes ({max_bundle_bytes} B)")
-    probe_root = pathlib.Path(tempfile.gettempdir()) / f".binpkg_probe_{uuid.uuid4().hex[:8]}"
+    probe_root = tmp_root / f".binpkg_probe_{uuid.uuid4().hex[:8]}"
     try:
         with zipfile.ZipFile(resolved, mode="r") as zf:
             entries, manifest, all_stored = _bio._read_zip_metadata(
@@ -738,9 +943,10 @@ def import_bundle(
     root = (repo_root or ROOT).resolve()
     paths_cfg, model_cfg = _cfg.load_paths_config(root), _cfg.load_model_config(root)
 
-    with tempfile.TemporaryDirectory(prefix="binpkg_imp_") as td:
+    tmp_root = _staging_tmp_root(root, paths_cfg)
+    with tempfile.TemporaryDirectory(prefix="binpkg_imp_", dir=tmp_root) as td:
         staging = pathlib.Path(td)
-        manifest, staged, _, base_dim, base_dtype, _ = _bio._stage_and_verify(
+        manifest, staged, _, base_dim, base_dtype, _ = _stage_and_verify(
             r_bundle,
             staging,
             max_bundle_bytes=max_bundle_bytes,

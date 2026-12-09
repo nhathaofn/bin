@@ -525,6 +525,9 @@ class SleepTrainer:
             "scheduler": copy.deepcopy(self.scheduler.state_dict()) if self.scheduler is not None else None,
             "cbp": self.cbp.state_dict() if self.cbp is not None else None,
             "global_step": int(self.global_step), "best_score": self.best_score,
+            "loss_stage_name": str(self.loss_stage_name),
+            "loss_weights": copy.deepcopy(self.loss_weights),
+            "rng_state": _capture_rng_state(),
         }
 
     @torch.no_grad()
@@ -550,6 +553,16 @@ class SleepTrainer:
             self.cbp.load_state_dict(snapshot["cbp"])
         self.global_step = int(snapshot.get("global_step", self.global_step))
         self.best_score = snapshot.get("best_score", self.best_score)
+        if (lsn := snapshot.get("loss_stage_name")) is not None:
+            ls_str = str(lsn)
+            if ls_str in self._loss_stages:
+                self.set_loss_stage(ls_str)
+            else:
+                self.loss_stage_name = ls_str
+            if snapshot.get("loss_weights") is not None:
+                self.loss_weights = copy.deepcopy(snapshot["loss_weights"])
+        if isinstance(snapshot.get("rng_state"), Mapping):
+            _restore_rng_state(snapshot["rng_state"])
 
     def evaluate_with_ema(self, eval_fn: Callable[[nn.Module], float]) -> tuple[float, bool]:
         """Evaluate *eval_fn(model)* in ``eval()`` + ``no_grad()`` using EMA weights if enabled."""
@@ -593,15 +606,20 @@ class SleepTrainer:
             torch.save(payload, target)
         return target
 
-    def save_rolling_checkpoint(self, run_dir: str | pathlib.Path, *, step: int | None = None, keep_last: int | None = None, metadata: Mapping[str, Any] | None = None) -> pathlib.Path:
-        """Save ``step_<N>.pt`` and prune older rolling files beyond ``keep_last``."""
+    @staticmethod
+    def _prune_rolling_checkpoints(run_dir: pathlib.Path, keep_last: int) -> None:
+        indexed = sorted(((int(m.group(1)), e) for e in run_dir.iterdir() if e.is_file() and (m := _STEP_CKPT_RE.match(e.name))), key=lambda p: p[0])
+        for _, stale in indexed[:-keep_last]:
+            stale.unlink(missing_ok=True)
+
+    def save_rolling_checkpoint(self, run_dir: str | pathlib.Path, *, step: int | None = None, keep_last: int | None = None, metadata: Mapping[str, Any] | None = None, prune: bool = True) -> pathlib.Path:
+        """Save ``step_<N>.pt`` and optionally prune older rolling files beyond ``keep_last``."""
         out_dir = pathlib.Path(run_dir)
         step_num = self.global_step if step is None else require_strict_int(step, "step", minimum=0)
         limit = self.cfg.checkpoint.keep_last if keep_last is None else require_strict_int(keep_last, "keep_last", minimum=1)
         saved = self.save_checkpoint(out_dir / f"step_{step_num}.pt", metadata=metadata)
-        indexed = sorted(((int(m.group(1)), e) for e in out_dir.iterdir() if e.is_file() and (m := _STEP_CKPT_RE.match(e.name))), key=lambda p: p[0])
-        for _, stale in indexed[:-limit]:
-            stale.unlink(missing_ok=True)
+        if prune:
+            self._prune_rolling_checkpoints(out_dir, limit)
         return saved
 
     def load_checkpoint(self, path: str | pathlib.Path, *, load_optimizer: bool = True, load_scheduler: bool = True, load_ema: bool = True, load_cbp: bool = True, load_rng_state: bool = True, strict: bool = True, allow_unsafe_pickle: bool = False) -> CheckpointState:
@@ -668,108 +686,146 @@ class SleepTrainer:
             raise ValueError("Either batch_iter or replay_manager must be provided")
         sched = self._sleep_schedules[schedule_name]
         n_steps = sched.steps if steps_override is None else require_strict_int(steps_override, "steps_override", minimum=1)
-        if loss_stage is not None:
-            self.set_loss_stage(loss_stage)
+        pre_snap = self.snapshot_trainer_state()
 
         run_paths: RunPaths | None = None
         out_dir: pathlib.Path | None = None
-        if run_dir is not None:
-            out_dir = pathlib.Path(run_dir)
-            out_dir.mkdir(parents=True, exist_ok=True)
-        elif runs_root is not None:
-            run_paths = create_run_dir(runs_root, self.cfg, tag=tag or f"sleep-{schedule_name}", repo_root=self.repo_root)
-            out_dir = run_paths.run_dir
-        metrics_file = (run_paths.metrics_file if run_paths else (out_dir / "metrics.jsonl")) if out_dir else None
-        stable_path = (out_dir / "stable.pt") if out_dir is not None else None
-        prev_stable_bytes: bytes | None = stable_path.read_bytes() if (stable_path is not None and stable_path.is_file()) else None
-
-        pre_snap = self.snapshot_trainer_state()
-        base_score = (
-            (require_finite_float(baseline_score, "baseline_score") if baseline_score is not None else self.evaluate_with_ema(regression_eval_fn)[0])
-            if (sched.run_regression_gate and regression_eval_fn is not None) else None
-        )
-        sp_applied = bool(sched.apply_shrink_perturb)
-        if sp_applied:
-            apply_shrink_perturb(self.model, cfg=self.cfg, use_mup=self.use_mup)
-
-        self._apply_lr_scale_to_optimizer(sched.lr_scale)
-        eff_warmup = 0 if (resume_from_stable or (warmup_override is None and sched.lr_schedule == "constant")) else (self.cfg.training.warmup_steps if warmup_override is None else require_strict_int(warmup_override, "warmup_override", minimum=0))
-        self.scheduler = WSDScheduler.from_config(self.optimizer, self.cfg, total_steps=n_steps, mode_override=sched.lr_schedule, warmup_override=eff_warmup)
-
-        start_step = self.global_step
-        rbs = self.cfg.hardware.batch_size if replay_batch_size is None else require_strict_int(replay_batch_size, "replay_batch_size", minimum=1)
-        rng_replay = random.Random(self.cfg.runtime.seed if replay_seed is None else int(replay_seed))
-        it: Iterator[Any] | None = None if (batch_iter is None or callable(batch_iter)) else iter(batch_iter)
-        step_metrics: list[SleepStepMetrics] = []
-        step_hist: dict[int, int] = {}
-        total_cbp = replay_sampled = 0
-        stable_ckpt = last_ckpt = best_ckpt = None
-        last_stable_saved_step = last_rolling_saved_step = None
+        stable_path: pathlib.Path | None = None
+        best_path: pathlib.Path | None = None
+        prev_stable_bytes: bytes | None = None
+        prev_best_bytes: bytes | None = None
         wrote_stable = False
+        wrote_best = False
+        created_rolling: list[pathlib.Path] = []
+        overwritten_rolling: dict[pathlib.Path, bytes] = {}
+        stable_ckpt = last_ckpt = best_ckpt = None
 
-        for idx in range(1, n_steps + 1):
-            if callable(batch_iter):
-                recs = replay_manager.sample_mix(rbs, rng=rng_replay) if replay_manager is not None else None
-                replay_sampled += int(recs is not None)
-                batch = _invoke_batch_fn(batch_iter, idx, recs)
-            elif it is not None:
-                try:
-                    batch = next(it)
-                except StopIteration:
-                    break
+        def _rollback_cycle() -> None:
+            nonlocal stable_ckpt, best_ckpt
+            self.restore_trainer_state(pre_snap)
+            if wrote_stable and stable_path is not None:
+                if prev_stable_bytes is not None:
+                    _atomic_write_bytes(stable_path, prev_stable_bytes)
+                    stable_ckpt = str(stable_path)
+                else:
+                    stable_path.unlink(missing_ok=True)
+                    stable_ckpt = None
+            if wrote_best and best_path is not None:
+                if prev_best_bytes is not None:
+                    _atomic_write_bytes(best_path, prev_best_bytes)
+                    best_ckpt = str(best_path)
+                else:
+                    best_path.unlink(missing_ok=True)
+                    best_ckpt = None
+            for rp in created_rolling:
+                rp.unlink(missing_ok=True)
+            for rp, raw_b in overwritten_rolling.items():
+                _atomic_write_bytes(rp, raw_b)
+
+        try:
+            if loss_stage is not None:
+                self.set_loss_stage(loss_stage)
+
+            if run_dir is not None:
+                out_dir = pathlib.Path(run_dir)
+                out_dir.mkdir(parents=True, exist_ok=True)
+            elif runs_root is not None:
+                run_paths = create_run_dir(runs_root, self.cfg, tag=tag or f"sleep-{schedule_name}", repo_root=self.repo_root)
+                out_dir = run_paths.run_dir
+            metrics_file = (run_paths.metrics_file if run_paths else (out_dir / "metrics.jsonl")) if out_dir else None
+            stable_path = (out_dir / "stable.pt") if out_dir is not None else None
+            best_path = (out_dir / "best.pt") if out_dir is not None else None
+            prev_stable_bytes = stable_path.read_bytes() if (stable_path is not None and stable_path.is_file()) else None
+            prev_best_bytes = best_path.read_bytes() if (best_path is not None and best_path.is_file()) else None
+
+            base_score = (
+                (require_finite_float(baseline_score, "baseline_score") if baseline_score is not None else self.evaluate_with_ema(regression_eval_fn)[0])
+                if (sched.run_regression_gate and regression_eval_fn is not None) else None
+            )
+            sp_applied = bool(sched.apply_shrink_perturb)
+            if sp_applied:
+                apply_shrink_perturb(self.model, cfg=self.cfg, use_mup=self.use_mup)
+
+            self._apply_lr_scale_to_optimizer(sched.lr_scale)
+            eff_warmup = 0 if (resume_from_stable or (warmup_override is None and sched.lr_schedule == "constant")) else (self.cfg.training.warmup_steps if warmup_override is None else require_strict_int(warmup_override, "warmup_override", minimum=0))
+            self.scheduler = WSDScheduler.from_config(self.optimizer, self.cfg, total_steps=n_steps, mode_override=sched.lr_schedule, warmup_override=eff_warmup)
+
+            start_step = self.global_step
+            rbs = self.cfg.hardware.batch_size if replay_batch_size is None else require_strict_int(replay_batch_size, "replay_batch_size", minimum=1)
+            rng_replay = random.Random(self.cfg.runtime.seed if replay_seed is None else int(replay_seed))
+            it: Iterator[Any] | None = None if (batch_iter is None or callable(batch_iter)) else iter(batch_iter)
+            step_metrics: list[SleepStepMetrics] = []
+            step_hist: dict[int, int] = {}
+            total_cbp = replay_sampled = 0
+            last_stable_saved_step = last_rolling_saved_step = None
+
+            for idx in range(1, n_steps + 1):
+                if callable(batch_iter):
+                    recs = replay_manager.sample_mix(rbs, rng=rng_replay) if replay_manager is not None else None
+                    replay_sampled += int(recs is not None)
+                    batch = _invoke_batch_fn(batch_iter, idx, recs)
+                elif it is not None:
+                    try:
+                        batch = next(it)
+                    except StopIteration:
+                        break
+                else:
+                    assert replay_manager is not None
+                    batch = replay_manager.sample_mix(rbs, rng=rng_replay)
+                    replay_sampled += 1
+
+                prev_gstep = self.global_step
+                sm = self.train_step(batch, loss_fn=loss_fn)
+                step_metrics.append(sm)
+                total_cbp += sm.cbp_replaced
+                if sm.steps_run is not None:
+                    step_hist[sm.steps_run] = step_hist.get(sm.steps_run, 0) + 1
+                if log_metrics and metrics_file is not None and (idx == 1 or idx % self.cfg.diagnostics.log_every_steps == 0 or idx == n_steps):
+                    append_jsonl(metrics_file, {"event": "sleep_step", "schedule": schedule_name, "cycle_step": idx, **sm.to_dict()})
+                stepped = (not sm.skipped_non_finite) and (self.global_step > prev_gstep)
+                if save_checkpoints and out_dir is not None and stepped:
+                    if self.scheduler.is_stable_end and last_stable_saved_step != self.scheduler.current_step:
+                        assert stable_path is not None
+                        stable_ckpt = str(self.save_checkpoint(stable_path, metadata={"schedule": schedule_name, "phase": "stable_end", "cycle_step": idx}))
+                        last_stable_saved_step, wrote_stable = self.scheduler.current_step, True
+                    if self.global_step % self.cfg.checkpoint.save_every_steps == 0 and last_rolling_saved_step != self.global_step:
+                        cand_roll = out_dir / f"step_{self.global_step}.pt"
+                        if cand_roll.is_file() and cand_roll not in overwritten_rolling and cand_roll not in created_rolling:
+                            overwritten_rolling[cand_roll] = cand_roll.read_bytes()
+                        elif not cand_roll.exists() and cand_roll not in created_rolling:
+                            created_rolling.append(cand_roll)
+                        self.save_rolling_checkpoint(out_dir, metadata={"schedule": schedule_name, "cycle_step": idx}, prune=False)
+                        last_rolling_saved_step = self.global_step
+
+            max_drop = float(self.cfg.memory.regression_max_drop)
+            if sched.run_regression_gate and regression_eval_fn is not None and base_score is not None:
+                post_score, used_ema = self.evaluate_with_ema(regression_eval_fn)
+                drop = base_score - post_score
+                if drop > max_drop + 1e-12:
+                    _rollback_cycle()
+                    gate = RegressionGateResult(True, base_score, post_score, drop, max_drop, False, True, used_ema, f"regression drop {drop:.4f} > max_allowed {max_drop:.4f}")
+                else:
+                    gate = RegressionGateResult(True, base_score, post_score, drop, max_drop, True, False, used_ema, "passed")
+                    if self.best_score is None or post_score > self.best_score:
+                        self.best_score = post_score
+                        if save_checkpoints and best_path is not None:
+                            best_ckpt = str(self.save_checkpoint(best_path, metadata={"schedule": schedule_name, "score": post_score}))
+                            wrote_best = True
             else:
-                assert replay_manager is not None
-                batch = replay_manager.sample_mix(rbs, rng=rng_replay)
-                replay_sampled += 1
+                gate = RegressionGateResult(False, None, None, None, max_drop, True, False, bool(self.ema is not None and self.cfg.training.ema.eval_use_ema), "skipped")
 
-            prev_gstep = self.global_step
-            sm = self.train_step(batch, loss_fn=loss_fn)
-            step_metrics.append(sm)
-            total_cbp += sm.cbp_replaced
-            if sm.steps_run is not None:
-                step_hist[sm.steps_run] = step_hist.get(sm.steps_run, 0) + 1
-            if log_metrics and metrics_file is not None and (idx == 1 or idx % self.cfg.diagnostics.log_every_steps == 0 or idx == n_steps):
-                append_jsonl(metrics_file, {"event": "sleep_step", "schedule": schedule_name, "cycle_step": idx, **sm.to_dict()})
-            stepped = (not sm.skipped_non_finite) and (self.global_step > prev_gstep)
-            if save_checkpoints and out_dir is not None and stepped:
-                if self.scheduler.is_stable_end and last_stable_saved_step != self.scheduler.current_step:
-                    assert stable_path is not None
-                    stable_ckpt = str(self.save_checkpoint(stable_path, metadata={"schedule": schedule_name, "phase": "stable_end", "cycle_step": idx}))
-                    last_stable_saved_step, wrote_stable = self.scheduler.current_step, True
-                if self.global_step % self.cfg.checkpoint.save_every_steps == 0 and last_rolling_saved_step != self.global_step:
-                    self.save_rolling_checkpoint(out_dir, metadata={"schedule": schedule_name, "cycle_step": idx})
-                    last_rolling_saved_step = self.global_step
-
-        max_drop = float(self.cfg.memory.regression_max_drop)
-        if sched.run_regression_gate and regression_eval_fn is not None and base_score is not None:
-            post_score, used_ema = self.evaluate_with_ema(regression_eval_fn)
-            drop = base_score - post_score
-            if drop > max_drop + 1e-12:
-                self.restore_trainer_state(pre_snap)
-                if wrote_stable and stable_path is not None:
-                    if prev_stable_bytes is not None:
-                        _atomic_write_bytes(stable_path, prev_stable_bytes)
-                        stable_ckpt = str(stable_path)
-                    else:
-                        stable_path.unlink(missing_ok=True)
-                        stable_ckpt = None
-                gate = RegressionGateResult(True, base_score, post_score, drop, max_drop, False, True, used_ema, f"regression drop {drop:.4f} > max_allowed {max_drop:.4f}")
-            else:
-                gate = RegressionGateResult(True, base_score, post_score, drop, max_drop, True, False, used_ema, "passed")
-                if self.best_score is None or post_score > self.best_score:
-                    self.best_score = post_score
-                    if save_checkpoints and out_dir is not None:
-                        best_ckpt = str(self.save_checkpoint(out_dir / "best.pt", metadata={"schedule": schedule_name, "score": post_score}))
-        else:
-            gate = RegressionGateResult(False, None, None, None, max_drop, True, False, bool(self.ema is not None and self.cfg.training.ema.eval_use_ema), "skipped")
-
-        induction_res = (
-            formula_inducer.induce_candidates(induction_examples, persist=induction_persist)
-            if (not gate.rolled_back and sched.run_formula_induction and formula_inducer is not None and induction_examples)
-            else None
-        )
-        if save_checkpoints and out_dir is not None:
-            last_ckpt = str(self.save_checkpoint(out_dir / "last.pt", metadata={"schedule": schedule_name, "rolled_back": gate.rolled_back}))
+            induction_res = (
+                formula_inducer.induce_candidates(induction_examples, persist=induction_persist)
+                if (not gate.rolled_back and sched.run_formula_induction and formula_inducer is not None and induction_examples)
+                else None
+            )
+            if save_checkpoints and out_dir is not None:
+                last_ckpt = str(self.save_checkpoint(out_dir / "last.pt", metadata={"schedule": schedule_name, "rolled_back": gate.rolled_back}))
+                if not gate.rolled_back and (created_rolling or overwritten_rolling):
+                    self._prune_rolling_checkpoints(out_dir, self.cfg.checkpoint.keep_last)
+        except BaseException:
+            _rollback_cycle()
+            raise
 
         fl = [m.total_loss for m in step_metrics if not m.skipped_non_finite and math.isfinite(m.total_loss)]
         result = SleepCycleResult(

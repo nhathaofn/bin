@@ -19,6 +19,7 @@ import pathlib
 import sys
 import tempfile
 import time
+import warnings
 from collections.abc import Iterator, Mapping, Sequence
 from typing import Any
 
@@ -38,11 +39,12 @@ from scripts._common import (  # noqa: E402
     DEFAULT_NUM_WORKERS,
     SUPPORTED_ABLATIONS,
     LoadedCheckpoint,
-    apply_checkpoint_to_model,
     apply_mup_logit_scale,
     assert_all_finite_json,
+    check_checkpoint_config_compat,
     ensure_repo_root,
     extract_mup_settings,
+    extract_verifier_sizes,
     extract_verifier_temperature,
     is_der_pp_enabled,
     load_unified_checkpoint,
@@ -84,6 +86,7 @@ from src.utils import require_strict_int  # noqa: E402
 
 SCHEMA_VERSION: int = 1
 DEFAULT_DISTRACTORS: int = 1000
+_EVAL_CKPT_DIR_ORDER: tuple[str, ...] = ("best.pt", "stable.pt", "last.pt")
 
 
 def parse_variants(raw: str | Sequence[str]) -> list[str]:
@@ -118,7 +121,8 @@ def _resolve_checkpoint_map(
             mapping[variants[0]] = single
             return mapping, preloaded
         ckpt = load_unified_checkpoint(
-            single, prefer_ema=prefer_ema, map_location="cpu", allow_unsafe_pickle=allow_unsafe_pickle
+            single, prefer_ema=prefer_ema, map_location="cpu",
+            dir_order=_EVAL_CKPT_DIR_ORDER, allow_unsafe_pickle=allow_unsafe_pickle,
         )
         inferred = str((ckpt.config_resolved or {}).get("variant_name", "")).strip().upper()
         if inferred in mapping:
@@ -419,6 +423,8 @@ def run_eval_suite(
     db_dir: str | pathlib.Path | None = None,
     smoke: bool = False,
     allow_unsafe_pickle: bool = False,
+    ver_n: int | None = None,
+    ver_cal_n: int | None = None,
     repo_root: pathlib.Path | None = None,
 ) -> dict[str, Any]:
     """Execute the full 7-metric evaluation suite and return a finite JSON-safe dict."""
@@ -449,6 +455,17 @@ def run_eval_suite(
     ckpt_map, preloaded_ckpts = _resolve_checkpoint_map(
         checkpoints, var_list, prefer_ema=ref_prefer_ema, allow_unsafe_pickle=allow_unsafe_pickle
     )
+    extra_ver_pairs: list[tuple[int, int]] = []
+    for vn_k, cp_v in ckpt_map.items():
+        if cp_v is None:
+            continue
+        if vn_k not in preloaded_ckpts:
+            preloaded_ckpts[vn_k] = load_unified_checkpoint(
+                cp_v, prefer_ema=ref_prefer_ema, map_location="cpu",
+                dir_order=_EVAL_CKPT_DIR_ORDER, allow_unsafe_pickle=allow_unsafe_pickle,
+            )
+        if (vs := extract_verifier_sizes(preloaded_ckpts[vn_k])) is not None:
+            extra_ver_pairs.append(vs)
 
     configure_torch_runtime(eff_ref)
     torch_dev = torch.device(eff_ref.device)
@@ -486,7 +503,8 @@ def run_eval_suite(
         tpl_path = pathlib.Path(tpl_dir)
         base_snap, user_snap = snapshot_store_pair(base_store, tpl_path, stem="eval_source")
         ds = build_eval_datasets(
-            base_store, eff_ref, model_config=model_cfg, seed=eff_seed, smoke=bool(smoke)
+            base_store, eff_ref, model_config=model_cfg, seed=eff_seed, smoke=bool(smoke),
+            ver_n=ver_n, ver_cal_n=ver_cal_n, extra_ver_pairs=extra_ver_pairs,
         )
         tpl_base_db, base_fact_count = prepare_distractor_snapshot(
             model_config=model_cfg,
@@ -533,16 +551,21 @@ def run_eval_suite(
             if ckpt_path is not None:
                 cached_ckpt = preloaded_ckpts.get(var_name)
                 if cached_ckpt is not None and prefer_ema == ref_prefer_ema:
+                    model_errs, train_errs = check_checkpoint_config_compat(cached_ckpt.config_resolved, veff, context=f"Eval ({var_name})")
+                    if model_errs:
+                        raise ValueError(model_errs[0])
                     loaded = _apply_preloaded_checkpoint(model, cached_ckpt, strict=True, device=torch_dev)
                 else:
-                    loaded = apply_checkpoint_to_model(
-                        model,
-                        ckpt_path,
-                        prefer_ema=prefer_ema,
-                        strict=True,
-                        device=torch_dev,
-                        allow_unsafe_pickle=allow_unsafe_pickle,
+                    raw_ckpt = load_unified_checkpoint(
+                        ckpt_path, prefer_ema=prefer_ema, map_location="cpu",
+                        dir_order=_EVAL_CKPT_DIR_ORDER, allow_unsafe_pickle=allow_unsafe_pickle,
                     )
+                    model_errs, train_errs = check_checkpoint_config_compat(raw_ckpt.config_resolved, veff, context=f"Eval ({var_name})")
+                    if model_errs:
+                        raise ValueError(model_errs[0])
+                    loaded = _apply_preloaded_checkpoint(model, raw_ckpt, strict=True, device=torch_dev)
+                for msg in train_errs:
+                    warnings.warn(msg, UserWarning, stacklevel=2)
                 ckpt_q_hat = loaded.conformal_q_hat
                 ckpt_intent_q_hat = loaded.intent_q_hat
                 ckpt_ver_temp = extract_verifier_temperature(loaded)
@@ -558,6 +581,7 @@ def run_eval_suite(
                     "verifier_temperature": (None if ckpt_ver_temp is None else list(ckpt_ver_temp)),
                     "use_mup": ckpt_mup,
                     "d_base": ckpt_db,
+                    "ablation_warnings": list(train_errs),
                 }
             else:
                 model.to(torch_dev)
@@ -792,6 +816,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="Exit non-zero (1) if parameter budget (<=3%%) or Rule-Abuse Litmus (<=0.15) fails.",
     )
     parser.add_argument(
+        "--ver-n",
+        type=int,
+        default=None,
+        help="Optional G3 verifier train examples per class to exclude from eval splits.",
+    )
+    parser.add_argument(
+        "--ver-cal-n",
+        type=int,
+        default=None,
+        help="Optional G3 verifier calibration examples per class to exclude from eval splits.",
+    )
+    parser.add_argument(
         "--allow-unsafe-pickle",
         action="store_true",
         help="Allow weights_only=False when loading trusted legacy .pt checkpoints.",
@@ -813,6 +849,8 @@ def main(argv: list[str] | None = None) -> int:
         distractors=args.distractors,
         db_dir=args.db_dir,
         smoke=bool(args.smoke),
+        ver_n=args.ver_n,
+        ver_cal_n=args.ver_cal_n,
         allow_unsafe_pickle=bool(args.allow_unsafe_pickle),
     )
     render_rich_report(report)

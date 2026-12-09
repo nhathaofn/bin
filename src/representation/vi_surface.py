@@ -273,11 +273,17 @@ class VietnameseSurfaceFrontend:
 
     def extract_wrappers(self, text: str) -> tuple[str, tuple[ExtractedWrapper, ...]]:
         """Extract configured Vietnamese ``Pragmatic Wrapper``s (prefix/suffix/circumfix)."""
+        norm_low = normalize_vi(text).lower()
+        is_unaccented = bool(norm_low) and norm_low == strip_vi_accents(norm_low)
+        # In unaccented VI, sentence-final "nha" collides with "nhà" (house), so require
+        # an explicit clause boundary separator (comma/semicolon/colon) before stripping.
+        comma_suffixes = frozenset({"nha"}) if is_unaccented else frozenset()
         return extract_pragmatic_wrappers(
             text,
             self.store,
             Lang.VI,
             comma_preferred_prefixes=frozenset({"này"}),
+            comma_preferred_suffixes=comma_suffixes,
             blocked_prefix_bigrams=_VI_PREFIX_COMPOUND_BLOCK,
             blocked_suffix_preceders=_VI_SUFFIX_PRECEDER_BLOCK,
             check_lexicon_prefix_compound=True,

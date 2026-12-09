@@ -656,9 +656,24 @@ class FormulaInducer:
                 arg_q[a.role.name].append(a.entity)
         role_ent, fr, fc, wh_set = {r: es[0] for r, es in arg_q.items()}, set(arg_q), {sc.connector.name for sc in frame.sub_clauses}, (_VI_WH if lang == _G.Lang.VI else _EN_WH)
         cur, role_spans, pred_hit, be_hits = 0, {}, None, []
+        pm = int(frame.predicate_modifiers)
+        want_neg = bool(pm & int(_G.ModifierFlag.NEG))
+        neg_set = (_VI_NEG | _VI_NEG_IMP) if lang == _G.Lang.VI else frozenset({"not", "cannot", "never"})
+        modal_groups: tuple[tuple[_G.ModifierFlag, frozenset[str]], ...] = (
+            (_G.ModifierFlag.CAN, frozenset({"có thể"}) if lang == _G.Lang.VI else frozenset({"can", "could", "cannot", "can't", "couldn't"})),
+            (_G.ModifierFlag.MUST, frozenset({"phải", "cần"}) if lang == _G.Lang.VI else frozenset({"must", "mustn't"})),
+            (_G.ModifierFlag.SHOULD, frozenset({"nên"}) if lang == _G.Lang.VI else frozenset({"should", "shouldn't"})),
+        )
+        vi_tense_groups: tuple[tuple[_G.ModifierFlag, frozenset[str]], ...] = (
+            (_G.ModifierFlag.PAST, frozenset({"đã", "vừa", "mới", "chưa"}) if want_neg else frozenset({"đã", "vừa", "mới"})),
+            (_G.ModifierFlag.PERF, frozenset({"đã", "chưa"}) if want_neg else frozenset({"đã"})),
+            (_G.ModifierFlag.PROG, frozenset({"đang"})),
+            (_G.ModifierFlag.FUT, frozenset({"sẽ", "sắp"})),
+        )
+        main_end = len(toks)
         for s in pat:
             k = s.kind.lower()
-            if k == "literal" and (s.text or "").strip() and not ((s.requires_role and s.requires_role not in fr) or (s.requires_connector and s.requires_connector not in fc) or (s.requires_mod and s.requires_mod in _G.ModifierFlag.__members__ and not (frame.predicate_modifiers & int(_G.ModifierFlag[s.requires_mod])))):
+            if k == "literal" and (s.text or "").strip() and not ((s.requires_role and s.requires_role not in fr) or (s.requires_connector and s.requires_connector not in fc) or (s.requires_mod and s.requires_mod in _G.ModifierFlag.__members__ and not (pm & int(_G.ModifierFlag[s.requires_mod])))):
                 hit = self._tok_seq_at(toks, _WORD_RE.findall(normalize_nfc(s.text).lower()) or normalize_nfc(s.text).lower().split(), cur)
                 if hit is None and not s.optional:
                     return False
@@ -677,6 +692,12 @@ class FormulaInducer:
                         return False
                 else:
                     pred_hit, cur = (s, hit), hit[1]
+            elif k == "neg":
+                if want_neg:
+                    ni = next((i for i in range(cur, len(toks)) if toks[i] in neg_set or (lang == _G.Lang.EN and toks[i].endswith("n't"))), None)
+                    if ni is None:
+                        return False
+                    cur = ni + 1
             elif k == "aux" and lang == _G.Lang.EN and s.aux_type == "be":
                 if (bi := next((i for i in range(cur, len(toks)) if toks[i] in _EN_BE), None)) is None:
                     if not s.optional:
@@ -684,6 +705,34 @@ class FormulaInducer:
                 else:
                     be_hits.append((s, bi))
                     cur = bi + 1
+            elif k == "aux" and lang == _G.Lang.EN and s.aux_type == "do":
+                di = next((i for i in range(cur, len(toks)) if toks[i] in _EN_DO or toks[i] in {"don't", "doesn't", "didn't"}), None)
+                if di is None:
+                    if not s.optional:
+                        return False
+                else:
+                    cur = di + 1
+            elif k == "aux" and s.aux_type == "modal":
+                req_m = [words for flg, words in modal_groups if pm & int(flg)]
+                if req_m:
+                    mh = next(
+                        ((i, i + sl) for i in range(cur, len(toks)) for sl in (2, 1) if i + sl <= len(toks) and " ".join(toks[i : i + sl]) in req_m[0]),
+                        None,
+                    )
+                    if mh is None:
+                        return False
+                    cur = mh[1]
+                elif not s.optional:
+                    return False
+            elif k == "aux" and lang == _G.Lang.VI and s.aux_type == "tense_vi":
+                req_t = [words for flg, words in vi_tense_groups if pm & int(flg)]
+                if req_t:
+                    ti = next((i for i in range(cur, len(toks)) if toks[i] in req_t[0]), None)
+                    if ti is None:
+                        return False
+                    cur = ti + 1
+                elif not s.optional:
+                    return False
             elif k == "wh" and s.role and arg_q.get(s.role):
                 arg_q[s.role].pop(0)
                 aw = wh_set | ({normalize_nfc(s.text).lower()} if (s.text or "").strip() else set())
@@ -692,8 +741,56 @@ class FormulaInducer:
                         return False
                 else:
                     cur = hw[1]
-            elif k == "clause" and s.connector and s.connector in fc and cur >= len(toks):
+            elif k == "clause" and s.connector and s.connector in fc:
+                if cur >= len(toks):
+                    return False
+                main_end = min(main_end, cur)
+        lit_toks = {w for s in pat if s.kind.lower() == "literal" and not s.requires_mod for w in _WORD_RE.findall(normalize_nfc(s.text or "").lower())}
+        def _in_role(idx: int) -> bool:
+            return any(a <= idx < b for a, b in role_spans.values())
+        has_neg = any(
+            (toks[i] in neg_set or (lang == _G.Lang.EN and toks[i].endswith("n't")))
+            and toks[i] not in lit_toks
+            and not (lang == _G.Lang.VI and frame.intent == _G.Intent.ASK_YN and i == main_end - 1 and toks[i] in {"không", "chưa"})
+            for i in range(main_end)
+            if not _in_role(i)
+        )
+        if has_neg != want_neg:
+            return False
+        def _has_phrase(words: frozenset[str], *, skip_vi_phai_la: bool = False) -> bool:
+            for i in range(main_end):
+                if _in_role(i):
+                    continue
+                for sl in (2, 1):
+                    if i + sl > main_end:
+                        continue
+                    if any(_in_role(j) for j in range(i, i + sl)):
+                        continue
+                    ph = " ".join(toks[i : i + sl])
+                    if ph not in words or (sl == 1 and ph in lit_toks):
+                        continue
+                    if skip_vi_phai_la and want_neg and ph == "phải" and i + 1 < main_end and toks[i + 1] == "là":
+                        continue
+                    return True
+            return False
+        for flg, words in modal_groups:
+            want_m = bool(pm & int(flg))
+            if _has_phrase(words, skip_vi_phai_la=(lang == _G.Lang.VI and flg == _G.ModifierFlag.MUST)) != want_m:
                 return False
+        fut_words = frozenset({"sẽ", "sắp"}) if lang == _G.Lang.VI else frozenset({"will", "would", "won't", "wouldn't"})
+        if bool(pm & int(_G.ModifierFlag.FUT)) != _has_phrase(fut_words):
+            return False
+        if lang == _G.Lang.VI:
+            has_tense_slot = any(s.kind.lower() == "aux" and s.aux_type == "tense_vi" for s in pat)
+            if has_tense_slot:
+                for flg, words in vi_tense_groups:
+                    if flg == _G.ModifierFlag.FUT:
+                        continue
+                    if (pm & int(flg)) and not _has_phrase(words):
+                        return False
+                if not (pm & int(_G.ModifierFlag.PAST | _G.ModifierFlag.PERF | _G.ModifierFlag.PROG | _G.ModifierFlag.FUT)):
+                    if _has_phrase(_VI_TENSE):
+                        return False
         return True if lang != _G.Lang.EN else self._check_en_agr(frame, toks, role_ent, role_spans, pred_hit, be_hits)
 
     def _rollback_cx(self, ci: int, cx_id: str, prev_st: str, tick: int) -> None:
@@ -710,9 +807,15 @@ class FormulaInducer:
         except (ValueError, LookupError, KeyError):
             return None
 
-    def verify_candidate(self, candidate_id: int, *, num_samples: int | None = None, min_accuracy: float | None = None, seed: int = 42, promote_on_pass: bool = True, regression_eval_fn: Callable[..., float] | None = None, baseline_score: float | None = None, construction_id: str | None = None, name: str | None = None, updated_tick: int = 0) -> VerificationReport:
-        """Run round-trip verification + optional regression gate (auto-rollback if drop > max_drop)."""
+    def verify_candidate(self, candidate_id: int, *, num_samples: int | None = None, min_accuracy: float | None = None, seed: int = 42, promote_on_pass: bool = False, force: bool = False, regression_eval_fn: Callable[..., float] | None = None, baseline_score: float | None = None, construction_id: str | None = None, name: str | None = None, updated_tick: int = 0) -> VerificationReport:
+        """Run round-trip verification + optional opt-in promotion & regression gate (auto-rollback if drop > max_drop)."""
+        if not isinstance(promote_on_pass, bool):
+            raise TypeError(f"promote_on_pass must be a bool, got {type(promote_on_pass).__name__}")
+        if not isinstance(force, bool):
+            raise TypeError(f"force must be a bool, got {type(force).__name__}")
         ci, tick = require_strict_int(candidate_id, "candidate_id"), require_strict_int(updated_tick, "updated_tick")
+        if baseline_score is not None:
+            require_finite_float(baseline_score, "baseline_score")
         row = next((r for r in self.store.list_induction_candidates(status=("CANDIDATE", "VERIFIED", "REJECTED")) if int(r["candidate_id"]) == ci), None)
         if row is None:
             raise KeyError(f"Induction candidate {candidate_id} not found")
@@ -741,8 +844,6 @@ class FormulaInducer:
         fail = "below_min_count" if int(row["match_count"]) < int(self.memory_config.formula_induction_min_count) else ("non_positive_mdl" if float(row["mdl_gain"]) <= 0.0 else ("surface_conflict" if int(row["conflicts"]) != 0 else ("below_roundtrip_accuracy" if (tested < tn or acc < req) else ("passed_not_promoted" if not promote_on_pass else None))))
         if fail is not None:
             return VerificationReport(ci, False, acc, tested, passed, None, fail)
-        sm = getattr(self.store, "memory_config", self.memory_config)
-        force = int(row["match_count"]) < int(sm.formula_induction_min_count) or tn < int(sm.formula_auto_verify_samples) or acc < float(sm.formula_auto_verify_accuracy)
         base_sc = require_finite_float(baseline_score, "baseline_score") if baseline_score is not None else (_eval_reg(regression_eval_fn, self.store) if regression_eval_fn is not None else None)
         cx_id = self.store.verify_induction_candidate(ci, construction_id=construction_id, name=name, force=force, updated_tick=tick)
         _SC.clear_store_cache(self.store)

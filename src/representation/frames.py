@@ -97,13 +97,26 @@ class FrameEntity:
         if isinstance(self.modifiers, IntFlag):
             object.__setattr__(self, "modifiers", int(self.modifiers))
 
-    def has_query(self) -> bool:
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, FrameEntity):
+            return NotImplemented
+        return _entities_equal(self, other, set())
+
+    def __hash__(self) -> int:
+        return _entity_hash(self, {})
+
+    def has_query(self, _visited: set[int] | None = None) -> bool:
         """Return True if this entity or any nested child carries a query marker."""
+        visited = set() if _visited is None else _visited
+        obj_id = id(self)
+        if obj_id in visited:
+            return False
+        visited.add(obj_id)
         if self.is_query or self.kind == NodeKind.QUERY_VAR:
             return True
-        if self.possessor is not None and self.possessor.has_query():
+        if self.possessor is not None and self.possessor.has_query(visited):
             return True
-        return any(child.has_query() for _, child in self.relations)
+        return any(child.has_query(visited) for _, child in self.relations)
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize to a JSON-serializable dict."""
@@ -303,6 +316,8 @@ class SemanticFrame:
         query_slots: list[int] = []
         query_seen: set[int] = set()
         encoded_shared: dict[int, tuple[int, tuple[Any, ...]]] = {}
+        sig_memo: _EntityKeyMemo = {}
+        sig_intern: _EntityKeyIntern = {}
 
         def _mark_query(sid: int) -> None:
             if sid not in query_seen:
@@ -311,7 +326,7 @@ class SemanticFrame:
 
         def _encode_entity(entity: FrameEntity) -> int:
             if entity.slot_hint is not None:
-                sig = _entity_canonical_signature(entity)
+                sig = _entity_canonical_signature(entity, _memo=sig_memo, _intern=sig_intern)
                 existing = encoded_shared.get(entity.slot_hint)
                 if existing is not None:
                     existing_sid, existing_sig = existing
@@ -550,6 +565,9 @@ class SemanticFrame:
                 and len(in_edges[dst]) == 1
             )
 
+        decode_sort_memo: _EntityKeyMemo = {}
+        decode_sort_intern: _EntityKeyIntern = {}
+
         def _decode_entity(sid: int) -> FrameEntity:
             if sid == root_sid or sid in active_clauses or sid in decoded_clauses:
                 raise ValueError(
@@ -600,14 +618,25 @@ class SemanticFrame:
                         )
                     )
 
-            poss_items.sort(key=lambda item: (item[0], _entity_sort_key(item[1])))
+            poss_items.sort(
+                key=lambda item: (
+                    item[0],
+                    _entity_sort_key(item[1], _memo=decode_sort_memo, _intern=decode_sort_intern),
+                )
+            )
             possessor: FrameEntity | None = None
             if poss_items:
                 possessor = poss_items[0][1]
                 for extra_col, extra_poss in poss_items[1:]:
                     rel_items.append((EdgeType.POSSESSOR, extra_col, extra_poss))
 
-            rel_items.sort(key=lambda item: (int(item[0]), item[1], _entity_sort_key(item[2])))
+            rel_items.sort(
+                key=lambda item: (
+                    int(item[0]),
+                    item[1],
+                    _entity_sort_key(item[2], _memo=decode_sort_memo, _intern=decode_sort_intern),
+                )
+            )
             rels = [(edge_t, child) for edge_t, _, child in rel_items]
 
             is_shared = len(in_edges[sid]) > 1
@@ -735,13 +764,21 @@ class SemanticFrame:
                     )
 
             arg_items.sort(
-                key=lambda item: (int(item[1].role), item[0], _entity_sort_key(item[1].entity))
+                key=lambda item: (
+                    int(item[1].role),
+                    item[0],
+                    _entity_sort_key(
+                        item[1].entity, _memo=decode_sort_memo, _intern=decode_sort_intern
+                    ),
+                )
             )
             sub_items.sort(
                 key=lambda item: (
                     int(item[1].connector),
                     item[0],
-                    _frame_sort_key(item[1].frame),
+                    _frame_sort_key(
+                        item[1].frame, _memo=decode_sort_memo, _intern=decode_sort_intern
+                    ),
                 )
             )
 
@@ -762,6 +799,7 @@ class SemanticFrame:
                 predicate_metadata=user_meta,
             )
 
+        raw_entity_only_theme: FrameArgument | None = None
         if entity_only_root is not None:
             # Canonical projection for bare entity-only graphs (e.g. TEACH_WORD: ENTITY --IS_A--> ENTITY)
             eroot = entity_only_root
@@ -807,7 +845,12 @@ class SemanticFrame:
                         ),
                     )
                 )
-            e_poss_items.sort(key=lambda item: (item[0], _entity_sort_key(item[1])))
+            e_poss_items.sort(
+                key=lambda item: (
+                    item[0],
+                    _entity_sort_key(item[1], _memo=decode_sort_memo, _intern=decode_sort_intern),
+                )
+            )
             e_poss: FrameEntity | None = e_poss_items[0][1] if e_poss_items else None
             for extra_col, extra_poss in e_poss_items[1:]:
                 promoted_args.append(
@@ -826,11 +869,16 @@ class SemanticFrame:
                 slot_hint=None,
                 metadata=enode.metadata,
             )
-            promoted_args.append(
-                (wl_colors[eroot], FrameArgument(role=EdgeType.THEME, entity=theme_ent))
-            )
+            raw_entity_only_theme = FrameArgument(role=EdgeType.THEME, entity=theme_ent)
+            promoted_args.append((wl_colors[eroot], raw_entity_only_theme))
             promoted_args.sort(
-                key=lambda item: (int(item[1].role), item[0], _entity_sort_key(item[1].entity))
+                key=lambda item: (
+                    int(item[1].role),
+                    item[0],
+                    _entity_sort_key(
+                        item[1].entity, _memo=decode_sort_memo, _intern=decode_sort_intern
+                    ),
+                )
             )
             raw_frame = cls(
                 intent=graph.intent,
@@ -854,51 +902,123 @@ class SemanticFrame:
             )
 
         # Canonicalize shared entity slot_hints to 0, 1, ... in deterministic traversal order,
-        # then re-sort sibling tuples using canonical slot_hints so even automorphic shared
-        # nodes produce an identical SemanticFrame under arbitrary slot permutations.
+        # then re-sort sibling tuples (including pooling primary possessor with extra POSSESSOR
+        # edges) using canonical slot_hints. Memoized per entity object to stay linear on DAGs.
+        canon_entity_cache: dict[int, FrameEntity] = {}
+        canon_sort_memo: _EntityKeyMemo = {}
+        canon_sort_intern: _EntityKeyIntern = {}
+
+        def _canon_ent_key(entity: FrameEntity) -> tuple[Any, ...]:
+            return _entity_sort_key(
+                entity,
+                include_slot_hint=True,
+                _memo=canon_sort_memo,
+                _intern=canon_sort_intern,
+            )
+
         def _canonicalize_entity(ent: FrameEntity) -> FrameEntity:
+            ent_id = id(ent)
+            cached = canon_entity_cache.get(ent_id)
+            if cached is not None:
+                return cached
             raw_hint = ent.slot_hint
             new_hint: int | None = None
             if raw_hint is not None:
                 if raw_hint not in shared_hint_map:
                     shared_hint_map[raw_hint] = len(shared_hint_map)
                 new_hint = shared_hint_map[raw_hint]
-            new_poss = None if ent.possessor is None else _canonicalize_entity(ent.possessor)
-            new_rels = tuple(
-                sorted(
-                    ((rel, _canonicalize_entity(child)) for rel, child in ent.relations),
-                    key=lambda pair: (
-                        int(pair[0]),
-                        _entity_sort_key(pair[1], include_slot_hint=True),
-                    ),
+            poss_pool: list[FrameEntity] = []
+            rel_list: list[tuple[EdgeType, FrameEntity]] = []
+            if ent.possessor is not None:
+                poss_pool.append(_canonicalize_entity(ent.possessor))
+            for rel, child in ent.relations:
+                c_child = _canonicalize_entity(child)
+                if rel == EdgeType.POSSESSOR:
+                    poss_pool.append(c_child)
+                else:
+                    rel_list.append((rel, c_child))
+            new_poss: FrameEntity | None = None
+            if poss_pool:
+                poss_pool.sort(key=_canon_ent_key)
+                new_poss = poss_pool[0]
+                for extra_poss in poss_pool[1:]:
+                    rel_list.append((EdgeType.POSSESSOR, extra_poss))
+            rel_list.sort(key=lambda pair: (int(pair[0]), _canon_ent_key(pair[1])))
+            new_rels = tuple(rel_list)
+            rels_unchanged = len(new_rels) == len(ent.relations) and all(
+                r1 == r2 and c1 is c2
+                for (r1, c1), (r2, c2) in zip(new_rels, ent.relations, strict=True)
+            )
+            if new_hint == ent.slot_hint and new_poss is ent.possessor and rels_unchanged:
+                result = ent
+            else:
+                result = FrameEntity(
+                    concept_id=ent.concept_id,
+                    kind=ent.kind,
+                    modifiers=ent.modifiers,
+                    properties=ent.properties,
+                    quantity=ent.quantity,
+                    possessor=new_poss,
+                    relations=new_rels,
+                    literal_value=ent.literal_value,
+                    is_query=ent.is_query,
+                    slot_hint=new_hint,
+                    metadata=ent.metadata,
                 )
-            )
-            if new_hint == ent.slot_hint and new_poss is ent.possessor and new_rels == ent.relations:
-                return ent
-            return FrameEntity(
-                concept_id=ent.concept_id,
-                kind=ent.kind,
-                modifiers=ent.modifiers,
-                properties=ent.properties,
-                quantity=ent.quantity,
-                possessor=new_poss,
-                relations=new_rels,
-                literal_value=ent.literal_value,
-                is_query=ent.is_query,
-                slot_hint=new_hint,
-                metadata=ent.metadata,
-            )
+            canon_entity_cache[ent_id] = result
+            return result
 
         def _canonicalize_frame(fr: SemanticFrame) -> SemanticFrame:
-            new_args = tuple(
-                sorted(
-                    (
-                        FrameArgument(role=a.role, entity=_canonicalize_entity(a.entity))
-                        for a in fr.arguments
-                    ),
-                    key=lambda a: (int(a.role), _entity_sort_key(a.entity, include_slot_hint=True)),
+            mapped_args: list[tuple[bool, FrameArgument]] = [
+                (
+                    raw_entity_only_theme is not None and a is raw_entity_only_theme,
+                    FrameArgument(role=a.role, entity=_canonicalize_entity(a.entity)),
                 )
-            )
+                for a in fr.arguments
+            ]
+            if raw_entity_only_theme is not None and fr is raw_frame:
+                poss_pool_root: list[FrameEntity] = []
+                other_args: list[FrameArgument] = []
+                theme_root: FrameEntity | None = None
+                for is_root_theme, arg in mapped_args:
+                    if is_root_theme:
+                        theme_root = arg.entity
+                        if theme_root.possessor is not None:
+                            poss_pool_root.append(theme_root.possessor)
+                    elif arg.role == EdgeType.POSSESSOR:
+                        poss_pool_root.append(arg.entity)
+                    else:
+                        other_args.append(arg)
+                if theme_root is not None:
+                    new_root_poss: FrameEntity | None = None
+                    if poss_pool_root:
+                        poss_pool_root.sort(key=_canon_ent_key)
+                        new_root_poss = poss_pool_root[0]
+                        for extra_poss in poss_pool_root[1:]:
+                            other_args.append(
+                                FrameArgument(role=EdgeType.POSSESSOR, entity=extra_poss)
+                            )
+                    if new_root_poss is not theme_root.possessor:
+                        theme_root = FrameEntity(
+                            concept_id=theme_root.concept_id,
+                            kind=theme_root.kind,
+                            modifiers=theme_root.modifiers,
+                            properties=theme_root.properties,
+                            quantity=theme_root.quantity,
+                            possessor=new_root_poss,
+                            relations=theme_root.relations,
+                            literal_value=theme_root.literal_value,
+                            is_query=theme_root.is_query,
+                            slot_hint=theme_root.slot_hint,
+                            metadata=theme_root.metadata,
+                        )
+                    other_args.append(FrameArgument(role=EdgeType.THEME, entity=theme_root))
+                    arg_list = other_args
+                else:
+                    arg_list = [arg for _, arg in mapped_args]
+            else:
+                arg_list = [arg for _, arg in mapped_args]
+            new_args = tuple(sorted(arg_list, key=lambda a: (int(a.role), _canon_ent_key(a.entity))))
             new_subs = tuple(
                 sorted(
                     (
@@ -907,7 +1027,12 @@ class SemanticFrame:
                     ),
                     key=lambda s: (
                         int(s.connector),
-                        _frame_sort_key(s.frame, include_slot_hint=True),
+                        _frame_sort_key(
+                            s.frame,
+                            include_slot_hint=True,
+                            _memo=canon_sort_memo,
+                            _intern=canon_sort_intern,
+                        ),
                     ),
                 )
             )
@@ -1030,29 +1155,156 @@ def _canonical_wl_colors(
     return colors
 
 
-def _entity_canonical_signature(entity: FrameEntity) -> tuple[Any, ...]:
-    return (
+_EntityKeyMemo = dict[int, tuple[int, tuple[Any, ...]]]
+_EntityKeyIntern = dict[tuple[Any, ...], tuple[int, tuple[Any, ...]]]
+
+
+def _entities_equal(a: FrameEntity, b: FrameEntity, eq_memo: set[tuple[int, int]]) -> bool:
+    if a is b:
+        return True
+    pair = (id(a), id(b))
+    if pair in eq_memo:
+        return True
+    if (
+        a.concept_id != b.concept_id
+        or a.kind != b.kind
+        or a.modifiers != b.modifiers
+        or a.properties != b.properties
+        or a.quantity != b.quantity
+        or a.literal_value != b.literal_value
+        or a.is_query != b.is_query
+        or a.slot_hint != b.slot_hint
+        or a.metadata != b.metadata
+        or len(a.relations) != len(b.relations)
+    ):
+        return False
+    if (a.possessor is None) != (b.possessor is None):
+        return False
+    if a.possessor is not None and b.possessor is not None:
+        if not _entities_equal(a.possessor, b.possessor, eq_memo):
+            return False
+    for (ra, ca), (rb, cb) in zip(a.relations, b.relations, strict=True):
+        if ra != rb or not _entities_equal(ca, cb, eq_memo):
+            return False
+    eq_memo.add(pair)
+    return True
+
+
+def _entity_hash(entity: FrameEntity, memo: dict[int, int]) -> int:
+    obj_id = id(entity)
+    cached = memo.get(obj_id)
+    if cached is not None:
+        return cached
+    poss_h = None if entity.possessor is None else _entity_hash(entity.possessor, memo)
+    rels_h = tuple((rel, _entity_hash(child, memo)) for rel, child in entity.relations)
+    h = hash(
+        (
+            entity.concept_id,
+            entity.kind,
+            entity.modifiers,
+            entity.properties,
+            entity.quantity,
+            poss_h,
+            rels_h,
+            entity.literal_value,
+            entity.is_query,
+            entity.slot_hint,
+            entity.metadata,
+        )
+    )
+    memo[obj_id] = h
+    return h
+
+
+def _entity_canonical_sig_entry(
+    entity: FrameEntity,
+    *,
+    memo: _EntityKeyMemo,
+    intern: _EntityKeyIntern,
+) -> tuple[int, tuple[Any, ...]]:
+    obj_id = id(entity)
+    cached = memo.get(obj_id)
+    if cached is not None:
+        return cached
+    if entity.possessor is None:
+        poss_id = -1
+        poss_sig: tuple[Any, ...] = (0,)
+    else:
+        poss_id, p_sig = _entity_canonical_sig_entry(entity.possessor, memo=memo, intern=intern)
+        poss_sig = (1, p_sig)
+    rel_entries = [
+        (int(rel), *_entity_canonical_sig_entry(child, memo=memo, intern=intern))
+        for rel, child in entity.relations
+    ]
+    rel_entries.sort(key=lambda item: (item[0], item[2]))
+    rel_ids = tuple((rel_i, c_uid) for rel_i, c_uid, _ in rel_entries)
+    rel_sigs = tuple((rel_i, c_sig) for rel_i, _, c_sig in rel_entries)
+    head = (
         int(entity.kind),
-        entity.concept_id,
+        (0,) if entity.concept_id is None else (1, entity.concept_id),
         int(entity.modifiers),
-        entity.literal_value,
+        (0,) if entity.literal_value is None else (1, entity.literal_value),
         bool(entity.is_query),
-        entity.slot_hint,
+        (0,) if entity.slot_hint is None else (1, entity.slot_hint),
         tuple(sorted(entity.metadata)),
         tuple(sorted(entity.properties)),
-        entity.quantity,
-        None if entity.possessor is None else _entity_canonical_signature(entity.possessor),
-        tuple(
-            sorted(
-                ((int(rel), _entity_canonical_signature(child)) for rel, child in entity.relations),
-                key=lambda item: (item[0], repr(item[1])),
-            )
-        ),
+        (0,) if entity.quantity is None else (1, entity.quantity),
     )
+    flat = (*head, poss_id, rel_ids)
+    entry = intern.get(flat)
+    if entry is None:
+        entry = (len(intern), (*head, poss_sig, rel_sigs))
+        intern[flat] = entry
+    memo[obj_id] = entry
+    return entry
 
 
-def _entity_sort_key(entity: FrameEntity, *, include_slot_hint: bool = False) -> tuple[Any, ...]:
-    return (
+def _entity_canonical_signature(
+    entity: FrameEntity,
+    *,
+    _memo: _EntityKeyMemo | None = None,
+    _intern: _EntityKeyIntern | None = None,
+) -> tuple[Any, ...]:
+    memo: _EntityKeyMemo = {} if _memo is None else _memo
+    intern: _EntityKeyIntern = {} if _intern is None else _intern
+    return _entity_canonical_sig_entry(entity, memo=memo, intern=intern)[1]
+
+
+def _entity_sort_key_entry(
+    entity: FrameEntity,
+    *,
+    include_slot_hint: bool,
+    memo: _EntityKeyMemo,
+    intern: _EntityKeyIntern,
+) -> tuple[int, tuple[Any, ...]]:
+    obj_id = id(entity)
+    cached = memo.get(obj_id)
+    if cached is not None:
+        return cached
+    if entity.possessor is None:
+        poss_id = -1
+        poss_key: tuple[Any, ...] = ()
+    else:
+        poss_id, p_key = _entity_sort_key_entry(
+            entity.possessor,
+            include_slot_hint=include_slot_hint,
+            memo=memo,
+            intern=intern,
+        )
+        poss_key = (1, p_key)
+    rel_ids: list[tuple[int, int]] = []
+    rel_keys: list[tuple[int, tuple[Any, ...]]] = []
+    for rel, child in entity.relations:
+        c_uid, c_key = _entity_sort_key_entry(
+            child,
+            include_slot_hint=include_slot_hint,
+            memo=memo,
+            intern=intern,
+        )
+        rel_i = int(rel)
+        rel_ids.append((rel_i, c_uid))
+        rel_keys.append((rel_i, c_key))
+    head = (
         int(entity.kind),
         "" if entity.concept_id is None else entity.concept_id,
         entity.concept_id is not None,
@@ -1065,17 +1317,39 @@ def _entity_sort_key(entity: FrameEntity, *, include_slot_hint: bool = False) ->
         tuple(sorted(entity.properties)),
         "" if entity.quantity is None else entity.quantity,
         entity.quantity is not None,
-        ()
-        if entity.possessor is None
-        else (1, _entity_sort_key(entity.possessor, include_slot_hint=include_slot_hint)),
-        tuple(
-            (int(rel), _entity_sort_key(child, include_slot_hint=include_slot_hint))
-            for rel, child in entity.relations
-        ),
     )
+    flat = (*head, poss_id, tuple(rel_ids))
+    entry = intern.get(flat)
+    if entry is None:
+        entry = (len(intern), (*head, poss_key, tuple(rel_keys)))
+        intern[flat] = entry
+    memo[obj_id] = entry
+    return entry
 
 
-def _frame_sort_key(frame: SemanticFrame, *, include_slot_hint: bool = False) -> tuple[Any, ...]:
+def _entity_sort_key(
+    entity: FrameEntity,
+    *,
+    include_slot_hint: bool = False,
+    _memo: _EntityKeyMemo | None = None,
+    _intern: _EntityKeyIntern | None = None,
+) -> tuple[Any, ...]:
+    memo: _EntityKeyMemo = {} if _memo is None else _memo
+    intern: _EntityKeyIntern = {} if _intern is None else _intern
+    return _entity_sort_key_entry(
+        entity, include_slot_hint=include_slot_hint, memo=memo, intern=intern
+    )[1]
+
+
+def _frame_sort_key(
+    frame: SemanticFrame,
+    *,
+    include_slot_hint: bool = False,
+    _memo: _EntityKeyMemo | None = None,
+    _intern: _EntityKeyIntern | None = None,
+) -> tuple[Any, ...]:
+    memo: _EntityKeyMemo = {} if _memo is None else _memo
+    intern: _EntityKeyIntern = {} if _intern is None else _intern
     return (
         int(frame.intent),
         "" if frame.predicate is None else frame.predicate,
@@ -1086,11 +1360,21 @@ def _frame_sort_key(frame: SemanticFrame, *, include_slot_hint: bool = False) ->
         frame.predicate_literal_value is not None,
         tuple(sorted(frame.predicate_metadata)),
         tuple(
-            (int(a.role), _entity_sort_key(a.entity, include_slot_hint=include_slot_hint))
+            (
+                int(a.role),
+                _entity_sort_key(
+                    a.entity, include_slot_hint=include_slot_hint, _memo=memo, _intern=intern
+                ),
+            )
             for a in frame.arguments
         ),
         tuple(
-            (int(s.connector), _frame_sort_key(s.frame, include_slot_hint=include_slot_hint))
+            (
+                int(s.connector),
+                _frame_sort_key(
+                    s.frame, include_slot_hint=include_slot_hint, _memo=memo, _intern=intern
+                ),
+            )
             for s in frame.sub_clauses
         ),
         -1 if frame.target_lang is None else int(frame.target_lang),
@@ -1100,11 +1384,18 @@ def _frame_sort_key(frame: SemanticFrame, *, include_slot_hint: bool = False) ->
     )
 
 
-def _collect_slot_hints(frame: SemanticFrame, out: set[int]) -> None:
+def _collect_slot_hints(
+    frame: SemanticFrame, out: set[int], _visited: set[int] | None = None
+) -> None:
+    visited = set() if _visited is None else _visited
     if frame.predicate_slot_hint is not None:
         out.add(frame.predicate_slot_hint)
 
     def _walk_entity(entity: FrameEntity) -> None:
+        obj_id = id(entity)
+        if obj_id in visited:
+            return
+        visited.add(obj_id)
         if entity.slot_hint is not None:
             out.add(entity.slot_hint)
         if entity.possessor is not None:
@@ -1115,7 +1406,7 @@ def _collect_slot_hints(frame: SemanticFrame, out: set[int]) -> None:
     for arg in frame.arguments:
         _walk_entity(arg.entity)
     for sub in frame.sub_clauses:
-        _collect_slot_hints(sub.frame, out)
+        _collect_slot_hints(sub.frame, out, visited)
 
 
 # ---------------------------------------------------------------------------
@@ -1218,22 +1509,31 @@ def check_frame(
 
     clause_hints: set[int] = set()
     shared_entities: dict[int, tuple[Any, ...]] = {}
+    validated_entities: dict[int, tuple[int | None, bool, int]] = {}
+    sig_memo: _EntityKeyMemo = {}
+    sig_intern: _EntityKeyIntern = {}
     active_entity_ids: set[int] = set()
     active_clause_ids: set[int] = set()
     node_count = 0
 
     def _validate_entity(
         entity: Any, path: str, *, count_nodes: bool = True
-    ) -> tuple[int | None, bool]:
+    ) -> tuple[int | None, bool, int]:
         nonlocal node_count
         if not isinstance(entity, FrameEntity):
             violations.append(f"{path}: expected FrameEntity, got {type(entity).__name__}")
-            return None, False
+            return None, False, 0
 
         ent_obj_id = id(entity)
         if ent_obj_id in active_entity_ids:
             violations.append(f"{path}: cyclic FrameEntity object reference")
-            return None, False
+            return None, False, 0
+        cached_val = validated_entities.get(ent_obj_id)
+        if cached_val is not None:
+            c_hint, c_ok, c_repeat_nodes = cached_val
+            if count_nodes and c_repeat_nodes > 0:
+                node_count += c_repeat_nodes
+            return c_hint, c_ok, c_repeat_nodes
         active_entity_ids.add(ent_obj_id)
 
         sig_safe = True
@@ -1255,6 +1555,7 @@ def check_frame(
         if entity.concept_id is not None:
             if not isinstance(entity.concept_id, str) or not entity.concept_id.strip():
                 violations.append(f"{path}: concept_id must be non-empty when set")
+                sig_safe = False
             elif is_arbitrary_var_name(entity.concept_id):
                 violations.append(
                     f"{path}: concept_id {entity.concept_id!r} violates ReCOGS "
@@ -1263,11 +1564,13 @@ def check_frame(
 
         if entity.literal_value is not None and not isinstance(entity.literal_value, str):
             violations.append(f"{path}: literal_value must be str or None")
+            sig_safe = False
 
         if entity.quantity is not None and (
             not isinstance(entity.quantity, str) or not entity.quantity.strip()
         ):
             violations.append(f"{path}: quantity must be a non-empty string when set")
+            sig_safe = False
 
         if not isinstance(entity.properties, tuple):
             violations.append(
@@ -1327,14 +1630,17 @@ def check_frame(
         # Always recurse into children (even for repeated parent slot_hints!) so invalid
         # child slot_hints, colliding child hints, or bad types are never bypassed.
         should_count = count_nodes and not is_repeat
+        self_nodes = 1 + prop_count + (1 if entity.quantity is not None else 0)
+        unhinted_child_nodes = 0
         if should_count:
-            node_count += 1 + prop_count + (1 if entity.quantity is not None else 0)
+            node_count += self_nodes
 
         seen_child_edges: set[tuple[EdgeType, int]] = set()
         if entity.possessor is not None:
-            poss_hint, poss_ok = _validate_entity(
+            poss_hint, poss_ok, poss_repeat = _validate_entity(
                 entity.possessor, f"{path}.possessor", count_nodes=should_count
             )
+            unhinted_child_nodes = min(unhinted_child_nodes + poss_repeat, m + 1)
             if not poss_ok:
                 sig_safe = False
             if poss_hint is not None:
@@ -1363,9 +1669,10 @@ def check_frame(
                         f"{path}.relations[{r_idx}]: NL SemanticFrame cannot use code edge type "
                         f"{rel_edge.name}"
                     )
-                child_hint, child_ok = _validate_entity(
+                child_hint, child_ok, child_repeat = _validate_entity(
                     child, f"{path}.relations[{r_idx}]", count_nodes=should_count
                 )
+                unhinted_child_nodes = min(unhinted_child_nodes + child_repeat, m + 1)
                 if not child_ok:
                     sig_safe = False
                 if child_hint is not None and isinstance(rel_edge, EdgeType):
@@ -1378,7 +1685,7 @@ def check_frame(
                     seen_child_edges.add(key)
 
         if valid_hint is not None and sig_safe:
-            sig = _entity_canonical_signature(entity)
+            sig = _entity_canonical_signature(entity, _memo=sig_memo, _intern=sig_intern)
             prev = shared_entities.get(valid_hint)
             if prev is not None:
                 if prev != sig:
@@ -1388,8 +1695,10 @@ def check_frame(
             else:
                 shared_entities[valid_hint] = sig
 
+        repeat_nodes = 0 if valid_hint is not None else min(self_nodes + unhinted_child_nodes, m + 1)
+        validated_entities[ent_obj_id] = (valid_hint, sig_safe, repeat_nodes)
         active_entity_ids.remove(ent_obj_id)
-        return valid_hint, sig_safe
+        return valid_hint, sig_safe, repeat_nodes
 
     def _validate_clause(clause: Any, cur_depth: int, path: str) -> None:
         nonlocal node_count
@@ -1525,7 +1834,7 @@ def check_frame(
                         f"{path}.arguments[{a_idx}]: clause-connector role {arg.role.name} "
                         f"with {arg.entity.kind.name} entity must be encoded in sub_clauses"
                     )
-                ent_hint, _ = _validate_entity(arg.entity, f"{path}.arguments[{a_idx}]")
+                ent_hint, _, _ = _validate_entity(arg.entity, f"{path}.arguments[{a_idx}]")
                 if ent_hint is not None and isinstance(arg.role, EdgeType):
                     key = (arg.role, ent_hint)
                     if key in seen_arg_edges:

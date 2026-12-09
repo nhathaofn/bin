@@ -22,23 +22,30 @@ from rich.text import Text
 from scripts._common import (
     SurfaceBatchCollator,
     encode_batch_facts,
+    is_der_pp_enabled,
     make_curriculum_generator,
     move_batch_to_device,
 )
+from scripts._train_helpers import compute_batch_loss, eval_composite_metrics
 from src.core import count_parameters
 from src.core.brain import _VI_CHARS
+from src.core.layers import masked_mean_pool
 from src.env.curriculum_gen import CurriculumExample
 from src.env.interface import Action, Feedback
 from src.env.mini_world import AVAILABLE_ACTIONS, MiniWorld
 from src.learning.formula_inducer import CorePatternSlot, ObservedUtterance
-from src.learning.losses import der_pp_loss, parse_loss, reason_loss, simpo_loss, verifier_loss
+from src.learning.losses import compute_staged_loss, der_pp_loss, parse_loss, simpo_loss
 from src.learning.replay import ReplayRecord
 from src.learning.sleep_trainer import SleepCycleResult, SleepTrainer
 from src.memory.facts import MULTI_VALUED_REL_TYPES
 from src.memory.store import VALID_FACT_KINDS, MemoryStore
 from src.representation.frames import SemanticFrame, validate_frame
-from src.representation.graph import BinGraph, Domain, EdgeType, Intent, Lang
-from src.representation.surface_common import clear_store_cache, scoped_store_cache
+from src.representation.graph import BinGraph, Domain, EdgeType, Intent, Lang, ModifierFlag
+from src.representation.surface_common import (
+    clear_store_cache,
+    scoped_store_cache,
+    select_construction_parsed,
+)
 from src.utils import json_loads, normalize_nfc, strip_vi_accents
 
 if TYPE_CHECKING:
@@ -357,8 +364,9 @@ def _is_competing_fact(row_dst: str, row_pol: int, dst_id: str, pol: int, is_exc
 
 
 def _find_competing_definitional(store: MemoryStore, src_id: str, rel_type: str, dst_id: str, pol: int, *, exclude_main_id: int | None = None) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Return ``(main_competing, pack_competing)`` active SEED/VERIFIED ``DEFINITIONAL`` rows without cross-DB dedup."""
+    """Return ``(main_competing, pack_competing)`` active SEED/VERIFIED ``DEFINITIONAL`` & ontology rows."""
     is_excl, main_c, pack_c = (rel_type not in MULTI_VALUED_REL_TYPES), [], []
+    seen_pos: set[tuple[str, str, str, str]] = set()
     for db in ("main", *store.attached_packs):
         if db != "main" and store.conn.execute(f'SELECT 1 FROM "{db}".sqlite_master WHERE type=? AND name=?', ("table", "semantic_facts")).fetchone() is None:
             continue
@@ -366,8 +374,18 @@ def _find_competing_definitional(store: MemoryStore, src_id: str, rel_type: str,
         for r in rows:
             if db == "main" and exclude_main_id is not None and int(r["fact_id"]) == int(exclude_main_id):
                 continue
-            if _is_competing_fact(str(r["dst_id"]), int(r["polarity"]), dst_id, pol, is_excl):
-                (main_c if db == "main" else pack_c).append({"fact_id": int(r["fact_id"]), "src_id": str(r["src_id"]), "rel_type": str(r["rel_type"]), "dst_id": str(r["dst_id"]), "polarity": int(r["polarity"]), "status": str(r["status"]), "source_db": db})
+            r_dst, r_pol = str(r["dst_id"]), int(r["polarity"])
+            if r_pol == 1:
+                seen_pos.add((db, str(r["src_id"]), str(r["rel_type"]), r_dst))
+            if _is_competing_fact(r_dst, r_pol, dst_id, pol, is_excl):
+                (main_c if db == "main" else pack_c).append({"fact_id": int(r["fact_id"]), "src_id": str(r["src_id"]), "rel_type": str(r["rel_type"]), "dst_id": r_dst, "polarity": r_pol, "status": str(r["status"]), "source_db": db, "source_table": "semantic_facts"})
+    for r in store.get_concept_relations(src_id=src_id, rel_type=rel_type, status=("SEED", "VERIFIED"), include_packs=True):
+        db, r_dst = str(r.get("source_db", "main")), str(r["dst_id"])
+        key = (db, str(r["src_id"]), str(r["rel_type"]), r_dst)
+        if key in seen_pos:
+            continue
+        if _is_competing_fact(r_dst, 1, dst_id, pol, is_excl):
+            (main_c if db == "main" else pack_c).append({"fact_id": None, "rel_id": r.get("rel_id"), "src_id": str(r["src_id"]), "rel_type": str(r["rel_type"]), "dst_id": r_dst, "polarity": 1, "status": str(r["status"]), "source_db": db, "source_table": "concept_relations"})
     return main_c, pack_c
 
 
@@ -411,16 +429,23 @@ def _commit_definitional_override(session: ChatSession, src_id: str, rel_type: s
     store = session.store
     main_before, _ = _find_competing_definitional(store, src_id, rel_type, dst_id, pol)
     res = store.add_semantic_fact(src_id, rel_type, dst_id, fact_kind="DEFINITIONAL", polarity=pol, valid_from_tick=session.tick, source="teach", status="VERIFIED", embed=emb_blob)
-    cids = sorted({*(int(x) for x in res.conflict_ids), *(int(r["fact_id"]) for r in main_before if int(r["fact_id"]) != int(res.fact_id))})
+    cids = sorted({
+        *(int(x) for x in res.conflict_ids),
+        *(int(r["fact_id"]) for r in main_before if r.get("source_table") != "concept_relations" and r.get("fact_id") is not None and int(r["fact_id"]) != int(res.fact_id)),
+    })
     group = res.conflict_group or (f"{src_id}|{rel_type}" if rel_type not in MULTI_VALUED_REL_TYPES else f"{src_id}|{rel_type}|{dst_id}")
+    cid_set = set(cids)
     with store.transaction():
         if cids:
             store.conn.execute(f"UPDATE main.semantic_facts SET valid_to_tick = ?, conflict_flag = 0 WHERE fact_id IN ({', '.join('?' for _ in cids)}) AND valid_to_tick IS NULL", [session.tick, *cids])
+    _sync_ontology_relation(
+        store, src_id, rel_type, dst_id, pol,
+        [r for r in main_before if r.get("source_table") == "concept_relations" or (r.get("fact_id") is not None and int(r["fact_id"]) in cid_set)],
+    )
+    with store.transaction():
         rem_main, rem_pack = _find_competing_definitional(store, src_id, rel_type, dst_id, pol, exclude_main_id=res.fact_id)
         has_pack = bool(rem_pack)
         store.conn.execute("UPDATE main.semantic_facts SET conflict_flag = ?, conflict_group = ? WHERE fact_id = ?", (1, group, int(res.fact_id)) if (has_pack or rem_main) else (0, None, int(res.fact_id)))
-    cid_set = set(cids)
-    _sync_ontology_relation(store, src_id, rel_type, dst_id, pol, [r for r in main_before if int(r["fact_id"]) in cid_set])
     store.invalidate_graph_cache()
     clear_store_cache(store)
     return int(res.fact_id), cids, has_pack, res.action
@@ -529,8 +554,11 @@ def _teach_fact(session: ChatSession, body: str) -> None:
             res = session.store.add_semantic_fact(src_id, rel_type, dst_id, fact_kind=kind, polarity=pol, valid_from_tick=session.tick, source="teach", status="CANDIDATE", embed=emb)
             is_excl = rel_type not in MULTI_VALUED_REL_TYPES
             group = f"{src_id}|{rel_type}" if is_excl else f"{src_id}|{rel_type}|{dst_id}"
-            session.pending_conflict = {"fact_id": int(res.fact_id), "conflict_ids": [int(r["fact_id"]) for r in main_c], "conflict_group": group, "triple": (src_id, rel_type, dst_id), "polarity": pol, "embed": emb}
-            lines = [*(f"  - #{c['fact_id']} [{c['source_db']}/{c['status']}]: ({c['src_id']}, {c['rel_type']}, {c['dst_id']}) pol={c['polarity']}" for c in (*main_c, *pack_c)), f"  + #{res.fact_id} [pending CANDIDATE]: ({src_id}, {rel_type}, {dst_id}) pol={pol}"]
+            session.pending_conflict = {"fact_id": int(res.fact_id), "conflict_ids": [int(r["fact_id"]) for r in main_c if r.get("source_table") != "concept_relations" and r.get("fact_id") is not None], "conflict_group": group, "triple": (src_id, rel_type, dst_id), "polarity": pol, "embed": emb}
+            lines = [
+                *(f"  - {('#' + str(c['fact_id'])) if c.get('fact_id') is not None else 'ontology'} [{c['source_db']}/{c['status']}]: ({c['src_id']}, {c['rel_type']}, {c['dst_id']}) pol={c['polarity']}" for c in (*main_c, *pack_c)),
+                f"  + #{res.fact_id} [pending CANDIDATE]: ({src_id}, {rel_type}, {dst_id}) pol={pol}",
+            ]
             session.console.print(Panel(Text(f"DEFINITIONAL conflict ({'exclusive' if is_excl else 'multi-valued'}) in `{group}`:\n" + "\n".join(lines) + "\n\nConfirm: `/teach confirm` (or `--force`)  |  Cancel: `/teach cancel`"), title="Conflict Detected / Xung đột DEFINITIONAL", border_style="red"))
             return
         if force and (main_c or pack_c):
@@ -819,6 +847,123 @@ def _pad_texts(collator: SurfaceBatchCollator, texts: Sequence[str], device: tor
     return move_batch_to_device(surf, device)
 
 
+def _pad_texts_with_facts(collator: SurfaceBatchCollator, texts: Sequence[str], device: torch.device) -> dict[str, torch.Tensor]:
+    pcache: dict[str, np.ndarray] = {}
+    with scoped_store_cache(collator.store), torch.no_grad():
+        ans = [collator.analyze_text(t, detect_lang_text(t)) for t in texts]
+        surf = collator._pad_surfaces(ans, pcache)
+        flists = [collator._retrieve_facts(an, pcache, min(collator.initial_topk, collator.max_facts_default), include_ontology=True) for an in ans]
+        facts = collator.pack_facts(flists, pcache, max_facts=collator.max_facts_default)
+    return move_batch_to_device({**surf, **facts}, device)
+
+
+def _row_text_overlap(row: Mapping[str, Any], text: str) -> float:
+    toks = set(normalize_nfc(text).lower().split())
+    if not toks:
+        return 0.0
+    pat = row.get("pattern") or ()
+    lits = {str(s.get("text", "")).strip().lower() for s in pat if isinstance(s, Mapping) and str(s.get("kind", "")).lower() == "literal" and str(s.get("text", "")).strip()}
+    if not lits:
+        return 0.0
+    return float(len(toks & lits)) / float(len(lits))
+
+
+def _sleep_correction_simpo(
+    model: Any,
+    prefs: Sequence[ReplayRecord],
+    collator: SurfaceBatchCollator,
+    device: torch.device,
+    eff: Any,
+    fwd_kw: Mapping[str, Any],
+) -> tuple[torch.Tensor | None, list[int]]:
+    """Rank chosen vs hard-negative candidate construction via ``ConstructionScorer`` + ``simpo_loss``."""
+    scorer = getattr(model, "construction_scorer", None)
+    if scorer is None or not prefs:
+        return None, []
+    ms, md = int(eff.structure.max_entity_slots), int(eff.structure.max_frame_depth)
+    chosen_lps: list[torch.Tensor] = []
+    rej_lps: list[torch.Tensor] = []
+    used_cids: list[int] = []
+    for rec in prefs:
+        y_w, y_l = str(rec.payload["y_w"]).strip(), str(rec.payload["y_l"]).strip()
+        if not (y_w and y_l):
+            continue
+        prompt = str(rec.payload.get("input_text") or y_w)
+        lg = detect_lang_text(y_w, default=Lang.EN)
+        rows = list(collator.store.get_constructions(lang=lg.name, status=("SEED", "VERIFIED")))
+        if len(rows) < 2:
+            continue
+        pb = _pad_texts_with_facts(collator, [prompt], device)
+        me, em = encode_batch_facts(model, pb, device=device) if "fact_src_vecs" in pb else (None, None)
+        po = model(
+            pb["surf_bytes"], pb["surf_mask"], pb["cand_closed_ids"], pb["cand_concept_vecs"],
+            cand_mask=pb["cand_mask"], m_ext=me, ext_mask=em, **dict(fwd_kw),
+        )
+        turn_vec = masked_mean_pool(po.y_final, po.node_mask)
+        intent_obj: Intent | None = None
+        f_roles: set[str] | None = None
+        f_pred: str | None = None
+        f_neg = False
+        chosen_idx: int | None = None
+        if isinstance((pg_raw := rec.payload.get("pred_graph")), Mapping):
+            try:
+                bg = BinGraph.from_dict(pg_raw)
+                intent_obj = bg.intent
+                fr = SemanticFrame.from_bin_graph(bg, max_frame_depth=md, max_entity_slots=ms)
+                f_roles = {a.role.name for a in fr.arguments}
+                f_pred = fr.predicate
+                f_neg = bool(int(fr.predicate_modifiers) & int(ModifierFlag.NEG))
+                pcx = select_construction_parsed(collator.store, fr, lg)
+                chosen_idx = next((idx for idx, r in enumerate(rows) if str(r.get("construction_id")) == pcx.construction_id), None)
+            except (ValueError, KeyError, TypeError, LookupError):
+                pass
+        if chosen_idx is None:
+            chosen_idx = max(range(len(rows)), key=lambda idx: _row_text_overlap(rows[idx], y_w))
+        scores, _ = scorer.score_rows(
+            turn_vec, rows, intent_id=intent_obj, target_lang=lg, target_intent=intent_obj,
+            frame_roles=f_roles, frame_predicate=f_pred, frame_has_neg=f_neg,
+        )
+        sf = scores.float().reshape(-1)
+        fin = torch.isfinite(sf)
+        if not bool(fin[chosen_idx].item()):
+            continue
+        masked = torch.where(fin, sf, torch.full_like(sf, float("-inf")))
+        neg = masked.detach().clone()
+        neg[chosen_idx] = float("-inf")
+        if not bool(torch.isfinite(neg).any().item()):
+            continue
+        yl_scores = [(_row_text_overlap(rows[idx], y_l), float(neg[idx].item()), idx) for idx in range(len(rows)) if idx != chosen_idx and math.isfinite(float(neg[idx].item()))]
+        best_yl = max(yl_scores, key=lambda t: (t[0], t[1]))
+        rej_idx = best_yl[2] if best_yl[0] > 0.0 else int(neg.argmax().item())
+        lp = F.log_softmax(masked, dim=-1)
+        chosen_lps.append(lp[chosen_idx])
+        rej_lps.append(lp[rej_idx])
+        if isinstance((cid := rec.payload.get("correction_id")), int) and not isinstance(cid, bool):
+            used_cids.append(cid)
+    if not chosen_lps:
+        return None, []
+    loss_t = simpo_loss(torch.stack(chosen_lps), torch.stack(rej_lps), cfg=eff).loss
+    return loss_t, used_cids
+
+
+def _resolve_der_targets(items: Sequence[ReplayRecord], teacher_logits: torch.Tensor) -> torch.Tensor:
+    num_cls = int(teacher_logits.shape[-1])
+    fallback = teacher_logits.detach().argmax(dim=-1).tolist()
+    tgts: list[int] = []
+    for i, rec in enumerate(items):
+        tid = int(fallback[i])
+        pg = rec.payload.get("pred_graph") if isinstance(rec.payload, Mapping) else None
+        raw_it = pg.get("intent") if isinstance(pg, Mapping) else None
+        if isinstance(raw_it, int) and not isinstance(raw_it, bool) and 0 <= raw_it < num_cls:
+            tid = int(raw_it)
+        elif isinstance(raw_it, str) and raw_it.upper() in Intent.__members__:
+            cand = int(Intent[raw_it.upper()])
+            if 0 <= cand < num_cls:
+                tid = cand
+        tgts.append(tid)
+    return torch.tensor(tgts, device=teacher_logits.device, dtype=torch.long)
+
+
 def _collect_induction_utts(session: ChatSession, pool: Sequence[CurriculumExample]) -> list[ObservedUtterance]:
     out: list[ObservedUtterance] = []
     ms, md = int(session.cfg.structure.max_entity_slots), int(session.cfg.structure.max_frame_depth)
@@ -860,68 +1005,95 @@ def handle_sleep(session: ChatSession, arg: str) -> SleepCycleResult | None:
 
     gen = make_curriculum_generator(session.store, session.cfg, model_config=session.model_config, seed=session.seed + session.sleep_cycles_run)
     n_pairs = max(2, min(6, int(session.cfg.hardware.batch_size) // 2))
+    eval_pairs = max(2, min(4, n_pairs))
+    train_pool: list[CurriculumExample] = []
+    eval_pool: list[CurriculumExample] = []
     try:
-        l0_ex, _ = gen.generate_level_0(n_pairs, split="train")
-        l1_ex, _ = gen.generate_level_1(n_pairs, split="train")
-        pool: list[CurriculumExample] = [*l0_ex, *l1_ex]
+        reserved: set[str] = set()
+        l0_tr, reserved = gen.generate_level_0(n_pairs, split="train", reserved_signatures=reserved)
+        l1_tr, reserved = gen.generate_level_1(n_pairs, split="train", reserved_signatures=reserved)
+        train_pool = [*l0_tr, *l1_tr]
+        try:
+            l0_ev, reserved = gen.generate_level_0(eval_pairs, split="eval_id", reserved_signatures=reserved)
+            l1_ev, reserved = gen.generate_level_1(eval_pairs, split="eval_id", reserved_signatures=reserved)
+            eval_pool = [*l0_ev, *l1_ev]
+        except Exception:
+            eval_pool = []
     except Exception:
-        pool = []
+        train_pool = []
+        eval_pool = []
+    if train_pool and not eval_pool and len(train_pool) >= 2:
+        cut = max(1, len(train_pool) - max(1, len(train_pool) // 3))
+        train_pool, eval_pool = train_pool[:cut], train_pool[cut:]
+    tr_sigs = {e.signature for e in train_pool}
+    eval_pool = [e for e in eval_pool if e.signature not in tr_sigs]
+
     collator = SurfaceBatchCollator(session.store, session.cfg, model=session.brain.model)
-    micro_bsz = min(4, len(pool)) if pool else 2
+    micro_bsz = min(4, len(train_pool)) if train_pool else 2
     fallback_texts = ("The cat is in the box.", "Con mèo ở trong hộp.")
     fallback_intent = torch.full((2,), int(Intent.ASSERT), device=session.device, dtype=torch.long)
-    eval_batch = collator.collate_curriculum(pool[:micro_bsz], retrieve_facts=True, include_constructions=False, device=session.device) if pool else {**_pad_texts(collator, fallback_texts, session.device), "intent_targets": fallback_intent}
-    ind_utts = _collect_induction_utts(session, pool)
-    applied_cids: set[int] = set()
+    ind_utts = _collect_induction_utts(session, train_pool)
+    step_used_cids: list[tuple[int, ...]] = []
+    fwd_kw = {"fixed_steps": None, "tbptt_steps_override": int(session.cfg.reasoning.tbptt_steps), "enable_halting": False, "enable_delta_update": True}
+    trainer_box: list[SleepTrainer | None] = [None]
 
     def _batch_fn(step_idx: int, recs: list[ReplayRecord] | None) -> dict[str, Any]:
-        if pool:
-            st_i = ((step_idx - 1) * micro_bsz) % len(pool)
-            batch = collator.collate_curriculum([pool[(st_i + j) % len(pool)] for j in range(micro_bsz)], retrieve_facts=True, include_constructions=False, device=session.device)
+        if train_pool:
+            st_i = ((step_idx - 1) * micro_bsz) % len(train_pool)
+            batch = collator.collate_curriculum([train_pool[(st_i + j) % len(train_pool)] for j in range(micro_bsz)], retrieve_facts=True, include_constructions=True, device=session.device)
         else:
-            batch = {**_pad_texts(collator, fallback_texts, session.device), "intent_targets": fallback_intent}
+            batch = {**_pad_texts_with_facts(collator, fallback_texts, session.device), "intent_targets": fallback_intent}
         batch["replay_records"] = list(recs or ())
-        for r in batch["replay_records"]:
-            if isinstance(r.payload, Mapping) and isinstance((cid := r.payload.get("correction_id")), int) and not isinstance(cid, bool):
-                applied_cids.add(cid)
         return batch
 
-    def _loss_fn(model: torch.nn.Module, batch: Mapping[str, Any], _w: Any) -> tuple[torch.Tensor, dict[str, Any]]:
-        m_ext, ext_mask = encode_batch_facts(model, batch, device=session.device) if "fact_src_vecs" in batch else (None, None)
-        out = model(batch["surf_bytes"], batch["surf_mask"], batch["cand_closed_ids"], batch["cand_concept_vecs"], cand_mask=batch["cand_mask"], m_ext=m_ext, ext_mask=ext_mask, fixed_steps=min(2, int(session.cfg.hardware.r_max_train)), enable_halting=False)
-        pl = parse_loss(intent_logits=out.intent_logits, intent_targets=batch["intent_targets"], node_kind_logits=out.node_kind_logits, node_kind_targets=batch.get("node_kind_targets"), edge_logits=out.edge_logits, edge_targets=batch.get("edge_targets"), node_mask=batch.get("node_mask"), node_mod_logits=out.node_mod_logits, node_mod_targets=batch.get("node_mod_targets"), query_slot_logits=out.query_slot_logits, query_slot_targets=batch.get("query_slot_targets"), cfg=session.cfg)
-        rl = reason_loss(intent_logits=out.intent_logits, intent_targets=batch["intent_targets"], cfg=session.cfg)
-        total, comps = pl.loss + 0.5 * rl.loss, {"parse": pl.loss.detach(), "reason": rl.loss.detach()}
-        if out.verifier_logits is not None and "y_known" in batch:
-            vl = verifier_loss(out.verifier_logits, batch["y_known"], batch["y_consistent"], batch["y_grounded"])
-            total, comps["verifier"] = total + 0.25 * vl.loss, vl.loss.detach()
+    def _loss_fn(model: torch.nn.Module, batch: Mapping[str, Any], weights: Any) -> tuple[torch.Tensor, dict[str, Any]]:
+        if "dec_input_ids" in batch:
+            active_tr = trainer_box[0]
+            comp_map, info = compute_batch_loss(
+                model, batch, weights, store=session.store, eff=session.cfg,  # type: ignore[arg-type]
+                forward_kwargs=fwd_kw, ema=(active_tr.ema if active_tr is not None else None),
+            )
+            total, staged_m = compute_staged_loss(comp_map, weights)
+            out = info["out"]
+            comps: dict[str, Any] = {k: v for k, v in staged_m.items()}
+        else:
+            m_ext, ext_mask = encode_batch_facts(model, batch, device=session.device) if "fact_src_vecs" in batch else (None, None)
+            out = model(batch["surf_bytes"], batch["surf_mask"], batch["cand_closed_ids"], batch["cand_concept_vecs"], cand_mask=batch["cand_mask"], m_ext=m_ext, ext_mask=ext_mask, **fwd_kw)
+            pl = parse_loss(intent_logits=out.intent_logits, intent_targets=batch["intent_targets"], cfg=session.cfg)
+            total, comps = pl.loss, {"parse": pl.loss.detach()}
         recs: Sequence[ReplayRecord] = batch.get("replay_records", ())
-        der_items = [r for r in recs if r.teacher_logits_heads and "intent" in r.teacher_logits_heads][:2]
-        if der_items:
-            db = _pad_texts(collator, [str(r.payload.get("input_text", "hi")) for r in der_items], session.device)
-            do = model(db["surf_bytes"], db["surf_mask"], db["cand_closed_ids"], db["cand_concept_vecs"], cand_mask=db["cand_mask"], fixed_steps=1, enable_halting=False)
-            tt = torch.stack([torch.as_tensor(r.teacher_logits_heads["intent"], dtype=torch.float32) for r in der_items], dim=0).to(session.device)  # type: ignore[index]
-            if tt.shape == do.intent_logits.shape:
-                dl = der_pp_loss(do.intent_logits, tt, cfg=session.cfg)
-                total, comps["der_pp"] = total + dl.loss, dl.loss.detach()
+        if is_der_pp_enabled(session.cfg):
+            der_items = [r for r in recs if r.teacher_logits_heads and "intent" in r.teacher_logits_heads][:2]
+            if der_items:
+                db = _pad_texts_with_facts(collator, [str(r.payload.get("input_text", "hi")) for r in der_items], session.device)
+                d_me, d_em = encode_batch_facts(model, db, device=session.device) if "fact_src_vecs" in db else (None, None)
+                do = model(db["surf_bytes"], db["surf_mask"], db["cand_closed_ids"], db["cand_concept_vecs"], cand_mask=db["cand_mask"], m_ext=d_me, ext_mask=d_em, **fwd_kw)
+                tt = torch.stack([torch.as_tensor(r.teacher_logits_heads["intent"], dtype=torch.float32) for r in der_items], dim=0).to(session.device)  # type: ignore[index]
+                if tt.shape == do.intent_logits.shape:
+                    d_tgts = _resolve_der_targets(der_items, tt)
+                    dl = der_pp_loss(do.intent_logits, tt, targets=d_tgts, cfg=session.cfg)
+                    total, comps["der_pp"] = total + dl.loss, dl.loss.detach()
+        step_cids: tuple[int, ...] = ()
         prefs = [r for r in recs if r.bucket == "correction" and isinstance(r.payload.get("y_w"), str) and isinstance(r.payload.get("y_l"), str)][:2]
         if prefs:
-            wb, lb = _pad_texts(collator, [str(r.payload["y_w"]) for r in prefs], session.device), _pad_texts(collator, [str(r.payload["y_l"]) for r in prefs], session.device)
-            wo = model(wb["surf_bytes"], wb["surf_mask"], wb["cand_closed_ids"], wb["cand_concept_vecs"], cand_mask=wb["cand_mask"], fixed_steps=1, enable_halting=False)
-            lo = model(lb["surf_bytes"], lb["surf_mask"], lb["cand_closed_ids"], lb["cand_concept_vecs"], cand_mask=lb["cand_mask"], fixed_steps=1, enable_halting=False)
-            sl = simpo_loss(F.log_softmax(wo.intent_logits.float(), dim=-1).max(dim=-1).values, F.log_softmax(lo.intent_logits.float(), dim=-1).max(dim=-1).values, cfg=session.cfg)
-            total, comps["simpo"] = total + 0.3 * sl.loss, sl.loss.detach()
+            sl_loss, used_cids = _sleep_correction_simpo(model, prefs, collator, session.device, session.cfg, fwd_kw)
+            if sl_loss is not None:
+                total, comps["simpo"] = total + 0.3 * sl_loss, sl_loss.detach()
+                step_cids = tuple(used_cids)
+        step_used_cids.append(step_cids)
         return total, {"out": out, "components": comps}
 
-    def _reg_eval(model: torch.nn.Module) -> float:
-        me, em = encode_batch_facts(model, eval_batch, device=session.device) if "fact_src_vecs" in eval_batch else (None, None)
-        out = model(eval_batch["surf_bytes"], eval_batch["surf_mask"], eval_batch["cand_closed_ids"], eval_batch["cand_concept_vecs"], cand_mask=eval_batch["cand_mask"], m_ext=me, ext_mask=em, fixed_steps=min(2, int(session.cfg.hardware.r_max_eval)), enable_halting=False)
-        loss_v = float(parse_loss(intent_logits=out.intent_logits, intent_targets=eval_batch["intent_targets"], cfg=session.cfg).loss.item())
-        return float(math.exp(-min(max(loss_v, 0.0), 20.0)))
+    reg_eval_fn = (
+        (lambda m: eval_composite_metrics(m, collator, eval_pool, micro_bsz, session.device, strip_hops=True, compute_graph_iso=False, enable_delta_update=True)["composite"])  # type: ignore[arg-type]
+        if eval_pool
+        else None
+    )
 
     model = session.brain.model
     live_backup = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
     prev_raw, prev_ema, prev_wsrc = session.raw_model_state, session.ema_state_dict, session.weights_source
+    prev_q, prev_iq, prev_vt, prev_stale = session.conformal_q_hat, getattr(session, "intent_q_hat", None), session.verifier_temperature, bool(getattr(session, "calibration_stale", False))
+    cal_note = "uncalibrated"
     completed = False
     try:
         if prev_raw is not None:
@@ -929,13 +1101,15 @@ def handle_sleep(session: ChatSession, arg: str) -> SleepCycleResult | None:
         for p in model.parameters():
             p.requires_grad_(True)
         with SleepTrainer(model, cfg=session.cfg, model_config=session.model_config, device=session.device, total_steps=steps_ov or schedules[sched_name].steps, configure_runtime=False) as trainer:
+            trainer_box[0] = trainer
             if trainer.ema is not None and prev_ema is not None:
                 trainer.ema.load_state_dict(prev_ema)
             result = trainer.run_sleep_cycle(
                 sched_name, batch_iter=_batch_fn, loss_fn=_loss_fn, replay_manager=session.replay,
                 replay_batch_size=micro_bsz, replay_seed=session.seed + session.sleep_cycles_run,
                 formula_inducer=session.inducer, induction_examples=ind_utts, induction_persist=True,
-                regression_eval_fn=_reg_eval, steps_override=steps_ov, save_checkpoints=False, log_metrics=False,
+                regression_eval_fn=reg_eval_fn, loss_stage="stage_3_interactive",
+                steps_override=steps_ov, save_checkpoints=False, log_metrics=False,
             )
             use_ema = bool(session.cfg.training.ema.eval_use_ema)
             if not result.rolled_back:
@@ -947,16 +1121,33 @@ def handle_sleep(session: ChatSession, arg: str) -> SleepCycleResult | None:
                     session.weights_source = "ema" if use_ema else "model"
                 else:
                     session.ema_state_dict, session.weights_source = None, "model"
-                if applied_cids:
-                    session.replay.mark_corrections_applied(sorted(applied_cids), applied=True)
+                if result.end_global_step > result.start_global_step and step_used_cids and result.step_metrics:
+                    committed_cids = sorted({
+                        cid
+                        for cids_t, sm in zip(step_used_cids, result.step_metrics, strict=False)
+                        if not sm.skipped_non_finite
+                        for cid in cids_t
+                    })
+                    if committed_cids:
+                        session.replay.mark_corrections_applied(committed_cids, applied=True)
+                if any(v is not None for v in (prev_q, prev_iq, prev_vt)):
+                    session.conformal_q_hat = session.brain.conformal_q_hat = None
+                    session.intent_q_hat = None
+                    session.verifier_temperature = session.brain.verifier_temperature = None
+                    session.calibration_stale = True
+                    session.save_session_state()
+                    cal_note = "cleared (stale after weight update; re-calibrate)"
+                    session.console.print("[yellow]Warning: weights updated by /sleep; cleared stale calibration (conformal_q_hat, intent_q_hat, verifier_temperature). Re-calibrate before relying on Split Conformal thresholds.[/yellow]")
                 ema_s = f"enabled (decay={trainer.ema.decay}, applied={use_ema})" if trainer.ema else "disabled"
             elif prev_ema is not None and trainer.ema is not None and use_ema:
                 trainer.ema.load_state_dict(prev_ema)
                 trainer.ema.copy_to(model)
+                cal_note = "preserved (rolled back)" if any(v is not None for v in (prev_q, prev_iq, prev_vt)) else "uncalibrated"
                 ema_s = f"enabled (decay={trainer.ema.decay}, rolled back — restored prior EMA)"
             else:
                 model.load_state_dict(live_backup, strict=True)
                 model.to(session.device)
+                cal_note = "preserved (rolled back)" if any(v is not None for v in (prev_q, prev_iq, prev_vt)) else "uncalibrated"
                 ema_s = f"enabled (decay={trainer.ema.decay}, rolled back)" if trainer.ema else "disabled"
             completed = True
     except BaseException:
@@ -964,8 +1155,13 @@ def handle_sleep(session: ChatSession, arg: str) -> SleepCycleResult | None:
             model.load_state_dict(live_backup, strict=True)
             model.to(session.device)
         session.raw_model_state, session.ema_state_dict, session.weights_source = prev_raw, prev_ema, prev_wsrc
+        session.conformal_q_hat = session.brain.conformal_q_hat = prev_q
+        session.intent_q_hat = prev_iq
+        session.verifier_temperature = session.brain.verifier_temperature = prev_vt
+        session.calibration_stale = prev_stale
         raise
     finally:
+        trainer_box[0] = None
         model.eval()
         if completed:
             session.sleep_cycles_run += 1
@@ -978,6 +1174,7 @@ def handle_sleep(session: ChatSession, arg: str) -> SleepCycleResult | None:
     tbl.add_row("Steps", Text(f"{result.steps_completed} / {result.steps_requested} (lr_scale={result.lr_scale}, {result.lr_schedule})"))
     tbl.add_row("Mean / Final Loss", f"{result.mean_loss:.4f} / {result.final_loss:.4f}")
     tbl.add_row("EMA Status", Text(ema_s))
+    tbl.add_row("Calibration", Text(cal_note))
     tbl.add_row("Plasticity", f"shrink_perturb={result.shrink_perturb_applied} | cbp_replaced={result.total_cbp_replaced}")
     tbl.add_row("Replay Batches", str(result.replay_batches_sampled))
     tbl.add_row("Induced Candidates", f"admitted={len(getattr(ind, 'admitted', ())) if ind else 0}, rejected={len(getattr(ind, 'rejected', ())) if ind else 0}")

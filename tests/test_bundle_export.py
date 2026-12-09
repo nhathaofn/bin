@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import ntpath
 import os
 import pathlib
 import sqlite3
@@ -20,7 +21,9 @@ import numpy as np
 import pytest
 import torch
 
+from scripts import _bundle_io as _bio
 from scripts import export_bundle as eb
+from scripts._common import load_unified_checkpoint
 from src.config import load_model_config, resolve_effective_config
 from src.core import BinBrain, build_variant_model
 from src.env.interface import Observation
@@ -193,16 +196,49 @@ def test_tamper_extra_and_missing_member_rejected_without_corrupting_target(tmp_
     assert not fresh.exists()
 
 
-@pytest.mark.parametrize("evil_name", [
-    "../evil.txt", "packs/../../evil.txt", "/abs/evil.txt", "C:/evil.txt", "C:evil.txt",
-    r"\\server\share\evil.txt", r"packs\backslash.db",
-    "base_knowledge.db-wal", "base_knowledge.db-shm", "base_knowledge.db-journal",
+def _manifest_with_pack(src_zip: pathlib.Path, pack_name: str, payload: bytes) -> dict[str, Any]:
+    """Return a manifest patch that registers *pack_name* with valid SHA-256 and byte size."""
+    with zipfile.ZipFile(src_zip, "r") as zin:
+        manifest = json.loads(zin.read(eb.MANIFEST_FILENAME).decode("utf-8"))
+    packs = [*manifest["packs"], pack_name]
+    sha_map = {**manifest["sha256"], pack_name: _sha256_bytes(payload)}
+    sizes = {**manifest["sizes"], pack_name: len(payload)}
+    return {"packs": packs, "sha256": sha_map, "sizes": sizes}
+
+
+@pytest.mark.parametrize(("evil_name", "match_pat"), [
+    ("../evil.txt", r"Unsafe archive component"),
+    ("packs/../../evil.txt", r"Unsafe archive component"),
+    ("/abs/evil.txt", r"Absolute/backslash path forbidden"),
+    ("C:/evil.txt", r"Windows drive/UNC path forbidden|Absolute/backslash path forbidden"),
+    ("C:evil.txt", r"Windows drive/UNC path forbidden"),
+    (r"\\server\share\evil.txt", r"Absolute/backslash path forbidden"),
+    (r"packs\backslash.db", r"Absolute/backslash path forbidden"),
+    ("base_knowledge.db-wal", r"SQLite journal/WAL/SHM sidecar forbidden"),
+    ("base_knowledge.db-shm", r"SQLite journal/WAL/SHM sidecar forbidden"),
+    ("base_knowledge.db-journal", r"SQLite journal/WAL/SHM sidecar forbidden"),
 ])
-def test_zip_slip_and_forbidden_entries_rejected(tmp_path: pathlib.Path, evil_name: str) -> None:
+def test_zip_slip_and_forbidden_entries_rejected(tmp_path: pathlib.Path, evil_name: str, match_pat: str) -> None:
     good_pkg = _export_good(tmp_path)
-    evil_pkg = _rewrite_zip(good_pkg, tmp_path / "evil.binpkg", extra=[(evil_name, b"pwned")])
     target = tmp_path / "target"
-    with pytest.raises(ValueError):
+    # Verify _validate_entry directly with verbatim filename (bypassing _validate_manifest & Windows ZipInfo '\\'->'/').
+    zi_raw = zipfile.ZipInfo("placeholder")
+    zi_raw.filename = evil_name
+    with pytest.raises(ValueError, match=match_pat):
+        _bio._validate_entry(zi_raw, target.resolve())
+    evil_pkg = _rewrite_zip(good_pkg, tmp_path / "evil.binpkg", extra=[(evil_name, b"pwned")])
+    import_pat = (
+        rf"{match_pat}|Archive members mismatch"
+        if evil_name == r"packs\backslash.db" and os.sep == "\\"
+        else match_pat
+    )
+    if "\\" in evil_name:
+        norm_b = evil_name.replace("\\", "/").encode("utf-8")
+        raw_b = evil_name.encode("utf-8")
+        patched = evil_pkg.read_bytes().replace(norm_b, raw_b)
+        assert raw_b in patched
+        evil_pkg.write_bytes(patched)
+    with pytest.raises(ValueError, match=import_pat):
         eb.import_bundle(evil_pkg, target)
     assert not target.exists() and not (tmp_path / "evil.txt").exists()
 
@@ -217,8 +253,17 @@ def test_duplicate_and_symlink_members_rejected(tmp_path: pathlib.Path) -> None:
         eb.import_bundle(_rewrite_zip(good_pkg, tmp_path / "dup_c.binpkg", extra=[("WEIGHTS.PT", raw_w)]), tmp_path / "t2")
     sym = zipfile.ZipInfo("packs/link.db")
     sym.external_attr = (stat.S_IFLNK | 0o777) << 16
-    with pytest.raises(ValueError, match="Symlink"):
-        eb.import_bundle(_rewrite_zip(good_pkg, tmp_path / "sym.binpkg", extra=[(sym, b"/etc/passwd")]), tmp_path / "t3")
+    sym_data = b"/etc/passwd"
+    with pytest.raises(ValueError, match="Symlink/directory/special file forbidden"):
+        eb.import_bundle(
+            _rewrite_zip(
+                good_pkg,
+                tmp_path / "sym.binpkg",
+                extra=[(sym, sym_data)],
+                manifest_patch=_manifest_with_pack(good_pkg, "packs/link.db", sym_data),
+            ),
+            tmp_path / "t3",
+        )
 
 
 def test_privacy_default_excludes_user_memory_and_leaves_solo_dir_clean(tmp_path: pathlib.Path) -> None:
@@ -736,8 +781,14 @@ def test_p1_version_traversal_and_reserved_names_rejected(tmp_path: pathlib.Path
     src_dir = tmp_path / "src"
     _make_populated_db(src_dir, include_private=False)
     ckpt = _make_tiny_ckpt(tmp_path / "ckpt.pt")
-    for bad_ver in ("/../../escape", r"..\escape", "CON", "1.0.", "1.0\x07"):
-        with pytest.raises(ValueError):
+    for bad_ver, pat in (
+        ("/../../escape", r"Forbidden path/Windows character"),
+        (r"..\escape", r"Forbidden path/Windows character"),
+        ("CON", r"Windows reserved device name forbidden"),
+        ("1.0.", r"Unsafe bundle version"),
+        ("1.0\x07", r"Control character forbidden"),
+    ):
+        with pytest.raises(ValueError, match=pat):
             eb.export_bundle(db_dir=src_dir, checkpoint=ckpt, preset="bin-nano", variant="M1", version=bad_ver)
     with pytest.raises(ValueError, match="reserved"):
         eb.export_bundle(name="CON", db_dir=src_dir, checkpoint=ckpt, preset="bin-nano", variant="M1")
@@ -885,23 +936,54 @@ def test_p1_refuse_silent_user_memory_overwrite_unless_explicit(tmp_path: pathli
 def test_p2_zip_attrs_reserved_json_vectors_stale_cleanup_and_strict_schema_types(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
     good_pkg = _export_good(tmp_path)
 
-    # S_IFDIR without trailing slash, Windows reparse 0x400, DOS dir 0x10, encrypted flag_bits 0x1.
-    for tag, attr, flags in (
-        ("ifdir", stat.S_IFDIR << 16, 0),
-        ("reparse", 0x400, 0),
-        ("dosdir", 0x10, 0),
-        ("enc", 0, 0x1),
+    # S_IFDIR without trailing slash, Windows reparse 0x400, DOS dir 0x10, encrypted flag_bits 0x1 (manifested).
+    for tag, attr, flags, pat in (
+        ("ifdir", stat.S_IFDIR << 16, 0, r"Symlink/directory/special file forbidden"),
+        ("reparse", 0x400, 0, r"Windows reparse-point entry forbidden"),
+        ("dosdir", 0x10, 0, r"DOS directory entry forbidden"),
+        ("enc", 0, 0x1, r"Encrypted ZIP entry forbidden"),
     ):
         zi = zipfile.ZipInfo("packs/x.db")
         zi.external_attr, zi.flag_bits = attr, flags
-        p = _rewrite_zip(good_pkg, tmp_path / f"{tag}.binpkg", extra=[(zi, b"abc")])
-        with pytest.raises(ValueError):
+        p = _rewrite_zip(
+            good_pkg,
+            tmp_path / f"{tag}.binpkg",
+            extra=[(zi, b"abc")],
+            manifest_patch=_manifest_with_pack(good_pkg, "packs/x.db", b"abc"),
+        )
+        if flags:
+            # ZipFile.writestr resets zi.flag_bits to 0 for unencrypted writes; patch CD & LFH flag bits directly.
+            raw_p = bytearray(p.read_bytes())
+            with zipfile.ZipFile(p, "r") as zchk:
+                x_lfh = zchk.getinfo("packs/x.db").header_offset
+            eocd_p = raw_p.rfind(b"PK\x05\x06")
+            cpos = struct.unpack_from("<I", raw_p, eocd_p + 16)[0]
+            while cpos < eocd_p and raw_p[cpos : cpos + 4] == b"PK\x01\x02":
+                fl, el, cl = struct.unpack_from("<HHH", raw_p, cpos + 28)
+                if raw_p[cpos + 46 : cpos + 46 + fl] == b"packs/x.db":
+                    struct.pack_into("<H", raw_p, cpos + 8, struct.unpack_from("<H", raw_p, cpos + 8)[0] | flags)
+                    break
+                cpos += 46 + fl + el + cl
+            struct.pack_into("<H", raw_p, x_lfh + 6, struct.unpack_from("<H", raw_p, x_lfh + 6)[0] | flags)
+            p.write_bytes(bytes(raw_p))
+        with pytest.raises(ValueError, match=pat):
             eb.import_bundle(p, tmp_path / f"t_{tag}")
 
-    # Windows reserved names, control chars & forbidden chars in ZIP entries.
-    for bad in ("packs/CON.db", "packs/NUL.db", "packs/COM1.db", "packs/a\x01.db", "packs/a?.db"):
-        p = _rewrite_zip(good_pkg, tmp_path / "res.binpkg", extra=[(bad, b"x")])
-        with pytest.raises(ValueError):
+    # Windows reserved names, control chars & forbidden chars on manifested pack entries.
+    for bad, pat in (
+        ("packs/CON.db", r"Windows reserved device name forbidden"),
+        ("packs/NUL.db", r"Windows reserved device name forbidden"),
+        ("packs/COM1.db", r"Windows reserved device name forbidden"),
+        ("packs/a\x01.db", r"Control character forbidden"),
+        ("packs/a?.db", r"Forbidden path/Windows character"),
+    ):
+        p = _rewrite_zip(
+            good_pkg,
+            tmp_path / "res.binpkg",
+            extra=[(bad, b"x")],
+            manifest_patch=_manifest_with_pack(good_pkg, bad, b"x"),
+        )
+        with pytest.raises(ValueError, match=pat):
             eb.import_bundle(p, tmp_path / "t_res")
 
     # Duplicate JSON keys & NaN rejected; nested non-existent target parents NOT created on failure.
@@ -910,9 +992,9 @@ def test_p2_zip_attrs_reserved_json_vectors_stale_cleanup_and_strict_schema_type
     dup_json = m_txt.replace('"variant": "M1",', '"variant": "M1", "variant": "M1",')
     nan_json = m_txt.replace('"schema_version": 1,', '"schema_version": NaN,')
     deep = tmp_path / "no_parent" / "sub" / "dst"
-    for jtxt in (dup_json, nan_json):
+    for jtxt, jpat in ((dup_json, r"Duplicate JSON key"), (nan_json, r"Non-standard JSON constant")):
         jp = _rewrite_zip(good_pkg, tmp_path / "j.binpkg", mutate={"manifest.json": jtxt.encode("utf-8")})
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match=jpat):
             eb.import_bundle(jp, deep)
         assert not (tmp_path / "no_parent").exists()
 
@@ -1197,3 +1279,106 @@ def test_v_p0_02_privacy_scrub_four_vectors_chat_close_and_opt_in_facts(tmp_path
     )
     raw_full = pkg_full.read_bytes()
     assert b"PRIVATE_EPISODE_000" in raw_full and b"USER_FACT_SENTINEL_111" in raw_full
+
+
+def test_ts02_zip_lfh_cd_mismatch_and_windows_reserved_fallback(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """TS-02: raw byte-level ZIP LFH <-> CD mismatches, non-DEFLATE methods, manifest cap & 3.12 reserved helper."""
+    good_pkg = _export_good(tmp_path)
+    raw0 = good_pkg.read_bytes()
+    with zipfile.ZipFile(good_pkg, "r") as zf:
+        wi = zf.getinfo("weights.pt")
+        lfh_off = wi.header_offset
+        orig_members = [(info.filename, zf.read(info.filename)) for info in zf.infolist()]
+
+    eocd = raw0.rfind(b"PK\x05\x06")
+    assert eocd >= 0
+    pos = struct.unpack_from("<I", raw0, eocd + 16)[0]
+    cd_off = -1
+    while pos < eocd and raw0[pos : pos + 4] == b"PK\x01\x02":
+        fn_len, ex_len, cm_len = struct.unpack_from("<HHH", raw0, pos + 28)
+        if raw0[pos + 46 : pos + 46 + fn_len] == b"weights.pt":
+            cd_off = pos
+            break
+        pos += 46 + fn_len + ex_len + cm_len
+    assert cd_off >= 0
+
+    def _patch(tag: str, mutator: Any) -> pathlib.Path:
+        buf = bytearray(raw0)
+        mutator(buf)
+        out = tmp_path / f"{tag}.binpkg"
+        out.write_bytes(bytes(buf))
+        return out
+
+    lfh_cd_cases = (
+        ("lfh_method", lambda b: struct.pack_into("<H", b, lfh_off + 8, zipfile.ZIP_DEFLATED), r"Local ZIP header is not ZIP_STORED"),
+        ("lfh_csize", lambda b: struct.pack_into("<I", b, lfh_off + 18, wi.compress_size + 1), r"Local/central ZIP size mismatch"),
+        ("lfh_usize", lambda b: struct.pack_into("<I", b, lfh_off + 22, wi.file_size + 1), r"Local/central ZIP size mismatch"),
+        ("lfh_enc", lambda b: struct.pack_into("<H", b, lfh_off + 6, 0x1), r"Encrypted local ZIP header forbidden"),
+        ("lfh_sig", lambda b: b.__setitem__(slice(lfh_off, lfh_off + 4), b"PK\x99\x99"), r"Bad local ZIP header signature"),
+        ("lfh_fname", lambda b: b.__setitem__(lfh_off + 30, ord("W")), r"Invalid ZIP|differ"),
+        ("cd_crc", lambda b: struct.pack_into("<I", b, cd_off + 16, wi.CRC ^ 0xFFFFFFFF), r"Invalid ZIP|CRC-32"),
+        ("cd_csize", lambda b: struct.pack_into("<I", b, cd_off + 20, wi.compress_size + 1), r"ZIP size mismatch"),
+    )
+    for tag, mutator, pat in lfh_cd_cases:
+        tampered = _patch(tag, mutator)
+        target = tmp_path / f"dst_{tag}"
+        with pytest.raises(ValueError, match=pat):
+            eb.import_bundle(tampered, target)
+        assert not target.exists()
+
+    # Non-DEFLATE compressed archives (ZIP_BZIP2 / ZIP_LZMA) must also be rejected.
+    for comp_name, comp_type in (("bzip2", zipfile.ZIP_BZIP2), ("lzma", zipfile.ZIP_LZMA)):
+        comp_pkg = tmp_path / f"{comp_name}.binpkg"
+        with zipfile.ZipFile(comp_pkg, "w", compression=comp_type) as zout:
+            for fname, payload in orig_members:
+                zout.writestr(fname, payload, compress_type=comp_type)
+        with pytest.raises(ValueError, match="ZIP_STORED"):
+            eb.import_bundle(comp_pkg, tmp_path / f"dst_{comp_name}")
+
+    # Oversized manifest.json rejected by MAX_MANIFEST_BYTES.
+    monkeypatch.setattr(_bio, "MAX_MANIFEST_BYTES", 32)
+    with pytest.raises(ValueError, match=r"exceeds 32 bytes limit"):
+        eb.import_bundle(good_pkg, tmp_path / "dst_big_manifest")
+
+    # Python 3.12 _is_windows_reserved_name fallback helper (both PureWindowsPath and regex branch).
+    reserved_samples = ("CON", "con", "NUL.txt", "COM1:stream", "LPT\u00b9", "AUX .txt", "packs/PRN.db", "CONIN$", "CONOUT$")
+    safe_samples = ("", "weights.pt", "base_knowledge.db", "console.db", "nullify.txt", "COM10.db")
+    for sample in reserved_samples:
+        assert _bio._is_windows_reserved_name(sample) is True, sample
+    for sample in safe_samples:
+        assert _bio._is_windows_reserved_name(sample) is False, sample
+
+    # Isolate _bio.ntpath without mutating stdlib ntpath (which PureWindowsPath delegates to on 3.13+).
+    monkeypatch.setattr(_bio, "ntpath", types.SimpleNamespace(splitdrive=ntpath.splitdrive))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        for sample in reserved_samples:
+            assert _bio._is_windows_reserved_name(sample) is True, sample
+        for sample in safe_samples:
+            assert _bio._is_windows_reserved_name(sample) is False, sample
+
+    monkeypatch.setattr(pathlib.PureWindowsPath, "is_reserved", lambda _self: False)
+    for sample in reserved_samples:
+        assert _bio._is_windows_reserved_name(sample) is True, sample
+    for sample in safe_samples:
+        assert _bio._is_windows_reserved_name(sample) is False, sample
+
+
+def test_ts03_load_unified_checkpoint_pickle_sentinel_and_strict_bool(tmp_path: pathlib.Path) -> None:
+    """TS-03: load_unified_checkpoint blocks pickle __reduce__ execution and requires strict bool allow_unsafe_pickle."""
+    evil_ckpt = tmp_path / "evil_unified.pt"
+    torch.save({"model_state_dict": {"w": torch.tensor([1.0, 2.0])}, "evil": _EvilPicklePayload()}, evil_ckpt)
+    _PICKLE_TRIGGERED.clear()
+    try:
+        with pytest.raises(ValueError, match="weights_only=True"):
+            load_unified_checkpoint(evil_ckpt)
+        with pytest.raises(ValueError, match="weights_only=True"):
+            load_unified_checkpoint(evil_ckpt, allow_unsafe_pickle=False)
+        for bad_flag in (1, 0, "true", None, [True]):
+            with pytest.raises(TypeError, match="allow_unsafe_pickle must be a bool"):
+                load_unified_checkpoint(evil_ckpt, allow_unsafe_pickle=bad_flag)  # type: ignore[arg-type]
+        assert _PICKLE_TRIGGERED == []
+    finally:
+        _PICKLE_TRIGGERED.clear()

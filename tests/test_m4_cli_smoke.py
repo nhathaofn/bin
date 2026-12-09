@@ -37,6 +37,7 @@ from scripts._common import (
     SurfaceBatchCollator,
     apply_checkpoint_to_model,
     assert_all_finite_json,
+    encode_target_graph_sequence,
     extract_mup_settings,
     extract_verifier_temperature,
     is_finite_float,
@@ -70,7 +71,7 @@ from src.learning import (
 )
 from src.learning.losses import _coda_pointer_nll_loss, compute_staged_loss
 from src.memory.store import MemoryStore
-from src.representation.graph import Domain, Lang
+from src.representation.graph import BinGraph, Domain, GraphNode, Intent, Lang, NodeKind
 from tests.conftest import REPO_ROOT, SEED_DIR
 
 _M4_SCRIPTS: tuple[str, ...] = (
@@ -85,11 +86,22 @@ _NULL_B0_PARITY_FIELDS: tuple[str, ...] = (
 )
 
 
+_UNSAFE_PICKLE_FIRED: list[str] = []
+
+
+def _record_unsafe_pickle(marker: str) -> dict[str, Any]:
+    _UNSAFE_PICKLE_FIRED.append(marker)
+    return {"marker": marker}
+
+
 class _UnsafePicklePayload:
-    """Harmless custom class triggering rejection under ``torch.load(..., weights_only=True)``."""
+    """Custom pickle payload with ``__reduce__`` sentinel verifying zero execution under ``weights_only=True``."""
 
     def __init__(self, marker: str = "unsafe") -> None:
         self.marker = marker
+
+    def __reduce__(self) -> tuple[Any, tuple[str]]:
+        return (_record_unsafe_pickle, (self.marker,))
 
 
 def _single_run_dir(runs_dir: pathlib.Path) -> pathlib.Path:
@@ -227,11 +239,17 @@ def test_train_curriculum_dry_run_smoke_mup_and_resume(tmp_path: pathlib.Path) -
     assert any(e.get("event") == "run_end" for e in events)
 
     # Strict weights_only=True load verifies binary verifier conformal_q_hat, intent_q_hat & verifier_temperature.
+    cal_end = (
+        stage_ends["G4"]
+        if (not bool(stage_ends["G4"]["rolled_back"]) and is_finite_float(stage_ends["G4"].get("conformal_q_hat")))
+        else stage_ends["G3"]
+    )
+    cal_vt = cal_end.get("verifier_temperature") or g3_vt
     stable_ckpt = load_unified_checkpoint(run_dir / "stable.pt", prefer_ema=True, allow_unsafe_pickle=False)
     assert stable_ckpt.step >= 4 and stable_ckpt.weights_source == "ema"
-    assert stable_ckpt.conformal_q_hat == pytest.approx(float(stage_ends["G3"]["conformal_q_hat"]))
-    assert stable_ckpt.intent_q_hat == pytest.approx(float(stage_ends["G3"]["intent_q_hat"]))
-    assert stable_ckpt.verifier_temperature == pytest.approx(tuple(float(t) for t in g3_vt))
+    assert stable_ckpt.conformal_q_hat == pytest.approx(float(cal_end["conformal_q_hat"]))
+    assert stable_ckpt.intent_q_hat == pytest.approx(float(cal_end["intent_q_hat"]))
+    assert stable_ckpt.verifier_temperature == pytest.approx(tuple(float(t) for t in cal_vt))
 
     # B0 lacks VerifierHead -> conformal_q_hat & verifier_temperature are None while intent_q_hat stays finite.
     runs_b0 = tmp_path / "runs_b0"
@@ -319,10 +337,17 @@ def test_train_curriculum_dry_run_smoke_mup_and_resume(tmp_path: pathlib.Path) -
 def test_train_curriculum_g3_g4_grad_flow_and_unsafe_pickle_rejection(tmp_path: pathlib.Path) -> None:
     """Verify non-zero grads on fact_encoder.pair_proj, local_window_attn & delta_memory.w_alpha on G3/G4, plus unsafe pickle rejection."""
     bad_pt = tmp_path / "unsafe.pt"
-    torch.save({"model_state_dict": {"w": torch.zeros(2)}, "evil": _UnsafePicklePayload()}, bad_pt)
-    with pytest.raises((ValueError, RuntimeError, Exception)) as exc_info:
-        load_unified_checkpoint(bad_pt, allow_unsafe_pickle=False)
-    assert not isinstance(exc_info.value, AssertionError)
+    torch.save({"model_state_dict": {"w": torch.zeros(2)}, "evil": _UnsafePicklePayload("m4_smoke")}, bad_pt)
+    _UNSAFE_PICKLE_FIRED.clear()
+    try:
+        with pytest.raises(ValueError, match="weights_only=True"):
+            load_unified_checkpoint(bad_pt, allow_unsafe_pickle=False)
+        for bad_flag in (1, "true", None):
+            with pytest.raises(TypeError, match="allow_unsafe_pickle must be a bool"):
+                load_unified_checkpoint(bad_pt, allow_unsafe_pickle=bad_flag)  # type: ignore[arg-type]
+        assert _UNSAFE_PICKLE_FIRED == []
+    finally:
+        _UNSAFE_PICKLE_FIRED.clear()
 
     res = resolve_cli_config(preset="bin-nano", variant="M1", device="cpu", seed=42)
     eff, mcfg = res.effective, res.model_config
@@ -378,10 +403,10 @@ def test_common_load_unified_checkpoint_rejects_unverified_binpkg(tmp_path: path
     with zipfile.ZipFile(no_sha_pkg, "w", compression=zipfile.ZIP_STORED) as zout:
         for info, data in items:
             zout.writestr(info.filename, json.dumps(m_bad).encode("utf-8") if info.filename == "manifest.json" else data)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match=r"manifest\.sha256"):
         load_unified_checkpoint(no_sha_pkg)
 
-    # Symlink weights_file must be rejected.
+    # Symlink weights_file (manifested) must be rejected.
     sym_pkg = tmp_path / "sym.binpkg"
     with zipfile.ZipFile(sym_pkg, "w", compression=zipfile.ZIP_STORED) as zout:
         for info, data in items:
@@ -389,7 +414,7 @@ def test_common_load_unified_checkpoint_rejects_unverified_binpkg(tmp_path: path
             zi.compress_type = zipfile.ZIP_STORED
             zi.external_attr = ((stat.S_IFLNK | 0o777) << 16) if info.filename == "weights.pt" else info.external_attr
             zout.writestr(zi, data)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match=r"Symlink/directory/special file forbidden"):
         load_unified_checkpoint(sym_pkg)
 
     # Case-colliding duplicate member must be rejected.
@@ -398,7 +423,7 @@ def test_common_load_unified_checkpoint_rejects_unverified_binpkg(tmp_path: path
         for info, data in items:
             zout.writestr(info.filename, data)
         zout.writestr("WEIGHTS.PT", b"shadow")
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match=r"Duplicate archive member"):
         load_unified_checkpoint(dup_pkg)
 
 
@@ -482,7 +507,8 @@ def test_eval_suite_smoke_variants_all_7_metrics_and_ablations(tmp_path: pathlib
     assert pref["train_eval_bitstring_overlap"] == 0
     ds_sum = report["dataset_summary"]
     audit = ds_sum["overlap_audit"]
-    assert len(audit) == 18 and all(int(v) == 0 for v in audit.values()), f"Non-zero split overlap: {audit}"
+    # 18 baseline overlap counters + 5 verifier_*_key_overlap counters added in scripts/_eval_data.py.
+    assert len(audit) == 23 and all(int(v) == 0 for v in audit.values()), f"Non-zero split overlap: {audit}"
     for ok in ("verifier_cal_vs_eval_claim_overlap", "verifier_cal_vs_g3_train_claim_overlap", "verifier_eval_vs_g3_train_claim_overlap", "verifier_cal_vs_g3_cal_claim_overlap", "verifier_eval_vs_g3_cal_claim_overlap"):
         assert audit[ok] == 0
     assert ds_sum["zero_leakage_verified"] is True and report["summary_gates"]["zero_split_leakage"] is True
@@ -954,3 +980,325 @@ def test_phase3_slot_pointer_grads_temp_scaling_and_chat_calibration(
         act = cs.handle_turn("Where is the cat?")
         assert act.abstain is True and act.text_out == "I don't know."
         assert cs.last_trace is not None and cs.last_trace["conformal_set_size"] == 0 and cs.last_trace["verifier_decision"] == "abstain"
+
+
+def test_ts04_compute_batch_loss_stage_grad_coverage_g1_to_g4(tmp_path: pathlib.Path) -> None:
+    """TS-04: real compute_batch_loss gradient audit across G1..G4 loss stages on bin-nano M1."""
+    res = resolve_cli_config(preset="bin-nano", variant="M1", device="cpu", seed=42, use_local_override=False)
+    eff, mcfg = res.effective, res.model_config
+    dev = torch.device("cpu")
+    always_active = (
+        "byte_encoder.",
+        "prelude.",
+        "fact_encoder.",
+        "reasoning_core.shared_block.",
+        "coda.",
+        "construction_scorer.",
+    )
+    # Intentionally stage-gated modules expected to stay grad-None in earlier stages.
+    stage_specs = (
+        (
+            "stage_0_grounding",
+            False,
+            False,
+            False,
+            always_active,
+            (
+                "reasoning_core.active_retrieval_head.",
+                "reasoning_core.halting_gate.",
+                "reasoning_core.world_model.",
+                "verifier.",
+                "local_window_attn.",
+                "delta_memory.w_alpha",
+                "delta_memory.w_beta",
+                "delta_memory.w_k",
+                "delta_memory.w_v",
+            ),
+        ),
+        (
+            "stage_1_reasoning",
+            False,
+            False,
+            False,
+            (*always_active, "reasoning_core.active_retrieval_head.", "reasoning_core.halting_gate."),
+            (
+                "reasoning_core.world_model.",
+                "verifier.",
+                "local_window_attn.",
+                "delta_memory.w_alpha",
+                "delta_memory.w_beta",
+                "delta_memory.w_k",
+                "delta_memory.w_v",
+            ),
+        ),
+        (
+            "stage_2_calibration",
+            True,
+            False,
+            True,
+            (
+                *always_active,
+                "reasoning_core.active_retrieval_head.",
+                "reasoning_core.halting_gate.",
+                "delta_memory.",
+                "local_window_attn.",
+                "verifier.",
+            ),
+            ("reasoning_core.world_model.",),
+        ),
+        (
+            "stage_3_interactive",
+            True,
+            True,
+            True,
+            (
+                *always_active,
+                "reasoning_core.active_retrieval_head.",
+                "reasoning_core.halting_gate.",
+                "delta_memory.",
+                "local_window_attn.",
+                "verifier.",
+                "reasoning_core.world_model.",
+            ),
+            (),
+        ),
+    )
+
+    with MemoryStore(tmp_path / "b.db", tmp_path / "u.db", model_config=mcfg, preset_name="bin-nano") as store:
+        store.load_seed_dir(SEED_DIR)
+        gen = make_curriculum_generator(store, eff, model_config=mcfg, seed=42)
+        ex_l1, _ = gen.generate_level_1(2, split="train", seed=42)
+        ex_l3, _ = gen.generate_level_3(2, split="train", seed=42)
+        recall_ep = generate_associative_recall_episode(
+            num_turns=4, num_queries=1, lang=Lang.EN, seed=42,
+            include_world_snapshots=False, store=store, model_config=mcfg, allow_short_debug=True,
+        )
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(42)
+            model = build_variant_model(eff).to(dev).train()
+        coll = SurfaceBatchCollator(store, eff, model=model)
+        exs = [ex_l1[0], ex_l3[0], ex_l3[1]]
+        batch = _train_helpers.ensure_fallback_facts(coll.collate_curriculum(exs), store, coll)
+        mt_ctx = _train_helpers.build_multiturn_context(
+            model, coll, recall_ep, step_idx=1, batch_size=len(exs),
+            window_turns=int(eff.memory.local_window_turns), device=dev,
+        )
+        jepa_pair = _train_helpers.collate_jepa_pair(coll, recall_ep, step_idx=1, batch_size=len(exs))
+
+        # Parameters that receive finite (typically 0.0) gradients by mathematical design here:
+        # - concept_encoder.w_id.weight (CR-09): zero input when seed concepts have NULL embed.
+        # - construction_scorer.score_head.bias: shared scalar bias cancels out in softmax CE & pairwise SimPO.
+        shift_or_optional_zero = {"concept_encoder.w_id.weight", "construction_scorer.score_head.bias"}
+        named = dict(model.named_parameters())
+        union_nonzero: set[str] = set()
+        for stage_key, use_mt, use_jp, use_delta, active_prefixes, gated_prefixes in stage_specs:
+            model.zero_grad(set_to_none=True)
+            weights = mcfg.loss_stages[stage_key]
+            fwd_kw = {
+                "fixed_steps": 3,
+                "tbptt_steps_override": 3,
+                "enable_halting": False,
+                "enable_delta_update": use_delta,
+            }
+            comps, _ = _train_helpers.compute_batch_loss(
+                model, batch, weights, store=store, eff=eff, forward_kwargs=fwd_kw,
+                smoke=True,
+                multiturn_ctx=(mt_ctx if use_mt else None),
+                jepa_pair=(jepa_pair if use_jp else None),
+            )
+            total, _ = compute_staged_loss(comps, weights)
+            assert torch.isfinite(total), f"Non-finite total loss in {stage_key}"
+            total.backward()
+
+            for pname, param in named.items():
+                if param.grad is not None:
+                    assert torch.isfinite(param.grad).all(), f"Non-finite grad for {pname} in {stage_key}"
+                    if float(param.grad.abs().max().item()) > 0.0:
+                        union_nonzero.add(pname)
+
+            for pfx in active_prefixes:
+                matched = [n for n in named if n.startswith(pfx)]
+                assert matched, f"Missing parameters for prefix {pfx!r}"
+                dead = [
+                    n for n in matched
+                    if named[n].grad is None
+                    or (n not in shift_or_optional_zero and float(named[n].grad.abs().max().item()) == 0.0)
+                ]
+                assert not dead, f"Expected active grads in {stage_key} for {pfx!r}, dead={dead}"
+
+            for pfx in gated_prefixes:
+                matched = [n for n in named if n.startswith(pfx)]
+                assert matched, f"Missing stage-gated parameters for prefix {pfx!r}"
+                leaked = [n for n in matched if named[n].grad is not None]
+                assert not leaked, f"Expected stage-gated grad=None in {stage_key} for {pfx!r}, got={leaked}"
+
+        uncovered = set(named) - union_nonzero
+        assert uncovered <= shift_or_optional_zero, f"Parameters never received non-zero grad across G1..G4: {sorted(uncovered)}"
+        for opt_name in shift_or_optional_zero:
+            if opt_name in named:
+                assert named[opt_name].grad is not None
+                assert torch.isfinite(named[opt_name].grad).all()
+
+
+def test_ts05_train_eval_chat_alignment_and_slot_pointer_decode(tmp_path: pathlib.Path) -> None:
+    """TS-05: Train<->Eval<->Chat tensor/calibration parity, _decode_slot_pointers indexing, NaN export & reset."""
+    res = resolve_cli_config(preset="bin-nano", variant="M1", device="cpu", seed=42)
+    eff, mcfg = res.effective, res.model_config
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(505)
+        model = build_variant_model(eff).eval()
+
+    t_exp = (1.5, 2.0, 0.75)
+    q_exp = 0.72
+    cal_pt = save_unified_checkpoint(
+        tmp_path / "ts05_cal.pt",
+        model=model,
+        config_resolved=eff,
+        conformal_q_hat=q_exp,
+        verifier_temperature=t_exp,
+    )
+    other_pt = save_unified_checkpoint(tmp_path / "ts05_other_uncal.pt", model=model, config_resolved=eff)
+    uncal_pkg = _export_init_bundle(tmp_path, "ts05_uncal", preset="bin-nano", variant="M1")
+
+    align_dir = tmp_path / "align_db"
+    chat_dir = tmp_path / "chat_db"
+    chat_dir.mkdir(parents=True, exist_ok=True)
+    with MemoryStore(align_dir / "base_knowledge.db", align_dir / "user_memory.db", model_config=mcfg, preset_name="bin-nano") as store:
+        store.load_seed_dir(SEED_DIR)
+        store.add_semantic_fact("CONCEPT:cat", "AT_IN", "CONCEPT:box", fact_kind="TRANSIENT", status="VERIFIED")
+        store.safe_snapshot(chat_dir / "base_knowledge.db", which="base")
+        store.safe_snapshot(chat_dir / "user_memory.db", which="user")
+
+        coll = SurfaceBatchCollator(store, eff, model=model)
+        eval_brain = BinBrain(model, store=store, device="cpu", conformal_q_hat=q_exp, verifier_temperature=t_exp)
+        con, _ = _make_console()
+        with chat.ChatSession(
+            db_dir=chat_dir, checkpoint=cal_pt, preset="bin-nano", variant="M1",
+            device="cpu", session_id="ts05_sess", console=con,
+        ) as cs:
+            assert cs.conformal_q_hat == pytest.approx(q_exp)
+            assert cs.verifier_temperature == pytest.approx(t_exp)
+            for lang, text in ((Lang.EN, "Where is the cat?"), (Lang.VI, "Con mèo ở đâu?")):
+                padded = coll._pad_surfaces([coll.analyze_text(text, lang)], {})
+                obs = Observation(text=text, lang=lang, domain=Domain.NL)
+                eval_brain.reset(episode_id=f"ts05_{lang.name}")
+                eval_brain.default_target_lang = lang
+                eval_brain.observe(obs)
+                assert eval_brain._pending_inputs is not None
+                for key in ("surf_bytes", "surf_mask", "cand_closed_ids", "cand_concept_vecs", "cand_mask"):
+                    assert torch.equal(eval_brain._pending_inputs[key].cpu(), padded[key].cpu()), (lang.name, key)
+
+                eval_brain.think()
+                eval_act = eval_brain.act()
+                eval_out = eval_brain._last_output
+                assert eval_out is not None and eval_out.verifier_logits is not None
+                scaled_p = apply_temperature_scaling(eval_out.verifier_logits[0], t_exp, from_logits=True).detach().cpu().tolist()
+
+                cs.brain.reset(episode_id=f"ts05_{lang.name}")
+                cs.brain.default_target_lang = lang
+                chat_act = cs.handle_turn(text)
+                assert cs.last_trace is not None
+                assert chat_act.trace["predicted_intent"] == eval_act.trace["predicted_intent"]
+                assert chat_act.trace["verifier_decision"] == eval_act.trace["verifier_decision"]
+                assert chat_act.trace["conformal_set_size"] == eval_act.trace["conformal_set_size"]
+                assert chat_act.graph == eval_act.graph and chat_act.text_out == eval_act.text_out
+                assert [
+                    float(cs.last_trace["p_known"]),
+                    float(cs.last_trace["p_consistent"]),
+                    float(cs.last_trace["p_grounded"]),
+                ] == pytest.approx(scaled_p, abs=1e-5)
+
+            # Direct _decode_slot_pointers step-index alignment against encode_target_graph_sequence.
+            vocab = model.coda.vocab
+            vs = vocab.vocab_size
+            m_slots = eff.structure.max_entity_slots
+            ref_graph = BinGraph(
+                Domain.NL,
+                Intent.ASSERT,
+                (
+                    GraphNode(0, NodeKind.ENTITY, "CONCEPT:cat"),
+                    GraphNode(2, NodeKind.ENTITY, "CONCEPT:box"),
+                ),
+                (),
+                source_lang=Lang.EN,
+                target_lang=Lang.EN,
+            )
+            di, tg, ph = encode_target_graph_sequence(ref_graph, vocab, max_entity_slots=m_slots, input_graph=ref_graph)
+            ptr_positions = [idx for idx, phase in enumerate(ph) if phase == "PTR_SLOT"]
+            assert ptr_positions == [3, 5]
+            assert (tg[3], tg[5]) == (vs + 0, vs + 2)
+
+            assert eval_brain._last_output is not None
+            out = eval_brain._last_output
+            seen_dec: list[list[int]] = []
+            seen_probs: list[torch.Tensor] = []
+            orig_coda_fwd = model.coda.forward
+
+            def _spy_coda(*args: Any, **kwargs: Any) -> Any:
+                seen_dec.append(kwargs["dec_input_ids"][0].detach().cpu().tolist())
+                co = orig_coda_fwd(*args, **kwargs)
+                seen_probs.append(co.probs_combined[0].detach().float().cpu())
+                return co
+
+            model.coda.forward = _spy_coda  # type: ignore[method-assign]
+            try:
+                with torch.no_grad():
+                    decoded_ptrs = eval_brain._decode_slot_pointers(
+                        out, Intent.ASSERT, Lang.EN, [0, 2], {0: NodeKind.ENTITY, 2: NodeKind.ENTITY},
+                    )
+            finally:
+                model.coda.forward = orig_coda_fwd  # type: ignore[method-assign]
+            assert len(seen_dec) == 1 and seen_dec[0] == di[:6]
+            assert decoded_ptrs == {
+                0: int(seen_probs[0][3].argmax().item()),
+                2: int(seen_probs[0][5].argmax().item()),
+            }
+
+            # Verify _decode_graph handles marker-None, internal slot copy & external fact copy via slot_tokens.
+            valid = [m for m, ok in enumerate(out.node_mask[0].tolist()) if ok]
+            pres = out.prelude_out.slot_presence_logits[0].detach().cpu().float().tolist()
+            active = sorted([m for m in valid if pres[m] > 0.0] or [max(valid, key=lambda m: pres[m])])
+            s0 = active[0]
+            s_src = valid[-1]
+            slot_concepts = {m: f"CONCEPT:slot_{m}" for m in valid}
+            facts = [{"dst_id": "CONCEPT:ext_target"}]
+            obs_en = Observation(text="cat", lang=Lang.EN, domain=Domain.NL)
+            g_none = eval_brain._decode_graph(out, obs_en, Lang.EN, Lang.EN, slot_concepts, facts, None, slot_tokens={s0: vocab.copy_slot_marker_id})
+            g_int = eval_brain._decode_graph(out, obs_en, Lang.EN, Lang.EN, slot_concepts, facts, None, slot_tokens={s0: vs + s_src})
+            g_ext = eval_brain._decode_graph(out, obs_en, Lang.EN, Lang.EN, slot_concepts, facts, None, slot_tokens={s0: vs + m_slots})
+            assert {n.slot_id: n.concept_id for n in g_none.nodes}[s0] is None
+            assert {n.slot_id: n.concept_id for n in g_int.nodes}[s0] == f"CONCEPT:slot_{s_src}"
+            assert {n.slot_id: n.concept_id for n in g_ext.nodes}[s0] == "CONCEPT:ext_target"
+
+            # Uncalibrated /import clears both conformal_q_hat and verifier_temperature (SC-05).
+            assert cs.handle_line(f'/import "{uncal_pkg}"') is True
+            assert cs.conformal_q_hat is None and cs.brain.conformal_q_hat is None
+            assert cs.verifier_temperature is None and cs.brain.verifier_temperature is None
+
+            # Restore calibrated state before exiting so session persistence writes conformal_q_hat=q_exp.
+            cs._apply_checkpoint(cs.brain.model, cal_pt)
+            cs.brain.conformal_q_hat = cs.conformal_q_hat
+            cs.brain.verifier_temperature = cs.verifier_temperature
+            assert cs.conformal_q_hat == pytest.approx(q_exp)
+
+        # Reopening the same session_id with a different uncalibrated checkpoint must discard stale q_hat (SC-05).
+        con2, _ = _make_console()
+        with chat.ChatSession(
+            db_dir=chat_dir, checkpoint=other_pt, preset="bin-nano", variant="M1",
+            device="cpu", session_id="ts05_sess", console=con2,
+        ) as cs2:
+            assert cs2.conformal_q_hat is None and cs2.brain.conformal_q_hat is None
+            assert cs2.verifier_temperature is None and cs2.brain.verifier_temperature is None
+
+        # export_bundle rejects non-finite (NaN / Inf) weight tensors (SC-14).
+        for tag, bad_val in (("nan", float("nan")), ("inf", float("inf"))):
+            bad_ckpt = tmp_path / f"bad_{tag}.pt"
+            torch.save({"model_state_dict": {"w": torch.tensor([1.0, bad_val])}}, bad_ckpt)
+            with pytest.raises(ValueError, match=r"(?i)nan|inf|finite"):
+                export_bundle.export_bundle(
+                    output=tmp_path / f"bad_{tag}.binpkg",
+                    db_dir=align_dir,
+                    checkpoint=bad_ckpt,
+                    preset="bin-nano",
+                    variant="M1",
+                )

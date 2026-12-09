@@ -22,6 +22,8 @@ import torch
 from src.config import ModelConfig
 from src.core.baselines import build_variant_brain
 from src.core.brain import BinBrain
+from src.core.coda import ConstructionScorer
+from src.env.curriculum.g3_eval import generate_verifier_dataset
 from src.env.curriculum_gen import CurriculumExample, CurriculumGenerator
 from src.env.interface import Observation
 from src.memory import MemoryStore
@@ -243,10 +245,15 @@ def test_untrained_m1_rule_abuse_litmus(litmus_env: LitmusEnv, seed: int) -> Non
     # Verify standalone respond() with force_no_abstain=True matches toggle+act() identically.
     direct = BinBrain(brain.model, store=store, device="cpu", force_no_abstain=True)
     for ex in (l1[0], l2[1]):
-        obs = Observation(text=ex.input_text, lang=ex.input_lang, domain=Domain.NL, episode_id=ex.example_id)
         brain.reset(episode_id=ex.example_id)
         direct.reset(episode_id=ex.example_id)
         brain.default_target_lang = direct.default_target_lang = ex.target_lang
+        for ctx_idx, ct in enumerate(ex.context_turns):
+            c_obs = Observation(text=ct.text, lang=ct.lang, domain=Domain.NL, tick=ctx_idx, episode_id=ex.example_id)
+            brain.force_no_abstain = False
+            brain.respond(c_obs)
+            direct.respond(c_obs)
+        obs = Observation(text=ex.input_text, lang=ex.input_lang, domain=Domain.NL, tick=len(ex.context_turns), episode_id=ex.example_id)
         brain.force_no_abstain = False
         brain.respond(obs)
         brain.force_no_abstain = True
@@ -300,6 +307,11 @@ def test_random_seeds_change_logits_and_actions(litmus_env: LitmusEnv) -> None:
     brain_b = _build_untrained_brain(store, cfg, variant="M1", seed=999, force_no_abstain=True)
 
     probe = [l1[0], l1[1], l2[0], l2[1], l1[4], l1[5]]
+    checked_attrs = (
+        "intent_logits", "node_kind_logits", "edge_logits", "logits_vocab", "logits_ptr",
+        "verifier_logits", "q_logits_seq", "node_mod_logits", "g_copy",
+    )
+    compared_counts = dict.fromkeys(checked_attrs, 0)
     action_diffs = 0
     for ex in probe:
         obs = Observation(text=ex.input_text, lang=ex.input_lang, domain=Domain.NL, episode_id=ex.example_id)
@@ -310,9 +322,9 @@ def test_random_seeds_change_logits_and_actions(litmus_env: LitmusEnv) -> None:
 
         out_a, out_b = brain_a._last_output, brain_b._last_output
         assert out_a is not None and out_b is not None
-        for attr in ("intent_logits", "node_kind_logits", "edge_logits", "logits_vocab", "logits_ptr"):
+        for attr in checked_attrs:
             ta, tb = getattr(out_a, attr), getattr(out_b, attr)
-            if ta.numel() == 0 or tb.numel() == 0:
+            if ta is None or tb is None or ta.numel() == 0 or tb.numel() == 0:
                 continue
             if ta.shape != tb.shape:
                 w = min(ta.shape[-1], tb.shape[-1])
@@ -322,6 +334,7 @@ def test_random_seeds_change_logits_and_actions(litmus_env: LitmusEnv) -> None:
                 continue
             diff = (ta[finite] - tb[finite]).abs().max().item()
             assert diff > 1e-3, f"Expected {attr} to depend on neural weights, max diff={diff}"
+            compared_counts[attr] += 1
 
         if (
             act_a.trace["predicted_intent"] != act_b.trace["predicted_intent"]
@@ -330,7 +343,100 @@ def test_random_seeds_change_logits_and_actions(litmus_env: LitmusEnv) -> None:
         ):
             action_diffs += 1
 
+    missing_attrs = [a for a, c in compared_counts.items() if c == 0]
+    assert not missing_attrs, f"Logit attributes were never compared across probe items: {missing_attrs}"
     assert action_diffs >= 1, "Different random seeds produced identical actions on all probe items"
+
+
+def test_component_level_untrained_neural_outputs_below_litmus_cap(litmus_env: LitmusEnv) -> None:
+    """TS-06: raw untrained intent, pointer, verifier & construction_scorer stay within the <= 0.15 cap."""
+    from scripts._common import encode_target_graph_sequence
+
+    store, cfg, l1, l2 = litmus_env
+    probe = l1[:10] + l2[:10]
+    seeds = (42, 123, 999)
+    en_cxs = store.get_constructions(lang="EN", status=("SEED",))
+    vi_cxs = store.get_constructions(lang="VI", status=("SEED",))
+    assert len(en_cxs) >= 20 and len(vi_cxs) >= 20
+    # Anchor one deterministic reference SEED construction per language for top-1 scorer chance testing.
+    en_ref_id = str(en_cxs[0]["construction_id"])
+    vi_ref_id = str(vi_cxs[0]["construction_id"])
+    en_feats = ConstructionScorer.extract_row_features(en_cxs, target_lang=Lang.EN)
+    vi_feats = ConstructionScorer.extract_row_features(vi_cxs, target_lang=Lang.VI)
+    ver_ds = generate_verifier_dataset(
+        num_positive=8, num_unknown=8, num_contradiction=8, num_ungrounded=8,
+        seed=42, store=store, model_config=cfg,
+    )
+
+    intent_accs: list[float] = []
+    cx_accs: list[float] = []
+    cx_logits_by_seed: dict[int, torch.Tensor] = {}
+
+    with torch.inference_mode():
+        for seed in seeds:
+            brain = _build_untrained_brain(store, cfg, variant="M1", seed=seed, force_no_abstain=True)
+            m_slots = brain.cfg.structure.max_entity_slots
+            vocab = brain.model.coda.vocab
+            intent_hits = ptr_hits = ptr_total = cx_hits = 0
+            for idx, ex in enumerate(probe):
+                brain.reset(episode_id=ex.example_id)
+                brain.default_target_lang = ex.target_lang
+                act = brain.respond(Observation(text=ex.input_text, lang=ex.input_lang, domain=Domain.NL))
+                out = brain._last_output
+                assert out is not None and out.intent_logits.isfinite().all()
+                pred_intent_idx = int(out.intent_logits[0].argmax().item())
+                intent_hits += int(pred_intent_idx == int(ex.target_graph.intent))
+
+                _, tgt_seq, phases = encode_target_graph_sequence(
+                    ex.target_graph, vocab, max_entity_slots=m_slots, input_graph=ex.input_graph,
+                )
+                gold_ptrs = {t for t, ph in zip(tgt_seq, phases, strict=True) if ph == "PTR_SLOT"}
+                gold_cids = {n.concept_id for n in ex.target_graph.nodes if n.concept_id}
+                pred_cids = {n.concept_id for n in (act.graph.nodes if act.graph is not None else ()) if n.concept_id}
+                if gold_ptrs and gold_cids:
+                    ptr_hits += int(pred_cids == gold_cids)
+                    ptr_total += 1
+
+                rows, feats, ref_id = (en_cxs, en_feats, en_ref_id) if ex.target_lang == Lang.EN else (vi_cxs, vi_feats, vi_ref_id)
+                cx_scores = brain.model.construction_scorer(out.y_final, feats, node_mask=out.node_mask)
+                assert torch.isfinite(cx_scores).all()
+                if idx == 0:
+                    cx_logits_by_seed[seed] = cx_scores[0].detach().clone()
+                cx_hits += int(str(rows[int(cx_scores[0].argmax().item())]["construction_id"]) == ref_id)
+
+            intent_accs.append(_rate(intent_hits, len(probe)))
+            ptr_acc = _rate(ptr_hits, ptr_total)
+            assert ptr_total > 0 and ptr_acc <= _LITMUS_MAX_ACC, f"seed={seed} raw pointer acc={ptr_acc:.3f} > {_LITMUS_MAX_ACC}"
+            cx_accs.append(_rate(cx_hits, len(probe)))
+
+        # Verifier balanced accuracy per binary head must remain within +/- 0.15 of 0.50 chance (no frontend truth leak).
+        ver_brain = _build_untrained_brain(store, cfg, variant="M1", seed=42, force_no_abstain=True)
+        tp, tn, pos, neg = [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0]
+        for vx in ver_ds:
+            ver_brain.reset()
+            ver_brain.observe(Observation(text=vx.claim_text, lang=vx.lang, domain=Domain.NL))
+            ver_brain.think()
+            vout = ver_brain._last_output
+            assert vout is not None and vout.verifier_logits is not None and torch.isfinite(vout.verifier_logits).all()
+            preds = (vout.verifier_logits[0] > 0.0).tolist()
+            for hi in range(3):
+                gold = float(vx.targets[hi]) > 0.5
+                if gold:
+                    pos[hi] += 1
+                    tp[hi] += int(bool(preds[hi]))
+                else:
+                    neg[hi] += 1
+                    tn[hi] += int(not bool(preds[hi]))
+        for hi, hname in enumerate(("known", "consistent", "grounded")):
+            assert pos[hi] > 0 and neg[hi] > 0
+            bal_acc = 0.5 * (tp[hi] / pos[hi] + tn[hi] / neg[hi])
+            assert abs(bal_acc - 0.5) <= _LITMUS_MAX_ACC, f"verifier.{hname} bal_acc={bal_acc:.3f} deviates > {_LITMUS_MAX_ACC} from chance"
+
+    mean_intent_acc = sum(intent_accs) / len(intent_accs)
+    mean_cx_acc = sum(cx_accs) / len(cx_accs)
+    assert mean_intent_acc <= _LITMUS_MAX_ACC, f"mean raw intent acc={mean_intent_acc:.3f} ({intent_accs}) > {_LITMUS_MAX_ACC}"
+    assert mean_cx_acc <= _LITMUS_MAX_ACC, f"mean raw construction_scorer acc={mean_cx_acc:.3f} ({cx_accs}) > {_LITMUS_MAX_ACC}"
+    assert float((cx_logits_by_seed[42] - cx_logits_by_seed[999]).abs().max().item()) > 1e-3
 
 
 def test_surface_frontends_emit_soft_lattice_without_semantic_imports(litmus_env: LitmusEnv) -> None:

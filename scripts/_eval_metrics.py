@@ -24,6 +24,7 @@ if str(_ROOT) not in sys.path:
 
 from scripts._common import (  # noqa: E402
     SurfaceBatchCollator,
+    apply_mup_logit_scale,
     assert_all_finite_json,
     encode_batch_facts,
     is_der_pp_enabled,
@@ -524,7 +525,7 @@ def _forward_curriculum_with_context(
             ac = torch.amp.autocast(dev.type, dtype=compute_dt) if use_ac else contextlib.nullcontext()
             with torch.inference_mode(), ac:
                 me, em = encode_batch_facts(brain.model, sub, device=dev)
-                out = brain.model(sub["surf_bytes"], sub["surf_mask"], sub["cand_closed_ids"], sub["cand_concept_vecs"], cand_mask=sub.get("cand_mask"), m_local=ml, local_mask=lm, m_ext=me, ext_mask=em, delta_state=d_state, enable_delta_update=False)
+                out = brain.model(sub["surf_bytes"], sub["surf_mask"], sub["cand_closed_ids"], sub["cand_concept_vecs"], cand_mask=sub.get("cand_mask"), m_local=ml, local_mask=lm, m_ext=me, ext_mask=em, delta_state=d_state, enable_delta_update=True)
             p1 = out.p_ver[0].detach().float().cpu() if out.p_ver is not None else None
             lv_t = getattr(out, "logits_ver", None)
             if lv_t is None:
@@ -786,7 +787,7 @@ def eval_rule_abuse_litmus(eff: EffectiveConfig, store: MemoryStore, ds: EvalDat
 def _eval_batch_score(model: BinCoreModel, batch: Mapping[str, Any], *, device: torch.device, cfg: EffectiveConfig) -> tuple[float, float]:
     sub = move_batch_to_device(batch, device)
     me, em = encode_batch_facts(model, sub, device=device)
-    out = model(sub["surf_bytes"], sub["surf_mask"], sub["cand_closed_ids"], sub["cand_concept_vecs"], cand_mask=sub.get("cand_mask"), m_ext=me, ext_mask=em, dec_input_ids=sub["dec_input_ids"], grammar_phases=sub["grammar_phases"], enable_delta_update=False)
+    out = model(sub["surf_bytes"], sub["surf_mask"], sub["cand_closed_ids"], sub["cand_concept_vecs"], cand_mask=sub.get("cand_mask"), m_ext=me, ext_mask=em, dec_input_ids=sub["dec_input_ids"], grammar_phases=sub["grammar_phases"], enable_delta_update=True)
     rl = reason_loss(intent_logits=out.intent_logits, intent_targets=sub["intent_targets"], node_kind_logits=out.node_kind_logits, node_kind_targets=sub["node_kind_targets"], edge_logits=out.edge_logits, edge_targets=sub["edge_targets"], node_mask=sub["node_mask"], cfg=cfg)
     return float((out.intent_logits.detach().float().argmax(dim=-1) == sub["intent_targets"]).float().mean().item()), float(rl.loss.detach().float().item())
 
@@ -830,8 +831,12 @@ def eval_wake_sleep_continual(
     """Run an isolated mini ``SleepTrainer`` cycle checking retention (<=2% drop) & plasticity."""
     dc, ema_on, der_on = eff.memory.der_pp, bool(eff.training.ema.enabled), is_der_pp_enabled(eff)
     rlvr_algo, halt_mode, n_steps = str(eff.training.rlvr_algorithm), str(eff.reasoning.halting.mode), (2 if smoke else 8)
-    clone = build_variant_model(eff, match_param_budget=True, strict_budget=False, beta_scale_override=eff.memory.delta_beta_scale)
+    use_mup = bool(getattr(model, "use_mup", False))
+    raw_db = getattr(model, "d_base", 128)
+    d_base = int(raw_db) if (isinstance(raw_db, int) and not isinstance(raw_db, bool) and raw_db >= 1) else 128
+    clone = build_variant_model(eff, match_param_budget=True, strict_budget=False, beta_scale_override=eff.memory.delta_beta_scale, use_mup=use_mup, d_base=d_base)
     clone.load_state_dict({k: v.detach().cpu().clone() for k, v in model.state_dict().items()}, strict=True)
+    apply_mup_logit_scale(clone, use_mup=use_mup, d_base=d_base, d_model=eff.preset.d_model)
     clone.to(device=device, dtype=torch.float32)
 
     with open_cloned_store(
@@ -846,15 +851,15 @@ def eval_wake_sleep_continual(
         clone.eval()
         with torch.no_grad():
             osub, nsub0 = move_batch_to_device(old_b, device), move_batch_to_device(new_b, device)
-            t_all = clone(osub["surf_bytes"], osub["surf_mask"], osub["cand_closed_ids"], osub["cand_concept_vecs"], cand_mask=osub.get("cand_mask"), enable_delta_update=False).intent_logits.detach().float().cpu()
-            ref_lp_all = F.log_softmax(clone(nsub0["surf_bytes"], nsub0["surf_mask"], nsub0["cand_closed_ids"], nsub0["cand_concept_vecs"], cand_mask=nsub0.get("cand_mask"), enable_delta_update=False).intent_logits.detach().float(), dim=-1).cpu()
+            t_all = clone(osub["surf_bytes"], osub["surf_mask"], osub["cand_closed_ids"], osub["cand_concept_vecs"], cand_mask=osub.get("cand_mask"), enable_delta_update=True).intent_logits.detach().float().cpu()
+            ref_lp_all = F.log_softmax(clone(nsub0["surf_bytes"], nsub0["surf_mask"], nsub0["cand_closed_ids"], nsub0["cand_concept_vecs"], cand_mask=nsub0.get("cand_mask"), enable_delta_update=True).intent_logits.detach().float(), dim=-1).cpu()
             ref_new_map = {ex.example_id: ref_lp_all[i] for i, ex in enumerate(ds.ws_new_examples)}
         for i, ex in enumerate(ds.ws_old_examples):
             replay.record_wake_item({"example_id": ex.example_id, "kind": "old"}, bucket="review", level=int(ex.level), teacher_logits={"intent": t_all[i]})
         for ex in ds.ws_new_examples:
             replay.record_wake_item({"example_id": ex.example_id, "kind": "new"}, bucket="new", level=int(ex.level), corrected=True)
 
-        trainer = SleepTrainer(clone, eff, model_config=model_config, device=device, enable_ema=ema_on, enable_cbp=True, total_steps=n_steps, repo_root=repo_root)
+        trainer = SleepTrainer(clone, eff, model_config=model_config, device=device, use_mup=use_mup, d_base=d_base, enable_ema=ema_on, enable_cbp=True, total_steps=n_steps, repo_root=repo_root)
         try:
             def _epair(b: Mapping[str, Any]) -> tuple[float, float, bool]:
                 lv = [0.0]
@@ -912,7 +917,7 @@ def eval_wake_sleep_continual(
                     rlvr_clips.append(float(rlo.clip_fraction))
                     comps["rlvr"] = rlvr_ls[-1]
                 if der_on:
-                    or_ = m(rb["surf_bytes"], rb["surf_mask"], rb["cand_closed_ids"], rb["cand_concept_vecs"], cand_mask=rb.get("cand_mask"), enable_delta_update=False)
+                    or_ = m(rb["surf_bytes"], rb["surf_mask"], rb["cand_closed_ids"], rb["cand_concept_vecs"], cand_mask=rb.get("cand_mask"), enable_delta_update=True)
                     dp = der_pp_loss(or_.intent_logits, pl["rt"].to(device=device, dtype=torch.float32), targets=rb["intent_targets"], cfg=eff)
                     tot = tot + dp.loss
                     der_mses.append(float(dp.mse_loss.detach().item()))

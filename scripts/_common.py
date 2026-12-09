@@ -65,7 +65,11 @@ from src.memory.store import MemoryStore  # noqa: E402
 from src.representation.en_surface import EnglishSurfaceFrontend  # noqa: E402
 from src.representation.graph import BinGraph, EdgeType, Intent, Lang, ModifierFlag, NodeKind  # noqa: E402
 from src.representation.oov import MAX_LATTICE_CANDIDATES, PAD_ID, SurfaceAnalysis  # noqa: E402
-from src.representation.surface_common import scoped_store_cache, select_construction_parsed  # noqa: E402
+from src.representation.surface_common import (  # noqa: E402
+    clear_store_cache,
+    scoped_store_cache,
+    select_construction_parsed,
+)
 from src.representation.vi_surface import VietnameseSurfaceFrontend  # noqa: E402
 from src.utils import require_finite_float, require_strict_int  # noqa: E402
 
@@ -183,7 +187,7 @@ def assert_all_finite_json(obj: Any, path: str = "root") -> None:
 
 
 def apply_mup_logit_scale(model: nn.Module, *, use_mup: bool, d_base: int = 128, d_model: int | None = None) -> float:
-    """Set ``mup_logit_scale`` on every readout module of *model* and persist ``use_mup``/``d_base`` attrs."""
+    """Set ``mup_logit_scale`` & attention scale buffers across *model* and persist ``use_mup``/``d_base``."""
     if not isinstance(use_mup, bool):
         raise TypeError(f"use_mup must be a bool, got {type(use_mup).__name__}")
     db = require_strict_int(d_base, "d_base", minimum=1)
@@ -191,11 +195,24 @@ def apply_mup_logit_scale(model: nn.Module, *, use_mup: bool, d_base: int = 128,
     if dm_raw is None:
         raise ValueError("Cannot infer d_model from model; pass d_model explicitly")
     scale = (1.0 / mup_width_mult(require_strict_int(dm_raw, "d_model", minimum=1), d_base=db)) if use_mup else 1.0
+    scale_f = float(scale)
     for mod in model.modules():
         if hasattr(mod, "mup_logit_scale"):
-            mod.mup_logit_scale = float(scale)
+            cur = mod.mup_logit_scale
+            if isinstance(cur, torch.Tensor):
+                buffers = mod.__dict__.get("_buffers")
+                if cur.is_inference() and not torch.is_inference_mode_enabled() and isinstance(buffers, dict) and "mup_logit_scale" in buffers:
+                    buffers["mup_logit_scale"] = torch.tensor(scale_f, device=cur.device, dtype=cur.dtype)
+                else:
+                    with torch.no_grad():
+                        cur.fill_(scale_f)
+            else:
+                mod.mup_logit_scale = scale_f  # type: ignore[assignment]
+        set_attn = getattr(mod, "set_mup_attention_scale", None)
+        if callable(set_attn):
+            set_attn(bool(use_mup), d_base=float(db))
     model.use_mup, model.d_base = bool(use_mup), db  # type: ignore[assignment]
-    return float(scale)
+    return scale_f
 
 
 def extract_mup_settings(ckpt: LoadedCheckpoint) -> tuple[bool | None, int | None]:
@@ -209,6 +226,84 @@ def extract_mup_settings(ckpt: LoadedCheckpoint) -> tuple[bool | None, int | Non
             if found_db is None and (db_raw := src.get("d_base")) is not None:
                 found_db = require_strict_int(db_raw, "d_base", minimum=1)
     return found_mup, found_db
+
+
+def extract_verifier_sizes(ckpt: LoadedCheckpoint) -> tuple[int, int] | None:
+    """Extract optional persisted ``(ver_n, ver_cal_n)`` per-class sizes from *ckpt* metadata."""
+    found_vn: int | None = None
+    found_vcn: int | None = None
+    for src in (ckpt.metadata, ckpt.metadata.get("manifest"), ckpt.config_resolved):
+        if isinstance(src, Mapping):
+            if found_vn is None and isinstance((rv := src.get("ver_n")), int) and not isinstance(rv, bool) and rv >= 1:
+                found_vn = int(rv)
+            if found_vcn is None and isinstance((rvc := src.get("ver_cal_n")), int) and not isinstance(rvc, bool) and rvc >= 1:
+                found_vcn = int(rvc)
+    if found_vn is None and found_vcn is None:
+        return None
+    return (found_vn if found_vn is not None else 80, found_vcn if found_vcn is not None else 80)
+
+
+def check_checkpoint_config_compat(
+    ckpt_cfg: Mapping[str, Any] | None,
+    eff: EffectiveConfig,
+    *,
+    context: str = "Checkpoint",
+) -> tuple[list[str], list[str]]:
+    """Compare *ckpt_cfg* against *eff*, returning ``(model_mismatches, training_mismatches)``."""
+    if not isinstance(ckpt_cfg, Mapping):
+        return [], []
+    model_err: list[str] = []
+    train_err: list[str] = []
+    if (cp := ckpt_cfg.get("preset_name")) is not None and str(cp) != eff.preset_name:
+        model_err.append(f"{context} preset mismatch: checkpoint has {cp!r}, CLI resolved {eff.preset_name!r}")
+    if (cv := ckpt_cfg.get("variant_name")) is not None and str(cv) != eff.variant_name:
+        model_err.append(f"{context} variant mismatch: checkpoint has {cv!r}, CLI resolved {eff.variant_name!r}")
+    cmem = ckpt_cfg.get("memory") if isinstance(ckpt_cfg.get("memory"), Mapping) else {}
+    if (cb := cmem.get("delta_beta_scale")) is not None and not isinstance(cb, bool):
+        with contextlib.suppress(TypeError, ValueError):
+            if not math.isclose(float(cb), float(eff.memory.delta_beta_scale), rel_tol=1e-6, abs_tol=1e-9):
+                model_err.append(f"{context} ablation mismatch for beta_scale: checkpoint has {cb}, CLI has {eff.memory.delta_beta_scale} (pass --ablation beta_scale={cb})")
+    crea = ckpt_cfg.get("reasoning") if isinstance(ckpt_cfg.get("reasoning"), Mapping) else {}
+    chalt = crea.get("halting") if isinstance(crea.get("halting"), Mapping) else {}
+    if (chm := chalt.get("mode")) is not None and str(chm) != eff.reasoning.halting.mode:
+        model_err.append(f"{context} ablation mismatch for halting: checkpoint has {chm!r}, CLI has {eff.reasoning.halting.mode!r} (pass --ablation halting={chm})")
+    ctr = ckpt_cfg.get("training") if isinstance(ckpt_cfg.get("training"), Mapping) else {}
+    if (crl := ctr.get("rlvr_algorithm")) is not None and str(crl) != eff.training.rlvr_algorithm:
+        train_err.append(f"{context} ablation mismatch for rlvr: checkpoint has {crl!r}, CLI has {eff.training.rlvr_algorithm!r} (pass --ablation rlvr={crl})")
+    cema = ctr.get("ema") if isinstance(ctr.get("ema"), Mapping) else {}
+    if isinstance(cema.get("enabled"), bool) and bool(cema["enabled"]) != bool(eff.training.ema.enabled):
+        hint = " (pass --ablation no_ema)" if not cema["enabled"] else " (remove --ablation no_ema)"
+        train_err.append(f"{context} ablation mismatch for ema.enabled: checkpoint has {cema['enabled']}, CLI has {eff.training.ema.enabled}{hint}")
+    cder = cmem.get("der_pp") if isinstance(cmem.get("der_pp"), Mapping) else {}
+    if "logit_mse_weight" in cder and "label_ce_weight" in cder:
+        with contextlib.suppress(TypeError, ValueError):
+            ckpt_der = bool(float(cder["logit_mse_weight"]) > 0.0 or float(cder["label_ce_weight"]) > 0.0)
+            if ckpt_der != is_der_pp_enabled(eff):
+                hint = " (pass --ablation no_der_pp)" if not ckpt_der else " (remove --ablation no_der_pp)"
+                train_err.append(f"{context} ablation mismatch for der_pp: checkpoint enabled={ckpt_der}, CLI enabled={is_der_pp_enabled(eff)}{hint}")
+    return model_err, train_err
+
+
+class _AbortStoreOverlay(BaseException):
+    """Internal control-flow sentinel forcing rollback of :func:`temporary_store_overlay`."""
+
+
+@contextlib.contextmanager
+def temporary_store_overlay(store: MemoryStore) -> Iterator[MemoryStore]:
+    """Execute ephemeral writes against *store* inside a transaction/savepoint and always roll back."""
+    try:
+        with store.transaction():
+            yield store
+            raise _AbortStoreOverlay()
+    except _AbortStoreOverlay:
+        pass
+    finally:
+        if not getattr(store, "_closed", False):
+            store.invalidate_graph_cache()
+            bump_k = getattr(store, "_bump_knowledge_version", None)
+            if callable(bump_k):
+                bump_k()
+            clear_store_cache(store)
 
 
 def apply_ablations(model_cfg: ModelConfig, ablations: Sequence[str] | str | None) -> tuple[ModelConfig, dict[str, Any]]:
@@ -522,8 +617,8 @@ def load_unified_checkpoint(path: str | pathlib.Path, *, prefer_ema: bool = True
     step_raw = payload.get("step", payload.get("global_step", 0))
     ls = str(payload.get("loss_stage", ""))
     cfg_r = payload.get("config_resolved") if payload.get("config_resolved") is not None else payload.get("resolved_config")
-    qr = payload.get("conformal_q_hat", meta.get("conformal_q_hat"))
-    iqr = payload.get("intent_q_hat", meta.get("intent_q_hat"))
+    qr = payload.get("conformal_q_hat") if payload.get("conformal_q_hat") is not None else meta.get("conformal_q_hat")
+    iqr = payload.get("intent_q_hat") if payload.get("intent_q_hat") is not None else meta.get("intent_q_hat")
     cfg_m = _opt_mapping(cfg_r, "config_resolved")
     vtr = next((v for v in (payload.get("verifier_temperature"), meta.get("verifier_temperature"), cfg_m.get("verifier_temperature") if cfg_m else None) if v is not None), None)
     opt = payload.get("optimizer_state_dict") if payload.get("optimizer_state_dict") is not None else payload.get("optimizer")
@@ -885,6 +980,7 @@ class SurfaceBatchCollator:
             ) if include_constructions else {}
         bsz = len(examples)
         ag, asl, arl = torch.zeros((bsz,)), torch.full((bsz,), -100, dtype=torch.long), torch.full((bsz,), -100, dtype=torch.long)
+        arl_rows: list[list[int]] = [[] for _ in range(bsz)]
         pairs: list[tuple[int, int, str]] = []
         for b, ex in enumerate(examples):
             first_sid = None
@@ -894,7 +990,14 @@ class SurfaceBatchCollator:
                     first_sid = sid if first_sid is None else first_sid
             if (ch := ex.hop_chain) is not None and ch.depth >= 2 and ch.hops:
                 ag[b], asl[b] = 1.0, (0 if first_sid is None else first_sid)
-                arl[b] = edge_type_id(ch.bridge_relations[0] if ch.bridge_relations else ch.hops[0].rel_type)
+                rel_names = list(ch.bridge_relations) if ch.bridge_relations else [h.rel_type for h in ch.hops]
+                arl_rows[b] = [edge_type_id(rn) for rn in rel_names]
+                arl[b] = arl_rows[b][0]
+        max_ar_len = max((len(r) for r in arl_rows), default=0)
+        arl_seq = torch.full((bsz, max_ar_len), -100, dtype=torch.long)
+        for b, r_ids in enumerate(arl_rows):
+            if r_ids:
+                arl_seq[b, : len(r_ids)] = torch.tensor(r_ids, dtype=torch.long)
         kf = torch.tensor([0.0 if e.is_unknown else 1.0 for e in examples], dtype=torch.float32)
         batch: dict[str, Any] = {
             **surf, **facts, **in_t, **out_t, **cx,
@@ -902,7 +1005,7 @@ class SurfaceBatchCollator:
             "parse_slot_token_targets": p_stt, "parse_bg_token_mask": p_bg,
             "slot_token_targets": t_stt, "bg_token_mask": t_bg,
             "hop_depths": torch.tensor([max(1, int(e.hop_chain.depth if e.hop_chain is not None else e.hop_depth)) for e in examples], dtype=torch.long),
-            "active_gate_targets": ag, "active_slot_targets": asl, "active_rel_targets": arl,
+            "active_gate_targets": ag, "active_slot_targets": asl, "active_rel_targets": arl, "active_rel_seq_targets": arl_seq,
             "y_known": kf, "y_consistent": torch.ones((bsz,)), "y_grounded": kf.clone(),
             "is_unknown": torch.tensor([bool(e.is_unknown) for e in examples], dtype=torch.bool),
             "levels": torch.tensor([int(e.level) for e in examples], dtype=torch.long),
@@ -1040,13 +1143,13 @@ __all__ = [
     "DEFAULT_INCLUDE_WORLD_SNAPSHOTS", "DEFAULT_NUM_WORKERS", "REPO_ROOT", "SUPPORTED_ABLATIONS",
     "LoadedCheckpoint", "ResolvedCliConfig", "SurfaceBatchCollator",
     "align_graph_slots_to_tokens", "apply_ablations", "apply_checkpoint_to_model", "apply_mup_logit_scale",
-    "assert_all_finite_json", "capture_rng_state",
+    "assert_all_finite_json", "capture_rng_state", "check_checkpoint_config_compat",
     "collate_curriculum_examples", "collate_recall_episode", "collate_verifier_examples",
     "edge_type_id", "encode_batch_concepts", "encode_batch_facts", "encode_target_graph_sequence",
-    "ensure_repo_root", "extract_mup_settings", "extract_state_dict", "extract_verifier_temperature",
+    "ensure_repo_root", "extract_mup_settings", "extract_state_dict", "extract_verifier_sizes", "extract_verifier_temperature",
     "is_der_pp_enabled", "is_finite_float", "load_unified_checkpoint",
     "make_curriculum_generator", "move_batch_to_device", "normalize_verifier_temperature", "open_memory_store",
     "parse_ablation_flags", "parse_pack_args", "parse_variant_list", "probe_cuda_capabilities",
     "resolve_checkpoint_path", "resolve_cli_config", "restore_rng_state",
-    "save_unified_checkpoint", "score_batch_constructions", "temporary_memory_store",
+    "save_unified_checkpoint", "score_batch_constructions", "temporary_memory_store", "temporary_store_overlay",
 ]

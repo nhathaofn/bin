@@ -9,8 +9,10 @@ import pathlib
 import shutil
 import sqlite3
 import statistics
+import threading
 import time
 import unicodedata
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import numpy as np
@@ -391,6 +393,8 @@ def test_read_only_knowledge_pack_lifecycle(
             )
         with pytest.raises(sqlite3.OperationalError):
             store.conn.execute('DELETE FROM "pack_astro".semantic_facts')
+        # Clear Python sqlite3's implicit transaction opened before the rejected RO-pack DML (CM-06).
+        store.conn.rollback()
 
         # Detach removes pack from all queries and invalidates retrieval cache.
         store.detach_pack("pack_astro")
@@ -1985,34 +1989,81 @@ def test_p1_deterministic_tie_break_over_20k_and_ppr_parity(tmp_path: pathlib.Pa
         vec_hits = store.hybrid_retrieve(seed_entities=(), query_embed=v_same, top_k=12)
         assert [h.fact_id for h in vec_hits] == list(range(100, 112))
 
-    # Sparse-frontier PPR matches brute-force dense bincount PPR within tolerance (incl. dangling).
+    # TS-07: Independent pure-NumPy dense power-iteration PPR built strictly from raw edges
+    # (zero access to store._get_graph_cache()), covering a 4-hop chain & zero-weight dangling node.
     with _make_store(tmp_path, "ppr_ref", model_config=cfg, preset_name="bin-base") as store:
-        edges = [("S", "A", 1.0), ("A", "B", 0.8), ("B", "C", 0.5), ("A", "D", 0.0)]
-        for s_id, d_id, conf in edges:
+        chain_edges = [
+            ("S", "A", 1.0),
+            ("A", "B", 0.8),
+            ("B", "C", 0.5),
+            ("C", "E", 0.9),
+            ("A", "D", 0.0),
+        ]
+        for s_id, d_id, conf in chain_edges:
             store.add_semantic_fact(s_id, "LINK", d_id, confidence=conf, exclusive=False)
+        noise_edges = [(f"N_{i}", f"M_{i}", 1.0) for i in range(300)]
         # Add disconnected noise components so active frontier stays sparse.
         with store.transaction():
             store.conn.executemany(
                 "INSERT INTO main.semantic_facts "
                 "(src_id, rel_type, dst_id, fact_kind, confidence, status, source) "
-                "VALUES (?, 'LINK', ?, 'DEFINITIONAL', 1.0, 'VERIFIED', 'noise')",
-                [(f"N_{i}", f"M_{i}") for i in range(300)],
+                "VALUES (?, 'LINK', ?, 'DEFINITIONAL', ?, 'VERIFIED', 'noise')",
+                noise_edges,
             )
-        hits = store.hybrid_retrieve(seed_entities=("S",), top_k=10)
-        cache = store._get_graph_cache(active_only=True, include_packs=True, include_ontology=False)
+        all_edges = [*chain_edges, *noise_edges]
+        nodes: list[str] = []
+        node_idx: dict[str, int] = {}
+        for u, v, _ in all_edges:
+            for nid in (u, v):
+                if nid not in node_idx:
+                    node_idx[nid] = len(nodes)
+                    nodes.append(nid)
+        n_nodes = len(nodes)
+        adj = np.zeros((n_nodes, n_nodes), dtype=np.float64)
+        for u, v, conf in all_edges:
+            w = max(float(conf), 0.0)
+            ui, vi = node_idx[u], node_idx[v]
+            adj[ui, vi] += w
+            if ui != vi:
+                adj[vi, ui] += w
+        out_deg = adj.sum(axis=1)
+        dangling = out_deg == 0.0
+        assert bool(dangling[node_idx["D"]]) is True
+        trans = np.divide(adj, out_deg[:, None], out=np.zeros_like(adj), where=out_deg[:, None] > 0.0)
+
         damping = float(store.retrieval_config.ppr_damping)
-        s_vec = np.zeros(cache.n_nodes, dtype=np.float64)
-        s_vec[cache.node_to_idx["S"]] = 1.0
-        p = s_vec.copy()
-        for _ in range(int(store.retrieval_config.ppr_iters)):
-            prop = np.bincount(cache.edge_dst, weights=p[cache.edge_src] * cache.trans_w, minlength=cache.n_nodes)
-            dm = float(p[cache.dangling_idx].sum()) if cache.dangling_idx.size else 0.0
-            p = (1.0 - damping) * s_vec + damping * (prop + dm * s_vec)
-        raw_ref = 0.5 * (p[cache.src_idx] + p[cache.dst_idx]) * cache.conf_weight_arr
-        norm_ref = (raw_ref / float(raw_ref.max())).astype(np.float32)
-        ref_by_id = {cache.fact_ids[i]: float(norm_ref[i]) for i in range(cache.n_facts)}
-        for h in hits:
-            assert h.ppr_score == pytest.approx(ref_by_id[h.fact_id], abs=1e-5)
+        iters = int(store.retrieval_config.ppr_iters)
+        seed_vec = np.zeros(n_nodes, dtype=np.float64)
+        seed_vec[node_idx["S"]] = 1.0
+        p = seed_vec.copy()
+        for _ in range(iters):
+            dm = float(p[dangling].sum())
+            p_next = (1.0 - damping) * seed_vec + damping * (trans.T @ p + dm * seed_vec)
+            diff = float(np.abs(p_next - p).sum())
+            p = p_next
+            if diff < 1e-6:
+                break
+
+        raw_scores = np.array(
+            [0.5 * (p[node_idx[u]] + p[node_idx[v]]) * min(max(float(c), 0.0), 1.0) for u, v, c in all_edges],
+            dtype=np.float64,
+        )
+        norm_scores = (raw_scores / float(raw_scores.max())).astype(np.float32)
+        ref_by_pair = {(u, v): float(sc) for (u, v, _), sc in zip(all_edges, norm_scores.tolist(), strict=True)}
+        expected_ranked = sorted(
+            range(len(all_edges)),
+            key=lambda i: (-float(norm_scores[i]), i + 1),
+        )[:10]
+        expected_pairs = [(all_edges[i][0], all_edges[i][1]) for i in expected_ranked]
+        expected_vals = np.array([float(norm_scores[i]) for i in expected_ranked], dtype=np.float32)
+
+        hits = store.hybrid_retrieve(seed_entities=("S",), top_k=10)
+        got_pairs = [(h.src_id, h.dst_id) for h in hits]
+        got_vals = np.array([h.ppr_score for h in hits], dtype=np.float32)
+        assert got_pairs == expected_pairs
+        assert np.allclose(got_vals, expected_vals, atol=1e-5, rtol=1e-5)
+        assert ref_by_pair[("A", "D")] == 0.0
+        assert all(ref_by_pair[(u, v)] > 0.0 for u, v, _ in chain_edges[:4])
 
 
 def test_p1_m3_sleep_apis_indexes_lang_guards_and_seed_polish(tmp_path: pathlib.Path) -> None:
@@ -2425,4 +2476,100 @@ def test_v_p0_03_candidate_filtering_cache_isolation_and_pack_shadowing(
         ann_s.add_semantic_fact("A", "LINK", "C", status="CANDIDATE", exclusive=False)
         assert ann_s.should_use_ann() is False
         assert ann_s.should_use_ann(include_candidates=True) is True
+
+
+def test_ts10_concurrent_wal_rw_and_safe_snapshot_integrity(tmp_path: pathlib.Path) -> None:
+    """TS-10 & CM-06: multi-threaded WAL read-modify-write + online safe_snapshot integrity & open-tx guard."""
+    cfg = _base_model_config()
+    db_dir = tmp_path / "wal_conc"
+    base_db = db_dir / "base_knowledge.db"
+    user_db = db_dir / "user_memory.db"
+    snap_dir = tmp_path / "snaps"
+    snap_dir.mkdir(parents=True, exist_ok=True)
+    d_c = cfg.presets["bin-nano"].concept_vec_dim
+    seed_vec = _unit_vec(d_c, 0)
+
+    with MemoryStore(base_db, user_db, model_config=cfg, preset_name="bin-nano") as init_store:
+        init_store.upsert_concept("CONCEPT:hub", "CONTAINER", gloss_en="hub", embed=seed_vec)
+        init_store.upsert_concept("CONCEPT:item_init", "ENTITY", gloss_en="init", embed=seed_vec)
+        init_store.add_semantic_fact("CONCEPT:item_init", "AT_IN", "CONCEPT:hub", embed=seed_vec, exclusive=False)
+        # CM-06: calling safe_snapshot inside an open write transaction must raise RuntimeError.
+        with init_store.transaction():
+            init_store.upsert_concept("CONCEPT:open_tx_guard", "ENTITY", gloss_en="guard")
+            with pytest.raises(RuntimeError):
+                init_store.safe_snapshot(snap_dir / "forbidden_in_tx.db", which="base")
+        assert not (snap_dir / "forbidden_in_tx.db").exists()
+
+    init_lock = threading.Lock()
+    barrier = threading.Barrier(4)
+    snap_paths: list[pathlib.Path] = []
+    snap_lock = threading.Lock()
+
+    def _open_worker_store() -> MemoryStore:
+        with init_lock:
+            return MemoryStore(base_db, user_db, model_config=cfg, preset_name="bin-nano")
+
+    def _writer() -> int:
+        with _open_worker_store() as st:
+            barrier.wait(timeout=15.0)
+            for i in range(16):
+                cid = f"CONCEPT:w_{i}"
+                vec = _unit_vec(d_c, i % d_c)
+                with st.transaction():
+                    st.upsert_concept(cid, "ENTITY", gloss_en=f"w{i}", embed=vec)
+                    st.add_semantic_fact(cid, "AT_IN", "CONCEPT:hub", embed=vec, valid_from_tick=i, exclusive=False)
+                active = st.get_active_facts(src_id=cid)
+                assert len(active) == 1
+                st.add_episode("EN", f"turn {i}", output_text=f"ok {i}", session_id="conc_s", tick=i, embed=vec)
+        return 16
+
+    def _reader(worker_id: int) -> int:
+        seen_total = 0
+        with _open_worker_store() as st:
+            barrier.wait(timeout=15.0)
+            for i in range(20):
+                hits = st.hybrid_retrieve(
+                    seed_entities=("CONCEPT:hub",),
+                    query_embed=_unit_vec(d_c, (worker_id + i) % d_c),
+                    top_k=8,
+                )
+                assert len(hits) >= 1
+                seen_total += len(hits)
+                counts = st.table_counts()
+                assert counts["semantic_facts"] >= 1
+        return seen_total
+
+    def _snapshotter() -> int:
+        with _open_worker_store() as st:
+            barrier.wait(timeout=15.0)
+            for i in range(4):
+                b_snap = st.safe_snapshot(snap_dir / f"base_{i}.db", which="base", strict_checkpoint=False)
+                u_snap = st.safe_snapshot(snap_dir / f"user_{i}.db", which="user", strict_checkpoint=False)
+                with snap_lock:
+                    snap_paths.extend((b_snap, u_snap))
+        return 8
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futs = [pool.submit(_writer), pool.submit(_reader, 1), pool.submit(_reader, 2), pool.submit(_snapshotter)]
+        results = [f.result(timeout=30.0) for f in futs]
+    assert results[0] == 16 and results[1] >= 20 and results[2] >= 20 and results[3] == 8
+    assert len(snap_paths) == 8
+
+    for sp in snap_paths:
+        assert sp.is_file()
+        for sfx in ("-wal", "-shm", "-journal"):
+            assert not pathlib.Path(f"{sp}{sfx}").exists(), f"Unexpected sidecar {sp}{sfx}"
+        conn = sqlite3.connect(f"{sp.resolve().as_uri()}?mode=ro", uri=True, timeout=5.0)
+        try:
+            chk = conn.execute("PRAGMA integrity_check").fetchone()
+            assert chk is not None and str(chk[0]).lower() == "ok", (sp.name, chk)
+        finally:
+            conn.close()
+
+    with MemoryStore(base_db, user_db, model_config=cfg, preset_name="bin-nano") as verify_store:
+        assert verify_store.table_counts()["semantic_facts"] == 17
+        assert verify_store.table_counts()["episodes"] == 16
+        for schema in ("main", "user_mem"):
+            chk = verify_store.conn.execute(f"PRAGMA {schema}.integrity_check").fetchone()
+            assert chk is not None and str(chk[0]).lower() == "ok"
 

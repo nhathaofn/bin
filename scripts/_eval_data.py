@@ -12,7 +12,7 @@ import shutil
 import sys
 import tempfile
 import time
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -323,6 +323,7 @@ def _trace_store_retrieval(ms: MemoryStore, *, max_total_facts: int) -> Iterator
 def _batched_eval_forward(
     model: BinCoreModel, batch: Mapping[str, Any], *, device: torch.device,
     use_autocast: bool, compute_dtype: torch.dtype, chunk_size: int = 32,
+    enable_delta_update: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     """Return ``(intent_logits, p_ver, logits_ver)`` on CPU in ``float32``."""
     n, ip, vp, lp, was_tr = int(batch["num_examples"]), [], [], [], model.training
@@ -335,7 +336,7 @@ def _batched_eval_forward(
                 ac = torch.amp.autocast(device.type, dtype=compute_dtype) if use_autocast else contextlib.nullcontext()
                 with ac:
                     me, em = encode_batch_facts(model, sub, device=device)
-                    out = model(sub["surf_bytes"], sub["surf_mask"], sub["cand_closed_ids"], sub["cand_concept_vecs"], cand_mask=sub.get("cand_mask"), m_ext=me, ext_mask=em, enable_delta_update=False)
+                    out = model(sub["surf_bytes"], sub["surf_mask"], sub["cand_closed_ids"], sub["cand_concept_vecs"], cand_mask=sub.get("cand_mask"), m_ext=me, ext_mask=em, enable_delta_update=enable_delta_update)
                 ip.append(out.intent_logits.detach().float().cpu())
                 if out.p_ver is not None:
                     p_cpu = out.p_ver.detach().float().cpu()
@@ -526,35 +527,96 @@ def _collect_combo_keys(examples: Sequence[CurriculumExample]) -> set[tuple[str,
     return {e.combo_key for e in examples if e.combo_key is not None}
 
 
-def _collect_g3_verifier_claims(
-    store: MemoryStore, model_config: ModelConfig, *, seed: int, smoke: bool
-) -> tuple[set[str], set[str]]:
-    """Collect G3 train & calibration verifier claims at *seed* so eval splits stay 100% disjoint."""
+def _gen_verifier_with_combo_fallback(
+    *, num_positive: int, num_unknown: int, num_contradiction: int, num_ungrounded: int,
+    seed: int, store: MemoryStore, model_config: ModelConfig, shuffle: bool = True,
+    exclude_claims: Collection[str] | None = None,
+    exclude_claim_keys: Collection[str] | None = None,
+    exclude_combo_keys: Collection[tuple[str, str, str]] | None = None,
+) -> list[VerifierExample]:
+    try:
+        return generate_verifier_dataset(
+            num_positive=num_positive, num_unknown=num_unknown,
+            num_contradiction=num_contradiction, num_ungrounded=num_ungrounded,
+            seed=seed, store=store, model_config=model_config, shuffle=shuffle,
+            exclude_claims=exclude_claims, exclude_claim_keys=exclude_claim_keys,
+            exclude_combo_keys=exclude_combo_keys,
+        )
+    except RuntimeError as exc:
+        if "Exhausted unique verifier pool" not in str(exc) or not exclude_combo_keys:
+            raise
+        return generate_verifier_dataset(
+            num_positive=num_positive, num_unknown=num_unknown,
+            num_contradiction=num_contradiction, num_ungrounded=num_ungrounded,
+            seed=seed, store=store, model_config=model_config, shuffle=shuffle,
+            exclude_claims=exclude_claims, exclude_claim_keys=exclude_claim_keys,
+        )
+
+
+def _collect_g3_verifier_exclusions(
+    store: MemoryStore, model_config: ModelConfig, *, seed: int, smoke: bool,
+    ver_n: int | None = None, ver_cal_n: int | None = None,
+    extra_ver_pairs: Sequence[tuple[int, int]] = (),
+    exclude_combo_keys: Collection[tuple[str, str, str]] | None = None,
+) -> tuple[set[str], set[str], set[str], set[str]]:
+    """Collect G3 train & calibration verifier claims and canonical keys at *seed* dynamically."""
     tr_claims: set[str] = set()
     cal_claims: set[str] = set()
-    pairs = (
-        ((G3_SMOKE_VER_PER_CLASS, G3_SMOKE_VER_CAL_PER_CLASS), (G3_FULL_VER_PER_CLASS, G3_FULL_VER_CAL_PER_CLASS))
+    tr_keys: set[str] = set()
+    cal_keys: set[str] = set()
+    raw_pairs: list[tuple[int, int]] = (
+        [(G3_SMOKE_VER_PER_CLASS, G3_SMOKE_VER_CAL_PER_CLASS), (G3_FULL_VER_PER_CLASS, G3_FULL_VER_CAL_PER_CLASS)]
         if smoke
-        else ((G3_FULL_VER_PER_CLASS, G3_FULL_VER_CAL_PER_CLASS),)
+        else [(G3_FULL_VER_PER_CLASS, G3_FULL_VER_CAL_PER_CLASS)]
     )
-    for vn, vcn in pairs:
-        v_tr = generate_verifier_dataset(
+    if ver_n is not None or ver_cal_n is not None:
+        raw_pairs.append((
+            G3_FULL_VER_PER_CLASS if ver_n is None else max(1, int(ver_n)),
+            G3_FULL_VER_CAL_PER_CLASS if ver_cal_n is None else max(1, int(ver_cal_n)),
+        ))
+    for evn, evcn in extra_ver_pairs:
+        if int(evn) >= 1 and int(evcn) >= 1:
+            raw_pairs.append((int(evn), int(evcn)))
+    for vn, vcn in dict.fromkeys(raw_pairs):
+        v_tr = _gen_verifier_with_combo_fallback(
             num_positive=vn, num_unknown=vn, num_contradiction=vn, num_ungrounded=vn,
             seed=seed, store=store, model_config=model_config, shuffle=False,
+            exclude_combo_keys=exclude_combo_keys,
         )
         raw_tr = {e.claim_text for e in v_tr}
+        raw_tr_k = {e.claim_key for e in v_tr}
         tr_claims.update(_norm_claim(c) for c in raw_tr)
-        v_cal = generate_verifier_dataset(
+        tr_keys.update(raw_tr_k)
+        v_cal = _gen_verifier_with_combo_fallback(
             num_positive=vcn, num_unknown=vcn, num_contradiction=vcn, num_ungrounded=vcn,
             seed=seed + G3_CAL_SEED_OFFSET, store=store, model_config=model_config,
-            shuffle=False, exclude_claims=raw_tr,
+            shuffle=False, exclude_claims=raw_tr, exclude_claim_keys=raw_tr_k,
+            exclude_combo_keys=exclude_combo_keys,
         )
         cal_claims.update(_norm_claim(e.claim_text) for e in v_cal)
+        cal_keys.update(e.claim_key for e in v_cal)
+    return tr_claims, cal_claims, tr_keys, cal_keys
+
+
+def _collect_g3_verifier_claims(
+    store: MemoryStore, model_config: ModelConfig, *, seed: int, smoke: bool,
+    ver_n: int | None = None, ver_cal_n: int | None = None,
+    extra_ver_pairs: Sequence[tuple[int, int]] = (),
+    exclude_combo_keys: Collection[tuple[str, str, str]] | None = None,
+) -> tuple[set[str], set[str]]:
+    """Collect G3 train & calibration verifier claims at *seed* so eval splits stay 100% disjoint."""
+    tr_claims, cal_claims, _, _ = _collect_g3_verifier_exclusions(
+        store, model_config, seed=seed, smoke=smoke,
+        ver_n=ver_n, ver_cal_n=ver_cal_n, extra_ver_pairs=extra_ver_pairs,
+        exclude_combo_keys=exclude_combo_keys,
+    )
     return tr_claims, cal_claims
 
 
 def build_eval_datasets(
     store: MemoryStore, eff: EffectiveConfig, *, model_config: ModelConfig, seed: int, smoke: bool,
+    ver_n: int | None = None, ver_cal_n: int | None = None,
+    extra_ver_pairs: Sequence[tuple[int, int]] = (),
 ) -> EvalDatasetBundle:
     """Build deterministic, disjoint evaluation splits aligned with ``generate_bundle(seed)``."""
     gen = make_curriculum_generator(store, eff, model_config=model_config, seed=seed, distractor_count=0)
@@ -595,19 +657,31 @@ def build_eval_datasets(
     used_sigs |= cal_ev_sigs
     all_forbidden_ck = excl_cal_ck | cal_ev_ck
 
-    # Exclude G3 train (320 full / 8 smoke) + G3 cal (320 full / 16 smoke) verifier claims.
-    g3_train_claims, g3_cal_claims = _collect_g3_verifier_claims(store, model_config, seed=seed, smoke=smoke)
+    # Exclude G3 train + cal verifier claims, canonical claim_keys & held-out combo keys dynamically.
+    g3_train_claims, g3_cal_claims, g3_train_keys, g3_cal_keys = _collect_g3_verifier_exclusions(
+        store, model_config, seed=seed, smoke=smoke,
+        ver_n=ver_n, ver_cal_n=ver_cal_n, extra_ver_pairs=extra_ver_pairs,
+        exclude_combo_keys=held_out_ck,
+    )
     g3_all_claims = g3_train_claims | g3_cal_claims
-    v_cal = generate_verifier_dataset(
+    g3_all_keys = g3_train_keys | g3_cal_keys
+    v_cal = _gen_verifier_with_combo_fallback(
         num_positive=vp, num_unknown=vu, num_contradiction=vc, num_ungrounded=vg,
-        seed=seed + 303, store=store, model_config=model_config, exclude_claims=g3_all_claims,
+        seed=seed + 303, store=store, model_config=model_config,
+        exclude_claims=g3_all_claims, exclude_claim_keys=g3_all_keys,
+        exclude_combo_keys=held_out_ck,
     )
     v_cal_claims = {_norm_claim(x.claim_text) for x in v_cal}
-    v_ev = generate_verifier_dataset(
+    v_cal_keys = {x.claim_key for x in v_cal}
+    v_ev = _gen_verifier_with_combo_fallback(
         num_positive=vp, num_unknown=vu, num_contradiction=vc, num_ungrounded=vg,
-        seed=seed + 404, store=store, model_config=model_config, exclude_claims=g3_all_claims | v_cal_claims,
+        seed=seed + 404, store=store, model_config=model_config,
+        exclude_claims=g3_all_claims | v_cal_claims,
+        exclude_claim_keys=g3_all_keys | v_cal_keys,
+        exclude_combo_keys=held_out_ck,
     )
     v_ev_claims = {_norm_claim(x.claim_text) for x in v_ev}
+    v_ev_keys = {x.claim_key for x in v_ev}
 
     lit_sigs = set(used_sigs)
     lit1, _ = gen.generate_level_1(lit_l1, split="eval_id", seed=seed + 601, reserved_signatures=lit_sigs, forbidden_combo_keys=held_out_ck)
@@ -640,6 +714,11 @@ def build_eval_datasets(
         "verifier_eval_vs_g3_train_claim_overlap": len(v_ev_claims & g3_train_claims),
         "verifier_cal_vs_g3_cal_claim_overlap": len(v_cal_claims & g3_cal_claims),
         "verifier_eval_vs_g3_cal_claim_overlap": len(v_ev_claims & g3_cal_claims),
+        "verifier_cal_vs_eval_key_overlap": len(v_cal_keys & v_ev_keys),
+        "verifier_cal_vs_g3_train_key_overlap": len(v_cal_keys & g3_train_keys),
+        "verifier_eval_vs_g3_train_key_overlap": len(v_ev_keys & g3_train_keys),
+        "verifier_cal_vs_g3_cal_key_overlap": len(v_cal_keys & g3_cal_keys),
+        "verifier_eval_vs_g3_cal_key_overlap": len(v_ev_keys & g3_cal_keys),
         "verifier_cal_self_duplicates": len(v_cal) - len(v_cal_claims),
         "verifier_eval_self_duplicates": len(v_ev) - len(v_ev_claims),
         "ws_old_vs_new_sig_overlap": len(ws_old_sigs & ws_new_sigs),

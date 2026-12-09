@@ -459,9 +459,11 @@ def get_graph_cache_impl(
             label="semantic_facts.embed",
         )
         mat = flat.reshape(n_emb, store.concept_vec_dim)
-        norms = np.linalg.norm(mat, axis=1, keepdims=True)
-        np.divide(mat, norms, out=mat, where=norms > 0.0)
-        embed_normed = np.ascontiguousarray(mat, dtype=np.float32)
+        mat64 = mat.astype(np.float64, copy=False)
+        norms = np.linalg.norm(mat64, axis=1, keepdims=True)
+        normed64 = np.zeros_like(mat64)
+        np.divide(mat64, norms, out=normed64, where=(norms > 0.0) & np.isfinite(norms))
+        embed_normed = np.ascontiguousarray(normed64, dtype=np.float32)
         has_embed_idx = np.asarray(embed_indices, dtype=np.int32)
     else:
         embed_normed = np.empty((0, store.concept_vec_dim), dtype=np.float32)
@@ -706,10 +708,11 @@ def hybrid_retrieve_impl(
 
     vec_scores = np.zeros(n_facts, dtype=np.float32)
     if ret.use_vector_search and q_vec is not None and cache.has_embed_idx.size > 0:
-        q_norm = float(np.linalg.norm(q_vec))
-        if q_norm > 0.0:
-            q_unit = (q_vec / q_norm).astype(np.float32, copy=False)
-            vec_scores[cache.has_embed_idx] = cache.embed_normed @ q_unit
+        q64 = q_vec.astype(np.float64, copy=False)
+        q_norm = float(np.linalg.norm(q64))
+        if q_norm > 0.0 and np.isfinite(q_norm):
+            q_unit = (q64 / q_norm).astype(np.float32, copy=False)
+            vec_scores[cache.has_embed_idx] = np.clip(cache.embed_normed @ q_unit, -1.0, 1.0)
 
     ppr_norm = np.zeros(n_facts, dtype=np.float32)
     if ret.use_ppr and seed_entities and cache.n_nodes > 0:

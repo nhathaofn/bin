@@ -226,7 +226,7 @@ presets:
     reasoning_dropout: 0.0
 
   bin-medium:
-    # [ANALYTICAL] ~40.22M params (~76.7 MB BF16) — scale-up experiment (12 GB+ GPU)
+    # [MEASURED] 44,613,412 params (~44.61M, 85.09 MiB BF16, post-Wave-2 a9a6025) — scale-up experiment (12 GB+ GPU)
     d_model: 512
     n_heads: 8
     d_head: 64

@@ -19,11 +19,13 @@ from scripts._common import (
     encode_batch_facts,
     is_der_pp_enabled,
     score_batch_constructions,
+    temporary_store_overlay,
 )
 from scripts.export_bundle import tensor_storage_sig
 from src.config import EffectiveConfig, LossWeights
 from src.core.brain import BinBrain, BinCoreModel
 from src.core.layers import masked_mean_pool
+from src.core.working_memory import WorkingMemoryBuffer
 from src.env.curriculum.g3_eval import AssociativeRecallEpisode, VerifierExample
 from src.env.curriculum_gen import CurriculumExample
 from src.env.interface import Observation
@@ -48,8 +50,9 @@ from src.learning.losses import (
     verifier_loss,
 )
 from src.memory.store import MemoryStore
-from src.representation.graph import Intent, graphs_isomorphic
+from src.representation.graph import Domain, Intent, graphs_isomorphic
 from src.representation.oov import encode_token_bytes
+from src.representation.surface_common import clear_store_cache, scoped_store_cache
 
 
 def clone_sd_preserving_ties(sd: Mapping[str, torch.Tensor]) -> dict[str, torch.Tensor]:
@@ -142,17 +145,99 @@ def ensure_fallback_facts(batch: dict[str, Any], store: MemoryStore, collator: S
     return batch
 
 
+def _world_group_key(ex: CurriculumExample) -> tuple[Any, ...]:
+    parts = ex.example_id.rsplit("_", 1)
+    stem = parts[0] if (len(parts) == 2 and parts[1].lower() in ("en", "vi")) else ex.example_id
+    return (ex.world_seed, stem, ex.is_unknown)
+
+
+@torch.no_grad()
+def _roll_context_for_example(
+    model: BinCoreModel, collator: SurfaceBatchCollator, ex: CurriculumExample, device: torch.device,
+) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+    """Roll ``ex.context_turns`` sequentially storing pooled ``y_final`` (matching ``BinBrain.think``)."""
+    if not ex.context_turns:
+        return None, None, None
+    lwm = WorkingMemoryBuffer.from_config(model.cfg)
+    cb = collator._pad_surfaces([collator.analyze_text(ct.text, ct.lang) for ct in ex.context_turns], {})
+    sb, sm, cc, cv, cm = (cb[k].to(device) for k in ("surf_bytes", "surf_mask", "cand_closed_ids", "cand_concept_vecs", "cand_mask"))
+    dec_ids = torch.tensor([[model.coda.vocab.bos_id]], device=device, dtype=torch.long)
+    was_train = model.training
+    model.eval()
+    try:
+        for t in range(len(ex.context_turns)):
+            ml, lm = lwm.get_local_window(device=device)
+            out = model(
+                sb[t : t + 1], sm[t : t + 1], cc[t : t + 1], cv[t : t + 1],
+                cand_mask=cm[t : t + 1], m_local=ml, local_mask=lm,
+                delta_state=lwm.delta_state, dec_input_ids=dec_ids, enable_delta_update=True,
+            )
+            surp = float(out.surprise_delta[0].item()) if out.surprise_delta is not None else None
+            lwm.push_turn(masked_mean_pool(out.y_final, out.node_mask).detach(), surprise=surp, delta_state=out.delta_state)
+    finally:
+        model.train(was_train)
+    ml, lm = lwm.get_local_window(device=device)
+    ds = lwm.delta_state.detach() if lwm.delta_state is not None else None
+    return ml, lm, ds
+
+
 @torch.no_grad()
 def build_multiturn_context(
     model: BinCoreModel, collator: SurfaceBatchCollator, recall_ep: AssociativeRecallEpisode | None,
     *, step_idx: int, batch_size: int, window_turns: int, device: torch.device,
+    examples: Sequence[CurriculumExample] | None = None,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
-    """Encode a rotated multi-turn window (``W >= 2``) -> ``(m_local, local_mask, prev_delta)``."""
-    if recall_ep is None or len(recall_ep.turns) < 2 or batch_size <= 0:
+    """Encode real ``ex.context_turns`` (or rotated recall turns) as pooled ``y_final`` -> ``(m_local, local_mask, prev_delta)``."""
+    if batch_size <= 0:
+        return None, None, None
+    max_win = max(1, min(int(window_turns), 4))
+    r_ctx = min(2, int(model.cfg.hardware.r_max_train))
+    bos_id = int(model.coda.vocab.bos_id)
+
+    if examples is not None and len(examples) == batch_size and any(getattr(ex, "context_turns", None) for ex in examples):
+        ctxs = [list(ex.context_turns)[-max_win:] for ex in examples]
+        max_t = max(len(c) for c in ctxs)
+        d_model = int(model.cfg.preset.d_model)
+        m_local = torch.zeros((batch_size, max_t, d_model), device=device, dtype=torch.float32)
+        local_mask = torch.zeros((batch_size, max_t), device=device, dtype=torch.bool)
+        delta_state: torch.Tensor | None = None
+        was_train = model.training
+        model.eval()
+        try:
+            with scoped_store_cache(collator.store):
+                for t in range(max_t):
+                    active = [b for b, c in enumerate(ctxs) if t < len(c)]
+                    tb = collator._pad_surfaces([collator.analyze_text(ctxs[b][t].text, ctxs[b][t].lang) for b in active], {})
+                    idx_t = torch.tensor(active, device=device, dtype=torch.long)
+                    dec_ids = torch.full((len(active), 1), bos_id, device=device, dtype=torch.long)
+                    ml_in = m_local.index_select(0, idx_t)[:, :t, :] if t > 0 else None
+                    lm_in = local_mask.index_select(0, idx_t)[:, :t] if t > 0 else None
+                    ds_in = delta_state.index_select(0, idx_t) if delta_state is not None else None
+                    t_out = model(
+                        tb["surf_bytes"].to(device), tb["surf_mask"].to(device),
+                        tb["cand_closed_ids"].to(device), tb["cand_concept_vecs"].to(device),
+                        cand_mask=tb["cand_mask"].to(device),
+                        m_local=ml_in, local_mask=lm_in, delta_state=ds_in,
+                        dec_input_ids=dec_ids, fixed_steps=r_ctx,
+                        enable_halting=False, enable_delta_update=True,
+                    )
+                    y_vec = masked_mean_pool(t_out.y_final, t_out.node_mask).detach().to(dtype=m_local.dtype)
+                    m_local[idx_t, t, :] = y_vec
+                    local_mask[idx_t, t] = True
+                    if t_out.delta_state is not None:
+                        ds_step = t_out.delta_state.detach()
+                        if delta_state is None:
+                            delta_state = torch.zeros((batch_size, *ds_step.shape[1:]), device=device, dtype=ds_step.dtype)
+                        delta_state[idx_t] = ds_step
+        finally:
+            model.train(was_train)
+        return m_local, local_mask, delta_state
+
+    if recall_ep is None or len(recall_ep.turns) < 2:
         return None, None, None
     turns = recall_ep.turns
     nt = len(turns)
-    win = min(nt, max(2, min(int(window_turns), 4)))
+    win = min(nt, max(2, max_win))
     base = (max(1, step_idx) - 1) % nt
     uniq_idx: list[int] = []
     pos_map: dict[int, int] = {}
@@ -170,20 +255,25 @@ def build_multiturn_context(
     was_train = model.training
     model.eval()
     try:
-        p_out = model.prelude(
+        dec_ids = torch.full((len(uniq_idx), 1), bos_id, device=device, dtype=torch.long)
+        t_out = model(
             tb["surf_bytes"].to(device), tb["surf_mask"].to(device),
             tb["cand_closed_ids"].to(device), tb["cand_concept_vecs"].to(device),
             cand_mask=tb["cand_mask"].to(device),
+            dec_input_ids=dec_ids, fixed_steps=r_ctx,
+            enable_halting=False, enable_delta_update=True,
         )
-        pooled = masked_mean_pool(p_out.x_node, p_out.node_mask).detach()
+        y_pooled = masked_mean_pool(t_out.y_final, t_out.node_mask).detach()
         idx_t = torch.tensor(rows_idx, device=device, dtype=torch.long)
-        m_local = pooled.index_select(0, idx_t.reshape(-1)).view(batch_size, win, -1).contiguous()
+        m_local = y_pooled.index_select(0, idx_t.reshape(-1)).view(batch_size, win, -1).contiguous()
         local_mask = torch.ones((batch_size, win), device=device, dtype=torch.bool)
         prev_delta: torch.Tensor | None = None
         if model.delta_memory is not None:
+            x_pooled = masked_mean_pool(t_out.x_node, t_out.node_mask).detach()
+            x_win = x_pooled.index_select(0, idx_t.reshape(-1)).view(batch_size, win, -1)
             ds: torch.Tensor | None = None
             for t in range(min(win, 2)):
-                ds = model.delta_memory.step(m_local[:, t, :], state=ds, update=True).state
+                ds = model.delta_memory.step(x_win[:, t, :], state=ds, update=True).state
             prev_delta = ds.detach() if ds is not None else None
     finally:
         model.train(was_train)
@@ -377,7 +467,7 @@ def compute_batch_loss(
             rb["cand_closed_ids"].to(dev), rb["cand_concept_vecs"].to(dev),
             cand_mask=rb["cand_mask"].to(dev), m_ext=rm_ext, ext_mask=rem,
             dec_input_ids=rb["dec_input_ids"].to(dev), grammar_phases=rb["grammar_phases"],
-            enable_halting=False, enable_delta_update=False,
+            enable_halting=False, enable_delta_update=bool(forward_kwargs.get("enable_delta_update", True)),
         )
         d_out = der_pp_loss(r_out.intent_logits, teacher_logits.to(dev), targets=rb["intent_targets"].to(dev), cfg=eff)
         l_reason = l_reason + d_out.loss
@@ -389,9 +479,16 @@ def compute_batch_loss(
     k_grad = max(1, min(int(out.grad_steps) if out.grad_steps > 0 else q_len, q_len))
     offset = max(0, q_len - k_grad)
     with torch.no_grad():
-        i_ok = (out.intent_logits.argmax(dim=-1) == batch["intent_targets"].to(dev)).float()
-        intent_acc = float(i_ok.mean().item())
-        step_correct = i_ok.unsqueeze(1).expand(-1, k_grad) if q_len > 0 else None
+        i_ok = out.intent_logits.argmax(dim=-1) == batch["intent_targets"].to(dev)
+        intent_acc = float(i_ok.float().mean().item())
+        nm_ok = batch["node_mask"].to(device=dev, dtype=torch.bool)
+        nk_match = (out.node_kind_logits.argmax(dim=-1) == batch["node_kind_targets"].to(dev)) | (~nm_ok)
+        nk_ok = nk_match.all(dim=-1)
+        pm_ok = batch["pointer_mask"].to(device=dev, dtype=torch.bool)
+        ptr_match = (out.probs_combined.argmax(dim=-1) == batch["pointer_targets"].to(dev)) | (~pm_ok)
+        ptr_ok = ptr_match.all(dim=-1)
+        full_ok = (i_ok & nk_ok & ptr_ok).float()
+        step_correct = full_ok.unsqueeze(1).expand(-1, k_grad) if q_len > 0 else None
 
     if weights.depth_sup > 0.0 and q_len > 0:
         comps["depth_sup"] = depth_supervision_loss(out.q_logits_seq[:, -k_grad:], hops, step_correct=step_correct, step_offset=offset)
@@ -405,7 +502,16 @@ def compute_batch_loss(
         step_idx = torch.arange(offset + 1, offset + n_ar + 1, device=dev).unsqueeze(0)
         gt = torch.where(step_idx < hops.unsqueeze(1), base_g, torch.zeros_like(base_g))
         st = batch["active_slot_targets"].to(dev).unsqueeze(1).expand(-1, n_ar)
-        rt = batch["active_rel_targets"].to(dev).unsqueeze(1).expand(-1, n_ar)
+        raw_rseq = batch.get("active_rel_seq_targets")
+        if isinstance(raw_rseq, torch.Tensor) and raw_rseq.ndim == 2:
+            rel_seq = raw_rseq.to(device=dev, dtype=torch.long)
+            rt = torch.full((int(gl.shape[0]), n_ar), -100, device=dev, dtype=torch.long)
+            for j in range(n_ar):
+                r_idx = offset + j  # 1-based step r = offset + j + 1 -> bridge_relations[r - 1]
+                if 0 <= r_idx < int(rel_seq.shape[1]):
+                    rt[:, j] = rel_seq[:, r_idx]
+        else:
+            rt = batch["active_rel_targets"].to(dev).unsqueeze(1).expand(-1, n_ar)
         comps["active_ret"] = active_retrieval_loss(gl, gt, slot_logits=sl, slot_targets=st, rel_logits=rl, rel_targets=rt).loss
     if weights.halting > 0.0 and q_len > 0 and (eff.reasoning.halting.mode != "convergence" or weights.depth_sup <= 0.0):
         comps["halting"] = halting_loss(
@@ -432,20 +538,31 @@ def compute_batch_loss(
 
 
 @torch.no_grad()
-def eval_intent_accuracy_batches(model: BinCoreModel, batches: Sequence[Mapping[str, Any]], device: torch.device) -> float:
+def eval_intent_accuracy_batches(
+    model: BinCoreModel, batches: Sequence[Mapping[str, Any]], device: torch.device,
+    *, forward_kwargs: Mapping[str, Any] | None = None,
+) -> float:
+    fkw: dict[str, Any] = {"enable_delta_update": False}
+    if forward_kwargs is not None:
+        fkw.update(forward_kwargs)
     hits = total = 0
-    for b in batches:
-        m_ext, ext_mask = encode_batch_facts(model, b, device=device)
-        out = model(
-            b["surf_bytes"].to(device), b["surf_mask"].to(device),
-            b["cand_closed_ids"].to(device), b["cand_concept_vecs"].to(device),
-            cand_mask=b["cand_mask"].to(device), m_ext=m_ext, ext_mask=ext_mask,
-            dec_input_ids=b["dec_input_ids"].to(device), grammar_phases=b["grammar_phases"],
-            enable_delta_update=False,
-        )
-        tgt = b["intent_targets"].to(device)
-        hits += int((out.intent_logits.argmax(dim=-1) == tgt).sum().item())
-        total += int(tgt.numel())
+    was_train = model.training
+    model.eval()
+    try:
+        for b in batches:
+            m_ext, ext_mask = encode_batch_facts(model, b, device=device)
+            out = model(
+                b["surf_bytes"].to(device), b["surf_mask"].to(device),
+                b["cand_closed_ids"].to(device), b["cand_concept_vecs"].to(device),
+                cand_mask=b["cand_mask"].to(device), m_ext=m_ext, ext_mask=ext_mask,
+                dec_input_ids=b["dec_input_ids"].to(device), grammar_phases=b["grammar_phases"],
+                **fkw,
+            )
+            tgt = b["intent_targets"].to(device)
+            hits += int((out.intent_logits.argmax(dim=-1) == tgt).sum().item())
+            total += int(tgt.numel())
+    finally:
+        model.train(was_train)
     return float(hits / total) if total > 0 else 0.0
 
 
@@ -453,29 +570,35 @@ def eval_intent_accuracy_batches(model: BinCoreModel, batches: Sequence[Mapping[
 def eval_composite_metrics(
     model: BinCoreModel, collator: SurfaceBatchCollator, examples: Sequence[CurriculumExample],
     batch_size: int, device: torch.device, *, strip_hops: bool = True, compute_graph_iso: bool = True,
+    enable_delta_update: bool = False,
 ) -> dict[str, float]:
-    """Re-collate *examples* fresh with current prototypes and compute composite graph accuracy."""
+    """Re-collate *examples* fresh (syncing L3 worlds in a rolled-back overlay & rolling ``context_turns``)."""
     if not examples:
-        return {"composite": 0.0, "intent_acc": 0.0, "node_kind_acc": 0.0, "edge_acc": 0.0, "pointer_acc": 0.0, "slot_align_acc": 0.0, "graph_iso_acc": 0.0}
+        return {
+            "composite": 0.0, "intent_acc": 0.0, "node_kind_acc": 0.0, "node_mod_acc": 0.0,
+            "slot_presence_acc": 0.0, "edge_acc": 0.0, "pointer_acc": 0.0,
+            "slot_align_acc": 0.0, "graph_iso_acc": 0.0,
+        }
     src = strip_hop_chains(examples) if strip_hops else list(examples)
-    ih = it = nh = nt = eh = et = ph = pt = sh = st_n = 0
-    for ch in chunk_examples(src, batch_size):
-        b = collator.collate_curriculum(ch)
-        m_ext, ext_mask = encode_batch_facts(model, b, device=device)
-        out = model(
-            b["surf_bytes"].to(device), b["surf_mask"].to(device),
-            b["cand_closed_ids"].to(device), b["cand_concept_vecs"].to(device),
-            cand_mask=b["cand_mask"].to(device), m_ext=m_ext, ext_mask=ext_mask,
-            dec_input_ids=b["dec_input_ids"].to(device), grammar_phases=b["grammar_phases"],
-            enable_delta_update=False,
-        )
+    ih = it = nh = nt = mh = mt_n = pr_h = pr_t = eh = et = ph = pt = sh = st_n = gh = gt_n = 0
+
+    def _accum_batch(b: Mapping[str, Any], out: Any) -> None:
+        nonlocal ih, it, nh, nt, mh, mt_n, pr_h, pr_t, eh, et, ph, pt, sh, st_n
         itgt = b["intent_targets"].to(device)
         ih += int((out.intent_logits.argmax(dim=-1) == itgt).sum().item())
         it += int(itgt.numel())
         nm = b["node_mask"].to(device=device, dtype=torch.bool)
+        pres_l = getattr(out.prelude_out, "slot_presence_logits", None)
+        if isinstance(pres_l, torch.Tensor):
+            pr_h += int(((pres_l.detach().float() >= 0.0) == nm).sum().item())
+            pr_t += int(nm.numel())
         if bool(nm.any().item()):
             nh += int(((out.node_kind_logits.argmax(dim=-1) == b["node_kind_targets"].to(device)) & nm).sum().item())
             nt += int(nm.sum().item())
+            nmt = b["node_mod_targets"].to(device=device, dtype=torch.float32)
+            nm3 = nm.unsqueeze(-1)
+            mh += int((((out.node_mod_logits.detach().float() >= 0.0) == (nmt >= 0.5)) & nm3).sum().item())
+            mt_n += int(nm3.expand_as(nmt).sum().item())
             eye = torch.eye(int(nm.shape[1]), device=device, dtype=torch.bool).unsqueeze(0)
             em = nm.unsqueeze(2) & nm.unsqueeze(1) & (~eye)
             if bool(em.any().item()):
@@ -494,29 +617,91 @@ def eval_composite_metrics(
                 pred_tok = masked_a.argmax(dim=1)  # [B, M]
                 sh += int(((pred_tok == stt) & sup).sum().item())
                 st_n += int(sup.sum().item())
-    gh = gt_n = 0
-    if compute_graph_iso:
-        was_tr = model.training
-        brain = BinBrain(model, store=collator.store, device=device, force_no_abstain=True, use_autocast=False)
-        try:
-            for ex in src:
-                brain.reset(episode_id=ex.example_id)
-                brain.default_target_lang = ex.target_lang
-                brain.observe(Observation(text=ex.input_text, lang=ex.input_lang, domain=ex.target_graph.domain, episode_id=ex.example_id))
-                brain.think()
-                if brain._last_pred_graph is not None and graphs_isomorphic(brain._last_pred_graph, ex.target_graph):
-                    gh += 1
-                gt_n += 1
-        finally:
-            model.train(was_tr)
+
+    plain = [ex for ex in src if ex.sync_world_to_store is None and not ex.context_turns]
+    ctx_only = [ex for ex in src if ex.sync_world_to_store is None and bool(ex.context_turns)]
+    world_groups: dict[tuple[Any, ...], list[CurriculumExample]] = {}
+    for ex in src:
+        if ex.sync_world_to_store is not None:
+            world_groups.setdefault(_world_group_key(ex), []).append(ex)
+
+    was_tr = model.training
+    model.eval()
+    brain = BinBrain(model, store=collator.store, device=device, force_no_abstain=True, use_autocast=False) if compute_graph_iso else None
+
+    def _eval_iso_one(ex: CurriculumExample) -> None:
+        nonlocal gh, gt_n
+        if brain is None:
+            return
+        brain.reset(episode_id=ex.example_id)
+        brain.default_target_lang = ex.target_lang
+        for t_i, ct in enumerate(ex.context_turns):
+            brain.respond(Observation(text=ct.text, lang=ct.lang, domain=Domain.NL, tick=t_i, episode_id=ex.example_id))
+        brain.observe(Observation(text=ex.input_text, lang=ex.input_lang, domain=ex.target_graph.domain, tick=len(ex.context_turns), episode_id=ex.example_id))
+        brain.think()
+        if brain._last_pred_graph is not None and graphs_isomorphic(brain._last_pred_graph, ex.target_graph):
+            gh += 1
+        gt_n += 1
+
+    def _eval_ctx_one(ex: CurriculumExample) -> None:
+        ml, lm, d_state = _roll_context_for_example(model, collator, ex, device)
+        b = collator.collate_curriculum([ex])
+        m_ext, ext_mask = encode_batch_facts(model, b, device=device)
+        out = model(
+            b["surf_bytes"].to(device), b["surf_mask"].to(device),
+            b["cand_closed_ids"].to(device), b["cand_concept_vecs"].to(device),
+            cand_mask=b["cand_mask"].to(device), m_local=ml, local_mask=lm,
+            m_ext=m_ext, ext_mask=ext_mask, delta_state=d_state,
+            dec_input_ids=b["dec_input_ids"].to(device), grammar_phases=b["grammar_phases"],
+            enable_delta_update=enable_delta_update,
+        )
+        _accum_batch(b, out)
+        _eval_iso_one(ex)
+
+    try:
+        for ch in chunk_examples(plain, batch_size):
+            b = collator.collate_curriculum(ch)
+            m_ext, ext_mask = encode_batch_facts(model, b, device=device)
+            out = model(
+                b["surf_bytes"].to(device), b["surf_mask"].to(device),
+                b["cand_closed_ids"].to(device), b["cand_concept_vecs"].to(device),
+                cand_mask=b["cand_mask"].to(device), m_ext=m_ext, ext_mask=ext_mask,
+                dec_input_ids=b["dec_input_ids"].to(device), grammar_phases=b["grammar_phases"],
+                enable_delta_update=enable_delta_update,
+            )
+            _accum_batch(b, out)
+        for ex in plain:
+            _eval_iso_one(ex)
+        for ex in ctx_only:
+            _eval_ctx_one(ex)
+        for grp in world_groups.values():
+            sync_fn = grp[0].sync_world_to_store
+            assert sync_fn is not None
+            with temporary_store_overlay(collator.store) as ov_store:
+                sync_fn(ov_store)
+                ov_store.invalidate_graph_cache()
+                clear_store_cache(ov_store)
+                with scoped_store_cache(ov_store):
+                    for ex in grp:
+                        _eval_ctx_one(ex)
+    finally:
+        model.train(was_tr)
+
     ia = float(ih / it) if it > 0 else 0.0
     na = float(nh / nt) if nt > 0 else ia
+    ma = float(mh / mt_n) if mt_n > 0 else ia
+    pra = float(pr_h / pr_t) if pr_t > 0 else ia
     ea = float(eh / et) if et > 0 else ia
     pa = float(ph / pt) if pt > 0 else ia
     sa = float(sh / st_n) if st_n > 0 else ia
     ga = float(gh / gt_n) if gt_n > 0 else 0.0
-    comp = 0.20 * (ia + na + ea + pa + sa) if st_n > 0 else 0.25 * (ia + na + ea + pa)
-    return {"composite": comp, "intent_acc": ia, "node_kind_acc": na, "edge_acc": ea, "pointer_acc": pa, "slot_align_acc": sa, "graph_iso_acc": ga}
+    parts = [ia, na, ma, pra, ea, pa] + ([sa] if st_n > 0 else [])
+    comp = float(sum(parts) / len(parts))
+    return {
+        "composite": comp, "intent_acc": ia, "node_kind_acc": na, "node_mod_acc": ma,
+        "slot_presence_acc": pra, "edge_acc": ea, "pointer_acc": pa,
+        "slot_align_acc": sa, "graph_iso_acc": ga,
+    }
 
 
 def split_verifier_stratified(
@@ -545,12 +730,13 @@ def split_verifier_stratified(
 
 
 def _binary_cal_stats(p_known: torch.Tensor, y_known: torch.Tensor) -> tuple[float, float, float]:
-    vp2 = torch.stack([1.0 - p_known, p_known], dim=-1)
-    yi = (y_known > 0.5).long()
-    pred = (p_known >= 0.5).long()
-    conf = torch.where(pred == 1, p_known, 1.0 - p_known)
+    pk = p_known.detach().float()
+    yk = y_known.detach().float()
+    yi = (yk > 0.5).long()
+    pred = (pk >= 0.5).long()
+    conf = torch.where(pred == 1, pk, 1.0 - pk)
     corr = (pred == yi).float()
-    return float(compute_ece(vp2, yi)), float(compute_brier(vp2, yi)), float(compute_aurc(conf, corr))
+    return float(compute_ece(pk, yk)), float(compute_brier(pk, yk)), float(compute_aurc(conf, corr))
 
 
 @torch.no_grad()
@@ -562,52 +748,96 @@ def calibrate_conformal(
     temp_fit_ex, ver_conf_ex = split_verifier_stratified(ver_cal_examples, temp_frac=0.25, max_temp_fit=80)
     fit_logits_l: list[torch.Tensor] = []
     fit_targets_l: list[torch.Tensor] = []
-    for ch in chunk_examples(temp_fit_ex, batch_size):
-        vb = collator.collate_verifier(ch, include_constructions=False)
-        m_ext, ext_mask = encode_batch_facts(model, vb, device=device)
-        out = model(
-            vb["surf_bytes"].to(device), vb["surf_mask"].to(device),
-            vb["cand_closed_ids"].to(device), vb["cand_concept_vecs"].to(device),
-            cand_mask=vb["cand_mask"].to(device), m_ext=m_ext, ext_mask=ext_mask,
-            dec_input_ids=vb["dec_input_ids"].to(device), grammar_phases=vb["grammar_phases"],
-            enable_halting=True, enable_delta_update=False,
-        )
-        if out.verifier_logits is not None:
-            fit_logits_l.append(out.verifier_logits.float().cpu())
-            fit_targets_l.append(torch.stack([vb["y_known"], vb["y_consistent"], vb["y_grounded"]], dim=-1).float().cpu())
-
     probs_list: list[torch.Tensor] = []
     tgts_list: list[torch.Tensor] = []
     conf_logits_l: list[torch.Tensor] = []
     conf_targets_l: list[torch.Tensor] = []
-    for ch in chunk_examples(strip_hop_chains(cal_examples), batch_size):
-        b = collator.collate_curriculum(ch)
-        m_ext, ext_mask = encode_batch_facts(model, b, device=device)
-        out = model(
-            b["surf_bytes"].to(device), b["surf_mask"].to(device),
-            b["cand_closed_ids"].to(device), b["cand_concept_vecs"].to(device),
-            cand_mask=b["cand_mask"].to(device), m_ext=m_ext, ext_mask=ext_mask,
-            dec_input_ids=b["dec_input_ids"].to(device), grammar_phases=b["grammar_phases"],
-            enable_halting=True, enable_delta_update=False,
-        )
+
+    def _record_curr(b: Mapping[str, Any], out: Any) -> None:
         probs_list.append(F.softmax(out.intent_logits.float(), dim=-1).cpu())
         tgts_list.append(b["intent_targets"].long().cpu())
         if out.verifier_logits is not None and "y_known" in b:
             conf_logits_l.append(out.verifier_logits.float().cpu())
             conf_targets_l.append(torch.stack([b["y_known"], b["y_consistent"], b["y_grounded"]], dim=-1).float().cpu())
-    for ch in chunk_examples(ver_conf_ex, batch_size):
-        vb = collator.collate_verifier(ch, include_constructions=False)
-        m_ext, ext_mask = encode_batch_facts(model, vb, device=device)
+
+    def _cal_ctx_one(ex: CurriculumExample) -> None:
+        ml, lm, d_state = _roll_context_for_example(model, collator, ex, device)
+        b = collator.collate_curriculum([ex], include_constructions=False)
+        m_ext, ext_mask = encode_batch_facts(model, b, device=device)
         out = model(
-            vb["surf_bytes"].to(device), vb["surf_mask"].to(device),
-            vb["cand_closed_ids"].to(device), vb["cand_concept_vecs"].to(device),
-            cand_mask=vb["cand_mask"].to(device), m_ext=m_ext, ext_mask=ext_mask,
-            dec_input_ids=vb["dec_input_ids"].to(device), grammar_phases=vb["grammar_phases"],
-            enable_halting=True, enable_delta_update=False,
+            b["surf_bytes"].to(device), b["surf_mask"].to(device),
+            b["cand_closed_ids"].to(device), b["cand_concept_vecs"].to(device),
+            cand_mask=b["cand_mask"].to(device), m_local=ml, local_mask=lm,
+            m_ext=m_ext, ext_mask=ext_mask, delta_state=d_state,
+            dec_input_ids=b["dec_input_ids"].to(device), grammar_phases=b["grammar_phases"],
+            enable_halting=True, enable_delta_update=True,
         )
-        if out.verifier_logits is not None:
-            conf_logits_l.append(out.verifier_logits.float().cpu())
-            conf_targets_l.append(torch.stack([vb["y_known"], vb["y_consistent"], vb["y_grounded"]], dim=-1).float().cpu())
+        _record_curr(b, out)
+
+    was_tr = model.training
+    model.eval()
+    try:
+        for ch in chunk_examples(temp_fit_ex, batch_size):
+            vb = collator.collate_verifier(ch, include_constructions=False)
+            m_ext, ext_mask = encode_batch_facts(model, vb, device=device)
+            out = model(
+                vb["surf_bytes"].to(device), vb["surf_mask"].to(device),
+                vb["cand_closed_ids"].to(device), vb["cand_concept_vecs"].to(device),
+                cand_mask=vb["cand_mask"].to(device), m_ext=m_ext, ext_mask=ext_mask,
+                dec_input_ids=vb["dec_input_ids"].to(device), grammar_phases=vb["grammar_phases"],
+                enable_halting=True, enable_delta_update=True,
+            )
+            if out.verifier_logits is not None:
+                fit_logits_l.append(out.verifier_logits.float().cpu())
+                fit_targets_l.append(torch.stack([vb["y_known"], vb["y_consistent"], vb["y_grounded"]], dim=-1).float().cpu())
+
+        stripped_cal = strip_hop_chains(cal_examples)
+        plain_cal = [ex for ex in stripped_cal if ex.sync_world_to_store is None and not ex.context_turns]
+        ctx_cal = [ex for ex in stripped_cal if ex.sync_world_to_store is None and bool(ex.context_turns)]
+        world_cal: dict[tuple[Any, ...], list[CurriculumExample]] = {}
+        for ex in stripped_cal:
+            if ex.sync_world_to_store is not None:
+                world_cal.setdefault(_world_group_key(ex), []).append(ex)
+
+        for ch in chunk_examples(plain_cal, batch_size):
+            b = collator.collate_curriculum(ch, include_constructions=False)
+            m_ext, ext_mask = encode_batch_facts(model, b, device=device)
+            out = model(
+                b["surf_bytes"].to(device), b["surf_mask"].to(device),
+                b["cand_closed_ids"].to(device), b["cand_concept_vecs"].to(device),
+                cand_mask=b["cand_mask"].to(device), m_ext=m_ext, ext_mask=ext_mask,
+                dec_input_ids=b["dec_input_ids"].to(device), grammar_phases=b["grammar_phases"],
+                enable_halting=True, enable_delta_update=True,
+            )
+            _record_curr(b, out)
+        for ex in ctx_cal:
+            _cal_ctx_one(ex)
+        for grp in world_cal.values():
+            sync_fn = grp[0].sync_world_to_store
+            assert sync_fn is not None
+            with temporary_store_overlay(collator.store) as ov_store:
+                sync_fn(ov_store)
+                ov_store.invalidate_graph_cache()
+                clear_store_cache(ov_store)
+                with scoped_store_cache(ov_store):
+                    for ex in grp:
+                        _cal_ctx_one(ex)
+
+        for ch in chunk_examples(ver_conf_ex, batch_size):
+            vb = collator.collate_verifier(ch, include_constructions=False)
+            m_ext, ext_mask = encode_batch_facts(model, vb, device=device)
+            out = model(
+                vb["surf_bytes"].to(device), vb["surf_mask"].to(device),
+                vb["cand_closed_ids"].to(device), vb["cand_concept_vecs"].to(device),
+                cand_mask=vb["cand_mask"].to(device), m_ext=m_ext, ext_mask=ext_mask,
+                dec_input_ids=vb["dec_input_ids"].to(device), grammar_phases=vb["grammar_phases"],
+                enable_halting=True, enable_delta_update=True,
+            )
+            if out.verifier_logits is not None:
+                conf_logits_l.append(out.verifier_logits.float().cpu())
+                conf_targets_l.append(torch.stack([vb["y_known"], vb["y_consistent"], vb["y_grounded"]], dim=-1).float().cpu())
+    finally:
+        model.train(was_tr)
 
     res: dict[str, Any] = {
         "conformal_q_hat": None, "intent_q_hat": None, "verifier_temperature": None,

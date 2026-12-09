@@ -404,7 +404,7 @@ def _install_epoch_triggers(conn: sqlite3.Connection) -> None:
         )
     stmts.append(
         "CREATE TEMP TRIGGER IF NOT EXISTS _bin_trg_k_constructions_update "
-        "AFTER UPDATE OF lang, intent, name, pattern_json, frame_template_json, "
+        "AFTER UPDATE OF construction_id, lang, intent, name, pattern_json, frame_template_json, "
         "priority, status, mdl_gain ON main.constructions BEGIN "
         "UPDATE _bin_epoch_state SET knowledge_epoch = knowledge_epoch + 1 WHERE id = 1; "
         "END"
@@ -749,8 +749,8 @@ class MemoryStore:
     def transaction(self) -> Iterator[None]:
         """Reentrant transaction context manager using `SAVEPOINT` when nested.
 
-        - Outer call: starts a SQLite transaction (`BEGIN`), commits on clean exit,
-          or rolls back on exception.
+        - Outer call: starts a SQLite write transaction (`BEGIN IMMEDIATE`), commits on
+          clean exit, or rolls back on exception.
         - Nested call (when `self.conn.in_transaction` is already `True`): uses a
           named `SAVEPOINT` so inner writes NEVER prematurely commit an outer
           transaction, and inner exceptions roll back only to the savepoint.
@@ -763,19 +763,27 @@ class MemoryStore:
             try:
                 yield
             except BaseException:
-                if not self._closed and self.conn.in_transaction:
-                    self.conn.execute(f'ROLLBACK TO SAVEPOINT "{sp}"')
-                    self.conn.execute(f'RELEASE SAVEPOINT "{sp}"')
+                try:
+                    if not self._closed and self.conn.in_transaction:
+                        self.conn.execute(f'ROLLBACK TO SAVEPOINT "{sp}"')
+                        self.conn.execute(f'RELEASE SAVEPOINT "{sp}"')
+                finally:
+                    self._bump_graph_version()
+                    self._bump_knowledge_version()
                 raise
             if not self._closed and self.conn.in_transaction:
                 self.conn.execute(f'RELEASE SAVEPOINT "{sp}"')
         else:
-            self.conn.execute("BEGIN")
+            self.conn.execute("BEGIN IMMEDIATE")
             try:
                 yield
             except BaseException:
-                if not self._closed and self.conn.in_transaction:
-                    self.conn.rollback()
+                try:
+                    if not self._closed and self.conn.in_transaction:
+                        self.conn.rollback()
+                finally:
+                    self._bump_graph_version()
+                    self._bump_knowledge_version()
                 raise
             if not self._closed and self.conn.in_transaction:
                 self.conn.commit()
@@ -916,7 +924,9 @@ class MemoryStore:
             raise ValueError(f"Knowledge pack alias {chosen!r} is already attached")
 
         if self.conn.in_transaction:
-            self.conn.commit()
+            raise RuntimeError(
+                "Cannot call attach_pack inside an active transaction; commit or roll back first"
+            )
         uri = _path_to_sqlite_uri(resolved, mode="ro")
         self.conn.execute(f'ATTACH DATABASE ? AS "{chosen}"', (uri,))
         try:
@@ -951,7 +961,9 @@ class MemoryStore:
         if alias not in self._attached_packs:
             raise KeyError(f"Knowledge pack alias {alias!r} is not attached")
         if self.conn.in_transaction:
-            self.conn.commit()
+            raise RuntimeError(
+                "Cannot call detach_pack inside an active transaction; commit or roll back first"
+            )
         self.conn.execute(f'DETACH DATABASE "{alias}"')
         del self._attached_packs[alias]
         del self._pack_tables[alias]
@@ -1284,12 +1296,27 @@ class MemoryStore:
         concept_id: str,
         *,
         include_packs: bool = True,
+        include_candidates: bool = False,
+        include_rejected: bool = False,
     ) -> dict[str, Any] | None:
-        """Fetch a concept by ID, checking `main` first then attached read-only packs."""
+        """Fetch a concept by ID, checking `main` first then attached read-only packs.
+
+        Defaults to active (`SEED`/`VERIFIED`) rows so `main` `CANDIDATE`/`REJECTED` rows
+        do not leak or shadow active pack entries. Pass `include_candidates=True` and/or
+        `include_rejected=True` to include those statuses in `main`-first priority order
+        (so a `main` `REJECTED` row is returned ahead of an attached pack entry when
+        `include_rejected=True`).
+        """
         self._ensure_open()
+        if include_candidates and include_rejected:
+            where_sql = "concept_id = ?"
+        elif include_rejected:
+            where_sql = "concept_id = ? AND status IN ('SEED', 'VERIFIED', 'REJECTED')"
+        else:
+            where_sql = f"concept_id = ? AND {_status_sql(include_candidates=include_candidates)}"
         for db in self._iter_knowledge_dbs("concepts", include_packs):
             row = self.conn.execute(
-                f'SELECT * FROM "{db}".concepts WHERE concept_id = ?',
+                f'SELECT * FROM "{db}".concepts WHERE {where_sql}',
                 (concept_id,),
             ).fetchone()
             if row is not None:
@@ -2451,12 +2478,19 @@ class MemoryStore:
         construction_id: str,
         *,
         include_packs: bool = True,
+        include_candidates: bool = False,
     ) -> dict[str, Any] | None:
-        """Fetch a construction by ID across `main` and attached read-only packs."""
+        """Fetch a construction by ID across `main` and attached read-only packs.
+
+        Defaults to active (`SEED`/`VERIFIED`) rows so `main` `CANDIDATE`/`REJECTED` rows
+        do not leak or shadow active pack entries; pass `include_candidates=True` to include
+        `CANDIDATE` rows (still excluding `REJECTED`).
+        """
         self._ensure_open()
+        status_sql = _status_sql(include_candidates=include_candidates)
         for db in self._iter_knowledge_dbs("constructions", include_packs):
             row = self.conn.execute(
-                f'SELECT * FROM "{db}".constructions WHERE construction_id = ?',
+                f'SELECT * FROM "{db}".constructions WHERE construction_id = ? AND {status_sql}',
                 (construction_id,),
             ).fetchone()
             if row is not None:
@@ -2969,11 +3003,12 @@ class MemoryStore:
             raise ValueError(
                 f"Snapshot destination {dest} must not alias an open database or attached pack"
             )
+        if self.conn.in_transaction:
+            raise RuntimeError(
+                "Cannot call safe_snapshot inside an active transaction; commit or roll back first"
+            )
         dest.parent.mkdir(parents=True, exist_ok=True)
         tmp = dest.with_name(f"{dest.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}")
-
-        if self.conn.in_transaction:
-            self.conn.commit()
 
         schema_name = "main" if which == "base" else "user_mem"
         dst_conn: sqlite3.Connection | None = None
